@@ -36,7 +36,7 @@ How the parts fit together: `docs/architecture.md`.
   1. `src/state/settings.rs`: `DEFAULT_*` / `MIN_*` / `MAX_*`, `clamp_*`, the field with `#[serde(default = "...")]`, its value in `Default::default()`, and the clamp in `Settings::normalized()`.
   2. `src/ui/overlays/settings.rs`: a `SettingId`, an entry in `SETTINGS_ITEMS` (key, label, kind, clear description), and its text in `setting_value_display`.
   3. `src/tui/settings_cmd.rs`: stepping and toggling in `adjust_setting_by_id`, and `/settings <key> [value]` in `handle_settings_command`.
-- **What decides what agents may do** goes into `Settings::with_permissions_of` and does not apply before a restart: an agent can write the settings file.
+- **What decides what agents may do** goes into `Settings::with_permissions_of` and does not apply before the user types `/reload`: an agent can write the settings file.
 - **Tests never write the user's real `~/.config/eixo/settings.json`.** `Settings::save` is a no-op in tests, and all data and config paths point to `target/unit-tests/`. Test round trips with `save_to` / `load_from` on a temp path.
 - **What stays a private constant:** invariants of protocols and safety, such as the 4096-byte chunks of Kitty, the `0o700` / `0o600` permissions, guards against path traversal, and hard caps on memory and payloads.
 
@@ -52,7 +52,7 @@ How and why: `docs/customization.md`.
 - **The default is a customization too**: the bar is drawn only from `settings.bar` (`default_bar` in `src/state/bar.rs`). To show something new there, add an item to `BAR_ITEMS` and `Items::draw` (`src/ui/bar.rs`), and never draw past the entries.
 - **No colors outside of roles**: draw with the roles of `Theme`. A new role goes into `THEME_ROLES`, the struct, `role_access!`, `cache_key` and both ways to load a theme (`src/ui/theme.rs`).
 - **Quota code belongs into `plugins/usage.lua`**, nowhere else. If it lacks something, extend the plugin API for all plugins.
-- **Keep the skill in step**: `skills/customize-eixo/plugins.md` describes all of `src/plugins/api.rs` and `view.rs`, and `SKILL.md` the bar, colors, shortcuts and settings that are no plain values. The tests in `src/customize.rs` run their examples. What `eixo customize list` prints comes from the tables in the code, so do not repeat it in the skill.
+- **Keep the skill in step**: `skills/customize-eixo/plugins.md` describes all of `src/plugins/api.rs` and `view.rs`, `SKILL.md` the bar, colors, shortcuts and settings that are no plain values, `hooks.md` the values of hooks, `rules-and-skills.md` the files of rules, skills and MCP servers, and `usage.md` what users ask. Tests run their examples (`docs/customization.md`). What `eixo customize list` prints comes from the tables in the code, so do not repeat it in the skill.
 
 ## Skills
 - `skills/` goes to users: harnesses get it in every session that eixo opens. How: `docs/customization.md`.

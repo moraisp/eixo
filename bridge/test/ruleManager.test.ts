@@ -14,6 +14,7 @@ import {
   ruleChannel,
   rulesMaxBytes,
 } from "../src/ruleManager.ts";
+import { mergeMcpServers, resolveDisabledSkills } from "../src/skillsMcpBridge.ts";
 
 const BUILT_IN = ["show_media", "agent_spawning"];
 const LIMIT = 4_000;
@@ -35,6 +36,31 @@ const session = (over: Partial<RuleSession> = {}): RuleSession => ({
   kind: "interactive",
   mediaEnabled: true,
   ...over,
+});
+
+/** A code block of the skill that tells agents how to write these files. */
+const example = (kind: string, at: number): string =>
+  NodeFS.readFileSync(new URL("../../skills/customize-eixo/rules-and-skills.md", import.meta.url), "utf8")
+    .split(`\`\`\`${kind}\n`)[at + 1]!.split("```")[0]!;
+
+test("the examples of the skill are right: a rule, switches of skills, MCP servers", (t) => {
+  const { dir, write, row } = setup(t);
+  write("language.md", example("markdown", 0));
+  assert.deepEqual([row("language")?.state, row("language")?.harnesses], ["on", ["claudeAgent", "codex"]]);
+
+  NodeFS.writeFileSync(NodePath.join(dir, "skills.json"), example("json", 0));
+  assert.deepEqual(resolveDisabledSkills(dir, "/home/you/project"), ["deploy", "docx"]);
+  assert.deepEqual(resolveDisabledSkills(dir, "/elsewhere"), ["docx"]);
+
+  NodeFS.writeFileSync(NodePath.join(dir, "mcp.json"), example("json", 1));
+  const transport = { type: "stdio", command: "npx", args: [] } as const;
+  const agentServers = [{ name: "one-of-claude", transport, sources: [{ agent: "claude" }] }];
+  const servers = mergeMcpServers({ configDir: dir, agentServers, sessionOverrides: new Map() });
+  assert.deepEqual(servers.map((s) => [s.name, s.transport.type, s.enabled, s.deferred]), [
+    ["docs", "stdio", true, false],
+    ["one-of-claude", "stdio", false, false],
+    ["tickets", "http", true, true],
+  ]);
 });
 
 const ids = (rules: ReadonlyArray<{ readonly id: string }>) => rules.map((rule) => rule.id);

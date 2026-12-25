@@ -18,7 +18,7 @@ check_tools() {
   elif ! command -v npm >/dev/null; then
     need "npm. Some systems have it in a package of its own, apart from Node.js."
   fi
-  if !command -v cargo >/dev/null || !command -v rustc >/dev/null; then
+  if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
     need "Rust 1.91 or newer: https://rustup.rs"
   else
     local rver rmaj rmin

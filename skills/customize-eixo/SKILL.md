@@ -1,19 +1,28 @@
 ---
 name: customize-eixo
-description: Customize eixo, the terminal UI this conversation runs in. Use it whenever the user wants to change its bottom bar or status line (show, move or hide the model, mode, branch, context, cost, quota, a clock, the output of a command), its colors or theme, keyboard shortcuts, plugins, own /commands and cards, rules for agents, or any other setting (default model and mode, compaction, teams, hooks, images, scrolling, titles).
+description: Use, set up and customize eixo, the terminal UI this conversation runs in. For questions about eixo, and whenever the user wants to change its bottom bar or status line, colors, shortcuts, plugins, own /commands, or any setting (modes, models, compaction, teams, images); to write rules for agents; to switch on, off or clean up skills and MCP servers; to connect a terminal multiplexer (tmux, Zellij, Herdr) or other hooks; or to update eixo.
 ---
 
-# Customize eixo
+# eixo
 
-Everything is in files under `~/.config/eixo/` (macOS: `~/Library/Application Support/eixo/`).
-`eixo customize list` prints the real paths. The look, shortcuts and most settings change at once in every open eixo.
-Plugins (files and options), `run` commands of the bar, hooks and what decides what agents may do count from the
-next start of eixo, because agents can write these files.
+| For | Read |
+| --- | --- |
+| The bar, colors, shortcuts, all settings | this file |
+| A plugin: a `/command`, a card, an item with state | [plugins.md](plugins.md), before you write one |
+| Panes of tmux, Zellij, Herdr and others, opening files in another program, passwords | [hooks.md](hooks.md) |
+| Rules for agents; skills and MCP servers: switch, add, clean up | [rules-and-skills.md](rules-and-skills.md) |
+| How to use eixo, sessions, modes, teams, updating it, when something is wrong | [usage.md](usage.md) |
 
-- `settings.json`: bar, colors, shortcuts, options of plugins, and all other settings
+Everything is in files under `~/.config/eixo/` (macOS: `~/Library/Application Support/eixo/`). `eixo customize list` prints
+the real paths. The look, shortcuts and most settings change at once in every open eixo. **Plugins, `run` commands of the
+bar, hooks and what decides what agents may do wait until the user types `/reload`**, because agents can write these files.
+It keeps the conversation.
+
+- `settings.json`: bar, colors, shortcuts, options of plugins, hooks, and all other settings
 - `themes/<name>.json`: own themes
 - `plugins/<name>.lua`: plugins
-- `rules/<id>.md`: standing instructions for agents. They count from the next `/new`
+- `rules/<id>.md`: standing instructions for agents
+- `skills.json`, `mcp.json`: which skills are off, and MCP servers
 
 ## How to go about it
 
@@ -26,14 +35,11 @@ next start of eixo, because agents can write these files.
    write again with a request for approval (escalated permissions). Do not give up, and do not write elsewhere.
 3. `eixo customize check` names what is wrong, one problem per line (exit code 1), and prints the bar as text,
    wide and narrow. Fix all problems that you caused.
-4. Tell the user what changed, in one or two sentences, and to start eixo anew if it waits for that.
+4. Tell the user what changed, in one or two sentences, and to type `/reload` if it waits for that.
 
 Do not touch these unless the user asks for exactly that: `default_permission_mode`, `permission_bypass_all`,
-`bypass_safety_prompts`, `mode_switch_debounce_ms`, `request_card_click_guard_ms`, `secret_hook`,
-`secret_hook_timeout_secs`, `open_hook`, `open_hook_timeout_ms`, `open_fallback`, `background_task_hook`,
-`background_task_hook_auto`, `subagent_hook`, `subagent_hook_auto`, `team_worker_tools`,
-`team_worker_skills`, `team_worker_mcp`, `auto_dedup_skills`. They decide what agents may do or run. The user can
-change them at once in `/settings`.
+`bypass_safety_prompts`, `mode_switch_debounce_ms`, `request_card_click_guard_ms`, `team_worker_tools`,
+`team_worker_skills`, `team_worker_mcp`. They decide what agents may do. The user can change them at once in `/settings`.
 
 ## The bottom bar
 
@@ -251,15 +257,3 @@ where the user can change them, too. They are plain values, except for these:
 
 The harnesses are called `claudeAgent`, `codex`, `antigravity`, `cursor`, `opencode` and `pi` there. `default_models` counts
 from the next `/new`. A harness's own settings, such as those of Claude Code, are not in this file.
-
-## Rules
-
-A rule is a standing instruction that eixo gives to every agent it starts: a file `rules/<id>.md` with one set of
-instructions in it. The id has only `a-z`, `0-9`, `_` and `-`, 64 at most, and is not the name of a built-in rule. The
-text is enough; the file can start with frontmatter between two `---` lines, one `key: value` per line, with any of
-`description` (one line for `/rules`), `harnesses` (`all`, or a list such as `claude, codex`), `sessions`
-(`interactive, executors` by default; `print` adds `eixo -p`) and `order` (100; lower goes first). With any other
-key, harness or value the rule does not go out. Keep it short, as it goes into every session. A session keeps the
-rules of its first prompt, so a change counts from the next `/new`, or when it is resumed (on Claude only after a
-`/compact` then). `/rules` lists all rules, says what is wrong with one, and switches them on and off; `customize
-check` does not look at them.

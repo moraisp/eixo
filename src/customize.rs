@@ -1,6 +1,6 @@
 //! `eixo customize`: says what can be changed and whether what the user, or an agent, wrote is
-//! right. It needs no terminal and no daemon, and changes nothing but for `copy` and what plugins do
-//! while they start.
+//! right. It needs no terminal, and no daemon but for what only that one knows (`FROM_DAEMON`). It
+//! changes nothing but for `copy` and what plugins do while they start.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -12,6 +12,7 @@ use ratatui::text::Line;
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
+use crate::bridge::client::{default_config_dir, default_socket_path, BridgeClient};
 use crate::plugins::{built_in_source, find_plugins, PluginHost, Source, BUILT_IN};
 use crate::state::app::{AppState, SessionState};
 use crate::state::bar::{parse_text, BarEntry, Part, FILL, NEWLINE};
@@ -32,6 +33,7 @@ const HELP: &str = "\
 eixo customize: the bottom bar, colors, shortcuts, plugins and all other settings
   eixo customize check           what is wrong with your files, and how the bar looks
   eixo customize list [section]  what there is: items, colors, themes, shortcuts, plugins or settings
+  eixo customize list skills     also rules or mcp: what agents get in this folder, and what is off
   eixo customize copy <plugin>   puts a plugin that comes with eixo into your plugins folder
 ";
 const SECTIONS: &[&str] = &[
@@ -41,6 +43,12 @@ const SECTIONS: &[&str] = &[
     "shortcuts",
     "plugins",
     "settings",
+];
+/// Sections that the daemon answers, with its method. They are not in the full list.
+const FROM_DAEMON: &[(&str, &str)] = &[
+    ("skills", "skills.refreshUsage"),
+    ("rules", "rules.list"),
+    ("mcp", "mcp.list"),
 ];
 /// Widths at which `check` shows the bar.
 const SAMPLE_WIDTHS: [u16; 2] = [120, 60];
@@ -58,6 +66,15 @@ pub fn run(args: &[String]) -> i32 {
         }
         ["list"] => (list(None), 0),
         ["list", section] if SECTIONS.contains(&section) => (list(Some(section)), 0),
+        ["list", section] if FROM_DAEMON.iter().any(|(name, _)| *name == section) => {
+            match list_from_daemon(section) {
+                Ok(text) => (text, 0),
+                Err(e) => (
+                    format!("error: {e}\n`/{section}` in eixo shows them too\n"),
+                    1,
+                ),
+            }
+        }
         ["copy", plugin] => match copy(plugin, &plugins_dir()) {
             Ok(path) => (format!("{path}\n"), 0),
             Err(e) => (format!("error: {e}\n"), 1),
@@ -245,11 +262,65 @@ fn inspect(settings_file: &Path, sources: Vec<Source>) -> Report {
     }
     shortcut_problems(&app, &mut report);
     plugin_problems(&app, &mut report);
+    hook_problems(&app.settings, &mut report.problems);
     report.bar = show_bar(&mut app);
     report
 }
 
 /// What is wrong with the colors in use, and with themes of the user that are not.
+/// A hook that cannot start, and a file of switches that cannot be read. Both fail without a word otherwise.
+fn hook_problems(settings: &Settings, problems: &mut Vec<String>) {
+    let hooks = [
+        ("secret_hook", &settings.secret_hook),
+        ("open_hook", &settings.open_hook),
+        ("background_task_hook", &settings.background_task_hook),
+        ("subagent_hook", &settings.subagent_hook),
+    ];
+    for (name, hook) in hooks {
+        let sh = |script: &str, arg: &str| {
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", script, "sh", arg]);
+            let quiet = std::process::Stdio::null;
+            sh.stdin(quiet()).stdout(quiet()).stderr(quiet());
+            sh.status().is_ok_and(|status| status.success())
+        };
+        let hook = hook.trim();
+        if hook.is_empty() {
+            continue;
+        }
+        if !sh(r#"sh -n -c "$1""#, hook) {
+            problems.push(format!(
+                "settings.json: {name}: sh cannot read this command"
+            ));
+            continue;
+        }
+        // Only a plain word: what the shell has to work out first is not guessed.
+        let word = match hook.strip_prefix('\'') {
+            Some(rest) => rest.split('\'').next(),
+            None => hook.split_whitespace().next(),
+        };
+        let word = word.unwrap_or_default();
+        let is_plain = !word.contains(|c: char| "$`\"\\(){}=;|&<>*?".contains(c));
+        let program = match word.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir().map(|home| home.join(rest).display().to_string()),
+            None => Some(word.to_string()),
+        };
+        if let Some(program) = program.filter(|_| is_plain) {
+            if !sh(r#"command -v "$1""#, &program) {
+                let what = format!("{word} is not there, or not executable");
+                problems.push(format!("settings.json: {name}: {what}"));
+            }
+        }
+    }
+    for name in ["skills.json", "mcp.json", "rules.json"] {
+        if let Ok(Some(raw)) = read_if_exists(&default_config_dir().join(name)) {
+            if let Err(e) = serde_json::from_slice::<serde_json::Map<String, Value>>(&raw) {
+                problems.push(format!("{name}: {e}. None of it is used"));
+            }
+        }
+    }
+}
+
 fn theme_problems(settings: &Settings, problems: &mut Vec<String>) {
     let mut add = |found: Vec<String>| {
         for problem in found {
@@ -585,6 +656,171 @@ fn list(section: Option<&str>) -> String {
     text
 }
 
+fn list_from_daemon(section: &str) -> Result<String, String> {
+    let method = FROM_DAEMON.iter().find(|(name, _)| *name == section);
+    let (_, method) = method.ok_or("there is no such section")?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let answer = runtime.block_on(async {
+        let client = BridgeClient::new(default_socket_path());
+        client.connect_or_spawn().await?;
+        client.call(method, Some(json!({ "cwd": cwd }))).await
+    })?;
+    let dir = default_config_dir();
+    let (title, file, rows) = match section {
+        "skills" => (
+            "Skills: name, state, uses, last use, where, notes, file",
+            "skills.json",
+            skill_rows(&answer),
+        ),
+        "rules" => (
+            "Rules: id, state, bytes, for which sessions and harnesses, description, file",
+            "rules/<id>.md",
+            rule_rows(&answer),
+        ),
+        _ => (
+            "MCP servers: name, state, whose, what",
+            "mcp.json",
+            mcp_rows(&answer),
+        ),
+    };
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|cells| cells.iter().map(|cell| one_line(cell)).collect())
+        .collect();
+    let file = dir.join(file).display().to_string();
+    let rows = match rows.is_empty() {
+        true => "  none\n".to_string(),
+        false => table(&rows),
+    };
+    Ok(format!("File: {file}\n\n{title}\n{rows}"))
+}
+
+fn text_of(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+fn words_of(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text_of)
+        .collect()
+}
+
+fn skill_rows(answer: &Value) -> Vec<Vec<String>> {
+    let skills = answer["skills"].as_array();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for skill in skills.into_iter().flatten() {
+        let state = match skill["disabledScope"].as_str() {
+            Some("project") => "off here",
+            Some(_) => "off",
+            None => "on",
+        };
+        let copies = words_of(&skill["duplicatePaths"]).len();
+        let mut notes = Vec::new();
+        if copies > 0 {
+            let differ = match skill["copiesDiffer"] == true {
+                true => ", which differ",
+                false => "",
+            };
+            notes.push(format!("{} copies{differ}", copies + 1));
+        }
+        if skill["updateAvailable"] == true {
+            notes.push("update available".into());
+        }
+        let whose = match skill["harnessScope"].as_str() {
+            Some(harness) => format!("only {harness}"),
+            None => words_of(&skill["linkedHarnesses"]).join(" "),
+        };
+        let last = text_of(&skill["lastUsed"]);
+        rows.push(vec![
+            text_of(&skill["name"]),
+            state.into(),
+            format!("{}×", skill["usageCount"].as_u64().unwrap_or_default()),
+            last.split('T').next().unwrap_or_default().into(),
+            match whose.is_empty() {
+                true => text_of(&skill["scope"]),
+                false => whose,
+            },
+            notes.join(", "),
+            text_of(&skill["path"]),
+        ]);
+    }
+    for name in words_of(&answer["disabledSkills"]) {
+        if !rows.iter().any(|row| row[0] == name) {
+            rows.push(vec![name, "off".into(), String::new(), "not found".into()]);
+        }
+    }
+    rows
+}
+
+fn rule_rows(answer: &Value) -> Vec<Vec<String>> {
+    let row = |rule: &Value| {
+        let state = match rule["reason"].as_str() {
+            Some(reason) => format!("{}: {reason}", text_of(&rule["state"])),
+            None => text_of(&rule["state"]),
+        };
+        let harnesses = words_of(&rule["harnesses"]).join(" ");
+        let place = match rule["builtIn"] == true {
+            true => "built in".into(),
+            false => text_of(&rule["path"]),
+        };
+        vec![
+            text_of(&rule["id"]),
+            state,
+            rule["bytes"].to_string(),
+            format!("{} {harnesses}", words_of(&rule["sessions"]).join(" ")),
+            text_of(&rule["description"]),
+            place,
+        ]
+    };
+    answer["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(row)
+        .collect()
+}
+
+/// Arguments, variables, headers and the query of an address can hold keys, so they are left out.
+fn mcp_rows(answer: &Value) -> Vec<Vec<String>> {
+    let row = |server: &Value| {
+        let state = match (server["enabled"] == true, server["deferred"] == true) {
+            (false, _) => "off",
+            (true, true) => "on, deferred",
+            (true, false) => "on",
+        };
+        let transport = &server["transport"];
+        let what = match transport["type"].as_str() {
+            Some("stdio") => text_of(&transport["command"]),
+            _ => {
+                let url = text_of(&transport["url"]);
+                let host = url.split("://").nth(1).unwrap_or_default();
+                let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+                host.rsplit('@').next().unwrap_or_default().to_string()
+            }
+        };
+        vec![
+            text_of(&server["name"]),
+            state.into(),
+            words_of(&server["sources"]).join(" "),
+            what,
+        ]
+    };
+    answer["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(row)
+        .collect()
+}
+
 fn list_items(app: &AppState) -> Vec<Vec<String>> {
     let items = BAR_ITEMS.iter();
     let mut rows: Vec<Vec<String>> = items
@@ -728,6 +964,7 @@ mod tests {
 
     const SKILL: &str = include_str!("../skills/customize-eixo/SKILL.md");
     const PLUGINS: &str = include_str!("../skills/customize-eixo/plugins.md");
+    const HOOKS: &str = include_str!("../skills/customize-eixo/hooks.md");
 
     /// The code blocks of a kind.
     fn blocks<'a>(text: &'a str, kind: &str) -> Vec<&'a str> {
@@ -831,7 +1068,7 @@ mod tests {
 
         let settings = json!({
             "toast_duration_secs": 99, "open_fallback": "never", "video_preview_fps": 300,
-            "mouse_scroll_lines": 5, "secret_hook": "ask", "sticky_prompts": false,
+            "mouse_scroll_lines": 5, "secret_hook": "true", "sticky_prompts": false,
         });
         let report = check("values", &settings.to_string(), vec![usage()]);
         assert_eq!(report.problems.len(), 3, "{:?}", report.problems);
@@ -927,7 +1164,106 @@ mod tests {
         assert!(copy("clock", &dir).unwrap_err().contains("only usage"));
     }
 
+    #[test]
+    fn a_hook_that_cannot_start_is_named() {
+        let hooks = |hook: &str| {
+            let settings = json!({ "open_hook": hook }).to_string();
+            check("hook-start", &settings, vec![usage()]).problems
+        };
+        for fine in [
+            "",
+            "true {path}",
+            "'/bin/sh' -c {action}",
+            "FOO=1 nowhere",
+            "case {kind} in text) no-such-program ;; esac",
+            "\"$HOME/x y\" {path}",
+        ] {
+            assert_eq!(hooks(fine), Vec::<String>::new(), "{fine}");
+        }
+        for missing in [
+            "no-such-program {path}",
+            "~/no/such/file open",
+            "'/no such/file' open",
+        ] {
+            let said = hooks(missing).join("\n");
+            assert!(
+                said.contains("open_hook") && said.contains("is not there"),
+                "{said}"
+            );
+        }
+        assert!(hooks("echo \"open")[0].contains("sh cannot read"));
+    }
+
+    #[test]
+    fn what_the_daemon_knows_is_listed_without_its_secrets() {
+        let skills = skill_rows(&json!({
+            "skills": [{
+                "name": "a", "disabledScope": "project", "usageCount": 3, "lastUsed": "2026-01-02T03:04:05Z",
+                "duplicatePaths": ["/x"], "copiesDiffer": true, "linkedHarnesses": ["agents", "claude"],
+                "harnessScope": null, "path": "/a/SKILL.md", "updateAvailable": true,
+            }],
+            "disabledSkills": ["a", "gone"],
+        }));
+        let notes = "2 copies, which differ, update available";
+        let first = [
+            "a",
+            "off here",
+            "3×",
+            "2026-01-02",
+            "agents claude",
+            notes,
+            "/a/SKILL.md",
+        ];
+        assert_eq!(skills[0], first);
+        assert_eq!(skills[1][..2], ["gone", "off"]);
+        assert_eq!(skills.len(), 2);
+
+        let rules = rule_rows(&json!({ "rules": [
+            { "id": "bad", "state": "error", "reason": "unknown key", "bytes": 9, "path": "/r/bad.md" },
+        ] }));
+        assert_eq!(rules[0][1], "error: unknown key");
+
+        let servers = mcp_rows(&json!({ "servers": [
+            { "name": "s", "enabled": true, "deferred": true, "sources": ["claude"], "transport":
+                { "type": "stdio", "command": "npx", "args": ["--key", "SECRET"], "env": { "K": "SECRET" } } },
+            { "name": "h", "enabled": false, "sources": ["eixo"], "transport":
+                { "type": "http", "url": "https://me:SECRET@example.com/SECRET?k=SECRET", "headers": { "A": "SECRET" } } },
+        ] }));
+        assert_eq!(servers[0], ["s", "on, deferred", "claude", "npx"]);
+        assert_eq!(servers[1], ["h", "off", "eixo", "example.com"]);
+    }
+
     // ---- What the skill says ----
+
+    #[test]
+    fn the_skill_leads_to_all_its_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/customize-eixo");
+        for file in std::fs::read_dir(dir).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            let link = format!("]({name})");
+            let found = name == "SKILL.md" || SKILL.contains(&link) || HOOKS.contains(&link);
+            assert!(found, "{name}");
+        }
+        for (section, _) in FROM_DAEMON {
+            let page = include_str!("../skills/customize-eixo/rules-and-skills.md");
+            assert!(page.contains(&format!("eixo customize list {section}")));
+        }
+    }
+
+    #[test]
+    fn the_examples_of_hooks_are_right() {
+        let examples = blocks(HOOKS, "json");
+        assert!(examples.len() >= 4);
+        for example in examples {
+            let problems = check("hook-examples", example, vec![usage()]).problems;
+            // The programs do not have to be on this machine.
+            let bad: Vec<_> = problems
+                .iter()
+                .filter(|p| !p.ends_with("or not executable"))
+                .collect();
+            assert!(bad.is_empty(), "{example}: {bad:?}");
+        }
+    }
 
     #[test]
     fn the_examples_of_settings_and_themes_are_right() {

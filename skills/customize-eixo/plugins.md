@@ -2,7 +2,7 @@
 
 A plugin is `plugins/<name>.lua`, or `plugins/<name>/init.lua` if it has more files (`require("other")` then loads
 `plugins/<name>/other.lua`). A name has letters, digits, `-` and `_`. One named like a built-in plugin takes its
-place. A new or changed `.lua` file counts from the next start of eixo. What has to last longer goes into a file, such
+place. A new or changed `.lua` file counts once the user types `/reload`. What has to last longer goes into a file, such
 as `eixo.dir .. "/<name>.json"`.
 
 How it works:
@@ -16,7 +16,7 @@ How it works:
 - One call into a plugin may take 400 ms, and a plugin may use 64 MB. It may ask for 50 things a second (toasts,
   commands, calls); more are dropped. It may have 200 timers and 200 event handlers, so do not start any in the
   function of a card. An error is shown in a toast; the plugin goes on with the next call. One that takes too long
-  five times within 15 seconds loses its timers and events until eixo is started anew.
+  five times within 15 seconds loses its timers and events until the next `/reload`.
 - The 400 ms are checked between steps of Lua. One slow step holds up eixo until it is done: a pattern with several
   `.-` or `?` on a long text, or reading a pipe with `io.open`. Leave such work to a command in `eixo.run`.
 

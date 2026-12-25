@@ -1,7 +1,7 @@
 # Rules
 
 Standing instructions that eixo gives to the agents it starts, on all harnesses or on some. `/rules` lists them and
-switches them on and off. How to write one is also in `skills/customize-eixo/SKILL.md`, for agents.
+switches them on and off. How to write one is also in `skills/customize-eixo/rules-and-skills.md`, for agents.
 
 - **Only for eixo.** Nothing is written to the configuration of a harness.
 - **The strongest channel each harness has.** The prompt is used only where there is nothing better.

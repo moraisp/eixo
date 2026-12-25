@@ -352,7 +352,7 @@ impl Ui {
         // still call `load_plugins()` immediately.
         if plugins_changed_on_disk {
             self.app
-                .set_toast("Plugins changed on disk — restart eixo to load them");
+                .set_toast("Plugins changed on disk: /reload loads them");
             changed = true;
         }
         changed |= self.reload_theme();
@@ -376,9 +376,7 @@ impl Ui {
         let restart_only_changed = settings != raw_settings;
         if settings == app.settings {
             if restart_only_changed && problem.is_none() {
-                app.set_toast(
-                    "Hooks, permissions, plugins and bar commands take effect on restart",
-                );
+                app.set_toast("Hooks, permissions, plugins and bar commands count after /reload");
                 return true;
             }
             return problem.is_some();
@@ -387,7 +385,7 @@ impl Ui {
         if let Some(mistake) = look_problem(app).filter(|_| problem.is_none()) {
             app.set_toast(mistake);
         } else if restart_only_changed && problem.is_none() {
-            app.set_toast("Hooks, permissions, plugins and bar commands take effect on restart");
+            app.set_toast("Hooks, permissions, plugins and bar commands count after /reload");
         }
         sync_compaction_config(app, &self.client);
         sync_recovery_config(app, &self.client);

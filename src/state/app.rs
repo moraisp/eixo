@@ -2009,6 +2009,8 @@ pub struct AppState {
     pub reconnecting_bridge: bool,
     pub legacy_daemon_reload_pending: bool,
     pub hot_reload_requested: Option<String>,
+    /// The user typed `/reload`, so the next start may take over what agents may do and run from the file.
+    pub reload_trusts_files: bool,
 }
 
 pub fn is_orchestrator_slug(slug: &str) -> bool {
@@ -2737,6 +2739,7 @@ impl AppState {
             reconnecting_bridge: false,
             legacy_daemon_reload_pending: false,
             hot_reload_requested: None,
+            reload_trusts_files: false,
         }
     }
 

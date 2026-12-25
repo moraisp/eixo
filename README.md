@@ -180,14 +180,15 @@ when the harness compacts it. `/compact` does it now.
 
 `/settings` changes the bottom bar, colors, shortcuts, plugins and everything else. The same is in plain files in
 `~/.config/eixo/` (macOS: `~/Library/Application Support/eixo/`), and most changes apply at once.
-Plugins, hooks and commands in the bar count from the next start, because agents can write these files, too.
+Plugins, hooks and commands in the bar wait until you type `/reload`, because agents can write these files, too.
 
 | Bar | Colors |
 | --- | --- |
 | ![The tab Bar of the settings, with the entries of the bottom bar](assets/screenshots/settings-bar.png) | ![The tab Colors of the settings, with a list of color roles](assets/screenshots/settings-colors.png) |
 
 You can also just ask an agent, such as "put a clock into the bar and use light colors". eixo brings a skill that tells it
-how to change any setting, and `eixo customize check` finds mistakes. This is a changed bar with a light theme:
+how to change any setting, write rules, clean up skills, connect a multiplexer and update eixo, and `eixo customize check` finds
+mistakes. This is a changed bar with a light theme:
 
 ![A conversation in light colors, with another bar that ends in a clock](assets/screenshots/light.png)
 
@@ -195,7 +196,8 @@ how to change any setting, and `eixo customize check` finds mistakes. This is a 
 - **Plugins** are Lua files that add commands, cards and items for the bar. `/usage` is one:
   `eixo customize copy usage` gives you a copy to change.
 - **Hooks** are your own commands for opening files, showing background tasks or subagents, and asking for passwords.
-  `eixo --setup=herdr` sets up the file, background-task and subagent hooks for the terminal multiplexer Herdr.
+  With them, subagents and executors open in panes of your terminal multiplexer: `eixo --setup=herdr` does it for Herdr,
+  and for tmux and others ask an agent. The skill brings what it needs, with a script for tmux.
 
 [More on customization](docs/customization.md)
 

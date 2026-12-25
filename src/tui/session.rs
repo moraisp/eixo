@@ -693,16 +693,21 @@ pub(super) fn trigger_reload_command(
         }
         "force" | "bridge force" | "daemon force" => {
             app.pending_binary_reload = true;
+            app.reload_trusts_files = true;
             trigger_bridge_reload(app, client, tx, true);
         }
         "all" | "both" => {
             app.pending_binary_reload = true;
+            app.reload_trusts_files = true;
             trigger_bridge_reload(app, client, tx, false);
         }
         _ => {
             if app.role != PaneRole::Main {
                 app.set_toast("Reload is only available in the main session");
-            } else if app.is_running
+                return;
+            }
+            app.reload_trusts_files = true;
+            if app.is_running
                 || app.team.is_busy()
                 || !app.pending_requests.is_empty()
                 || !app.queued_prompts.is_empty()

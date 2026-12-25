@@ -996,6 +996,89 @@ pub(super) fn handle_bg_command(
 mod hook_security_tests {
     use super::*;
 
+    const PAGE: &str = include_str!("../../skills/customize-eixo/hooks.md");
+
+    fn open_values(kind: &str, path: &str) -> Vec<(&'static str, String)> {
+        let request = OpenRequest::from_local_path(Path::new("/tmp"), None, false).unwrap();
+        let app = AppState::new("/tmp".into(), "codex".into(), "codex".into());
+        let mut values = open_hook_values(&request, false, &app);
+        for (name, value) in &mut values {
+            match *name {
+                "kind" => *value = kind.into(),
+                "path" => *value = path.into(),
+                "line" => *value = "7".into(),
+                _ => {}
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn the_skill_names_every_value_of_a_hook() {
+        let app = AppState::new("/tmp".into(), "codex".into(), "codex".into());
+        let task = json!({ "taskId": "t", "kind": "command", "label": "l" });
+        let task: BackgroundTaskItem = serde_json::from_value(task).unwrap();
+        let agent = json!({ "id": "a", "title": "t", "status": "running", "prompt": "p" });
+        let agent: SubagentState = serde_json::from_value(agent).unwrap();
+        let values = bg_task_hook_values(&app, &task, "open")
+            .into_iter()
+            .chain(subagent_hook_values(&app, &agent, "open"))
+            .chain(open_values("text", "/x"));
+        for (name, _) in values {
+            assert!(PAGE.contains(&format!("`{{{name}}}`")), "{name}");
+        }
+        let source = include_str!("hooks.rs");
+        for part in source.split("hook.env(").skip(1) {
+            let name = part.split('"').nth(1).unwrap_or_default();
+            // These two say the same as another one, under an older name.
+            let is_double = ["LOG_FILE", "TITLE", "STATUS", "ACTION"]
+                .iter()
+                .any(|n| name.ends_with(n));
+            if name.starts_with("EIXO_") && !is_double {
+                assert!(PAGE.contains(name), "{name}");
+            }
+        }
+    }
+
+    /// Runs the examples with programs that write down what they get.
+    #[test]
+    fn the_examples_of_open_hooks_take_texts_and_leave_the_rest() {
+        let dir = std::env::temp_dir().join(format!("eixo-hook-examples-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["code", "tmux"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\nfor a; do printf '%s\\n' \"$a\"; done\n").unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(&path, mode).unwrap();
+        }
+        let run = |hook: &str, kind: &str| {
+            let command = expand_hook(hook, &open_values(kind, "/a b/it's.rs"));
+            let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", &command])
+                .env("PATH", path)
+                .env("EDITOR", "vi");
+            let out = sh.output().unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        };
+        let mut found = 0;
+        for block in PAGE.split("```json\n").skip(1) {
+            let block: Value = serde_json::from_str(block.split("```").next().unwrap()).unwrap();
+            let Some(hook) = block["open_hook"].as_str() else {
+                continue;
+            };
+            found += 1;
+            assert_eq!(run(hook, "image"), (false, String::new()), "{hook}");
+            let (is_shown, args) = run(hook, "text");
+            assert!(is_shown, "{hook}");
+            let last = args.lines().last().unwrap();
+            let is_whole = last == "/a b/it's.rs:7" || last == r"vi '/a b/it'\''s.rs'";
+            assert!(is_whole, "{hook}: {last}");
+        }
+        assert_eq!(found, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn expand_hook_neutralizes_backtick_injection() {
         let payload = "a`echo PWNED`b\\c$HOME\"d'e".to_string();

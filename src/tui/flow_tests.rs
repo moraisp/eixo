@@ -1235,6 +1235,18 @@ async fn a_reload_that_cannot_start_leaves_the_tui_running() {
 }
 
 #[tokio::test]
+async fn only_a_reload_that_the_user_types_takes_over_what_agents_may_do_from_the_file() {
+    let mut pane = Pane::ready("flow-reload-files").await;
+    let kept = |app: &AppState| {
+        let snapshot = hot_reload::HotReloadSnapshot::capture(app, None, "test".into());
+        snapshot.settings.is_some()
+    };
+    assert!(kept(&pane.ui.app), "a new build must not lift a limit");
+    pane.enter("/reload");
+    assert!(!kept(&pane.ui.app));
+}
+
+#[tokio::test]
 async fn stashing_a_second_draft_swaps_it_with_the_first() {
     let mut pane = Pane::ready("flow-stash").await;
     let app = &mut pane.ui.app;

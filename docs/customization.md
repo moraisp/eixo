@@ -16,11 +16,11 @@ What the user can change, how it is built, and why it is built that way. How to 
 All of it is under `~/.config/eixo/`. Look and shortcut changes apply while eixo runs via a watcher on that
 folder (`src/state/watch.rs`). `/settings` has a tab for each part.
 
-A changed settings file does not change what agents may do or run (`Settings::with_permissions_of`):
-permission settings, hooks, worker capability flags, plugin enablement, and newly added or edited bar
-`run` commands apply only after a restart. New or edited Lua plugin files on disk also require a
-restart rather than running automatically. An agent can write to `~/.config/eixo/`, and must not be
-able to lift its own limits or execute arbitrary commands through live reload.
+A changed file does not change what agents may do or run (`Settings::with_permissions_of`): permission
+settings, hooks, tools of executors, plugins and their options, and new `run` commands of the bar wait until
+the user types `/reload`, or starts eixo anew. An agent can write to `~/.config/eixo/`, and must not be able
+to lift its own limits or run commands with it. A reload that nobody typed, because of a new build, keeps
+the settings that were in force (`reload_trusts_files`). New plugin files do load then, as at any start.
 
 ## The bar is data
 
@@ -98,7 +98,9 @@ them too. A plugin gets them from `eixo.session()`.
 
 ## How the agent knows
 
-`skills/customize-eixo/SKILL.md` teaches it. A harness gets it like any other skill: it knows the
+`skills/customize-eixo/` teaches it: `SKILL.md` has the bar, colors, shortcuts and settings, and leads to
+`plugins.md`, `hooks.md` (multiplexers, with a script for tmux), `rules-and-skills.md` and `usage.md`, which
+an agent reads only when it needs them. A harness gets it like any other skill: it knows the
 description, and reads the rest when the user asks for something of the kind. Outside of eixo the skill
 would only be in the way ("change my status line" means something else there), so nothing is written
 into the user's own folders. Each harness gets it in a way of its own (`bridge/src/customizeSkill.ts`):
@@ -121,5 +123,9 @@ daemon.
 `eixo customize check` tells the agent whether what it wrote is right, and shows the bar as text. It
 starts the plugins, but does not carry out the `Effect`s they want, and runs no commands of the bar.
 `eixo customize list` prints every item, color role, shortcut target and setting from the tables in the
-code, so the skill does not have to repeat them and go stale. The examples in the skill are run by the tests in
-`src/customize.rs`, which also fail if `plugins.md` leaves out a function or a field of the session.
+code, so the skill does not have to repeat them and go stale. `list skills`, `list rules` and `list mcp` ask the
+daemon, as only that one knows how often a skill ran and why a rule does not go out. They leave out what can hold keys.
+
+Tests keep the skill true: `src/customize.rs` runs its examples and fails if `plugins.md` leaves out a function or a
+field of the session, `src/tui/hooks.rs` does the same for the values of hooks, and `bridge/test/ruleManager.test.ts`
+reads the examples of rules, skills and MCP servers.

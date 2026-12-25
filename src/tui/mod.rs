@@ -740,7 +740,10 @@ pub async fn run_tui(
                         osc7577_token: saved_osc7577_token,
                     }));
                 }
-                Err(e) => ui.app.set_toast(format!("Reload failed: {e}")),
+                Err(e) => {
+                    ui.app.reload_trusts_files = false;
+                    ui.app.set_toast(format!("Reload failed: {e}"));
+                }
             }
         }
     }

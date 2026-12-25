@@ -115,6 +115,8 @@ pub fn setup_herdr(paths: &HerdrPaths, run_checks: bool) -> Result<SetupReport, 
     ));
 
     // 3. Install eixo_viewer Herdr modal mod
+    report.line("         type /reload in windows of eixo that are open already");
+
     let viewer_dir = paths.viewer_mod_dir();
     install_file(
         &viewer_dir.join("mod.json"),

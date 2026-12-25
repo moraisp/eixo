@@ -195,6 +195,7 @@ pub struct HotReloadSnapshot {
     pub configured_harnesses: Option<Vec<crate::state::app::DriverAvailability>>,
     #[serde(default)]
     pub last_turn_duration_ms: Option<u64>,
+    /// What agents may do and run stays as it is here. Without it, the settings file decides.
     #[serde(default)]
     pub settings: Option<Settings>,
     #[serde(default)]
@@ -264,7 +265,7 @@ impl HotReloadSnapshot {
             compaction_mode: app.compaction_mode.clone(),
             configured_harnesses: app.configured_harnesses.clone(),
             last_turn_duration_ms: app.last_turn_duration.map(|d| d.as_millis() as u64),
-            settings: Some(app.settings.clone()),
+            settings: (!app.reload_trusts_files).then(|| app.settings.clone()),
             reason,
         }
     }

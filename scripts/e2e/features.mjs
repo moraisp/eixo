@@ -131,7 +131,7 @@ export const TESTED_ELSEWHERE = {
     "/logout in bridge/test/bridge.test.ts, signing in only by hand: a check would sign the user out",
   "/skills: toggle, delete, dedup, update": "bridge/test/skillManager.test.ts, customizeSkill.test.ts. The skills are the user's",
   "retry after an error, and when a limit resets": "bridge/test/turnRecovery.test.ts",
-  "eixo subagent, hooks for tasks and subagents": "bridge/test/bridge.test.ts, src/tui/tests.rs",
+  "eixo subagent, hooks for tasks and subagents": "bridge/test/bridge.test.ts, src/tui/tests.rs, src/tui/hooks.rs",
   "@ files (workspace.files), /attach of files, paste": "bridge/test/presenter.test.ts, src/ui/attachments.rs",
   "sudo and pkexec (secret.askpass, secret.pkexec)": "bridge/test/secrets.test.ts",
   "settings, shortcuts, themes, the bar, plugins": "src/tui/*_tests.rs, src/customize.rs, src/ui",
