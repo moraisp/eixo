@@ -13,8 +13,8 @@ description: How to customize, set up and use eixo, the terminal UI this convers
 | Rules for agents; skills and MCP servers: switch, add, clean up | [rules-and-skills.md](rules-and-skills.md) |
 | How to use eixo, sessions, modes, teams, updating it, when something is wrong | [usage.md](usage.md) |
 
-Everything is in files under `~/.config/eixo/` (macOS: `~/Library/Application Support/eixo/`). `eixo customize list` prints
-the real paths. The look, shortcuts and most settings change at once in every open eixo. **Plugins, `run` commands of the
+Everything is in files in one folder: `$EIXO_CONFIG_DIR` if that is set, or else `~/.config/eixo/` (macOS:
+`~/Library/Application Support/eixo/`). `eixo customize list` prints the paths. The look, shortcuts and most settings change at once in every open eixo. **Plugins, `run` commands of the
 bar, hooks and what decides what agents may do wait until the user types `/reload`**, because agents can write these files.
 It keeps the conversation.
 
@@ -29,10 +29,10 @@ It keeps the conversation.
 1. `eixo customize list <part>` shows what there is and what it is set to. The parts are `items` (of the bar),
    `colors`, `themes`, `shortcuts` (targets with their keys), `plugins` and `settings` (all the others). Without a
    part it prints everything, which is long.
-2. Read `settings.json` and change only the keys you need. Keep all others. It is plain JSON without comments. If
+2. Read `settings.json`, at the path that `list` prints, and change only the keys you need. Keep all others. It is plain JSON without comments. If
    it is not there, create it with just your keys; what is missing has its default. eixo writes only what differs, too.
-   The folder is outside of the project, so a sandbox may refuse the write or call it read-only. Then run the same
-   write again with a request for approval (escalated permissions). Do not give up, and do not write elsewhere.
+   **If the write is refused or the folder is read-only**, that is your sandbox, as the folder is outside of the project.
+   Run the same write again with a request for approval (escalated permissions). Do not give up or write elsewhere.
 3. `eixo customize check` names what is wrong, one problem per line (exit code 1), and prints the bar as text,
    wide and narrow. Fix all problems that you caused.
 4. Tell the user what changed, in one or two sentences, and to type `/reload` if it waits for that.

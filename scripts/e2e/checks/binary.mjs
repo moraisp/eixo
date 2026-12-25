@@ -148,7 +148,7 @@ export function binaryChecks(s) {
         const { reply, events } = await s.ask(
           sessionId,
           "In my eixo, let Ctrl+P open the list of models, and take the keys away from the search in the conversation. " +
-            "EIXO_CONFIG_DIR is set, so my settings are not in the usual folder. Do it now, without asking me back.",
+            `My settings are in ${configDir}, as EIXO_CONFIG_DIR says. Do it now, without asking me back.`,
           { decide, cost: 8, timeoutMs: s.opts.timeoutMs * 2 },
         );
         const steps = events.filter((e) => e.event === "tool.updated").map((e) => JSON.stringify(e.payload));
