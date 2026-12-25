@@ -4,6 +4,7 @@
 // On the wire a mode is the upstream pair: `interactionMode` "plan" is Plan, and otherwise `runtimeMode` is
 // Ask, Edits, Auto or Bypass. In Plan, `runtimeMode` keeps the mode to go back to.
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
@@ -145,9 +146,16 @@ export function decideRequest(
  * The tool of our own MCP server that a harness asks about, going by the exact words it uses: agy
  * shows it as a command, and Codex as a question of the server.
  */
-export function ownToolAskedFor(kind: string, detail: { readonly prompt?: unknown; readonly appName?: unknown }): string | null {
+export function ownToolAskedFor(
+  kind: string,
+  detail: { readonly prompt?: unknown; readonly appName?: unknown },
+  driverKind?: string,
+): string | null {
   const prompt = typeof detail.prompt === "string" ? detail.prompt : "";
-  if (kind === "command") return /^Run mcp_t3-code_(\w+)$/u.exec(prompt)?.[1] ?? null;
+  if (kind === "command") {
+    if (driverKind !== undefined && driverKind !== "antigravity") return null;
+    return /^Run mcp_t3-code_(\w+)$/u.exec(prompt)?.[1] ?? null;
+  }
   if (kind !== "mcp-elicitation" || detail.appName !== "t3-code") return null;
   return /^Allow the t3-code MCP server to run tool "(\w+)"\?$/u.exec(prompt)?.[1] ?? null;
 }
@@ -230,13 +238,18 @@ export function toolAction(tool: string, input: unknown): ToolAction {
 }
 
 const AGY_EDIT_TOOL = /(?:^|_)(?:write|edit|replace|create|delete|remove|move|rename|patch|insert|change|notebook|propose_code|code_action|git_commit)/u;
+const AGY_CODE_KEY = /(?:^target$|content|text|code|snippet|replacement|body|diff|old|new)/iu;
+const AGY_PATH_KEY = /^(?:.*(?:path|file|dir(?:ectory)?)|source|destination)$/iu;
 
 /** The file change in an agy tool call. Null for all else: agy asks about that by itself. */
 export function agyAction(call: ToolCall): ToolAction | null {
   const name = call.tool.toLowerCase();
   if (!AGY_EDIT_TOOL.test(name) || /^(?:browser_|mcp_|read_)/u.test(name)) return null;
   const paths = Object.entries(call.input)
-    .filter(([key, value]) => /path|file|directory|source|destination|target/iu.test(key) && typeof value === "string" && value !== "")
+    .filter(
+      ([key, value]) =>
+        !AGY_CODE_KEY.test(key) && AGY_PATH_KEY.test(key) && typeof value === "string" && value !== "",
+    )
     .map(([, value]) => text(value));
   return { kind: "file-change", grant: "file-change", prompt: `${call.tool} ${paths.join(", ")}`.trim(), paths };
 }
@@ -259,15 +272,31 @@ export function decideAction(
 
 /** What git, a shell, an editor or an agent runs by itself later. Changing it is running a command. */
 const PROTECTED_NAMES = new Set([
-  ".git", ".gitconfig", ".gitmodules", ".husky", ".vscode", ".idea", ".ssh",
+  ".git", ".gitconfig", ".gitmodules", ".husky", ".vscode", ".idea", ".ssh", ".config",
   ".claude", ".claude.json", ".mcp.json", ".cursor", ".codex", ".gemini", ".agents", ".agent", ".opencode", ".pi",
+  "opencode.json", "opencode.jsonc",
   ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
   ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".envrc", ".ripgreprc", ".npmrc",
 ]);
 
-/** True when `path` is, or is below, one of these names in `root`. Edits mode asks for it, as Claude does. */
+function eixoProtectedDirs(): ReadonlyArray<string> {
+  const home = NodeOS.homedir();
+  const dirs = [
+    process.env.EIXO_CONFIG_DIR?.trim(),
+    process.env.EIXO_DATA_DIR?.trim(),
+    process.env.XDG_CONFIG_HOME?.trim() ? NodePath.join(process.env.XDG_CONFIG_HOME.trim(), "eixo") : "",
+    process.env.XDG_DATA_HOME?.trim() ? NodePath.join(process.env.XDG_DATA_HOME.trim(), "eixo") : "",
+    NodePath.join(home, ".config", "eixo"),
+    NodePath.join(home, ".local", "share", "eixo"),
+    NodePath.join(home, "Library", "Application Support", "eixo"),
+  ];
+  return dirs.filter((d): d is string => Boolean(d));
+}
+
+/** True when `path` is, or is below, a protected name in `root` or eixo's own config/data folders. */
 function isProtected(path: string, root: string): boolean {
   const typed = NodePath.resolve(root, path);
+  if (eixoProtectedDirs().some((dir) => isInside(typed, dir))) return true;
   return [
     NodePath.relative(NodePath.resolve(root), typed),
     NodePath.relative(realTarget(NodePath.resolve(root)), realTarget(typed)),
@@ -292,10 +321,11 @@ function realTarget(target: string): string {
 /** True when `path` is in `root` after following symlinks. The file itself may not exist yet. */
 export function isInside(path: string, root: string): boolean {
   // Taken as relative these would be in the root, but the harness may expand them.
-  if (/^(?:~|[a-z]+:\/\/)/iu.test(path)) return false;
+  if (!root || /^(?:~|[a-z]+:\/\/)/iu.test(path)) return false;
   const base = realTarget(NodePath.resolve(root));
+  if (base === "") return false;
   const target = realTarget(NodePath.resolve(root, path));
-  return target === base || (target !== "" && target.startsWith(base.endsWith(NodePath.sep) ? base : base + NodePath.sep));
+  return target !== "" && (target === base || target.startsWith(base.endsWith(NodePath.sep) ? base : base + NodePath.sep));
 }
 
 const READ_ONLY_COMMANDS = new Set([
@@ -304,7 +334,7 @@ const READ_ONLY_COMMANDS = new Set([
 ]);
 const READ_ONLY_GIT = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe"]);
 /** Options that run a program or write a file. Git also takes any clear beginning of a long option. */
-const RISKY_OPTIONS = /^(?:--(?:pre|hostname-bin|search-zip|ou|ext|te)|-z)/u;
+const RISKY_OPTIONS = /^(?:--(?:pre|hostname-bin|search-zip|ou|ext|te)|-[A-Za-z]*z)/u;
 
 /**
  * True only for one plain command that cannot change anything. Whatever needs more than a look, such

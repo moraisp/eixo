@@ -67,6 +67,20 @@ export interface ClaudeNativeSettingsInput {
   readonly autoResumeOnUsageLimit: boolean;
 }
 
+export type ServerIdleCompactionMode = "off" | "onReturn" | "beforeCacheExpires";
+
+/** Maps eixo's unified `idle_compaction_mode` to upstream `ServerSettings.idleCompaction`. */
+export function toServerIdleCompaction(mode: TuiIdleCompactionMode): ServerIdleCompactionMode {
+  switch (mode) {
+    case "off":
+      return "off";
+    case "before_cache_expires":
+      return "beforeCacheExpires";
+    default:
+      return "onReturn";
+  }
+}
+
 /**
  * Translates an explicit eixo compaction target into Claude Code's native `autoCompactWindow`
  * (tokens in `[100_000, min(contextWindow, 1_000_000)]`). Returns `undefined` when the user left
@@ -190,22 +204,25 @@ export function applyCodexCompactionConfig(
     next["features.async_compaction"] = false;
   } else {
     const existing = next["features.async_compaction"];
-    if (existing && typeof existing === "object" && !Array.isArray(existing)) {
-      if (input.autoCompactPercent != null) {
-        const asyncPct = Math.max(
-          20,
-          Math.min(90, Math.min(input.autoCompactPercent - 5, Math.round(input.autoCompactPercent * 0.9))),
-        );
-        next["features.async_compaction"] = {
-          ...(existing as Record<string, unknown>),
-          enabled: true,
-          model_async_compact_threshold_percent: asyncPct,
-        };
-      }
-    } else {
-      next["features.async_compaction"] = true;
-      next["suppress_unstable_features_warning"] = true;
-    }
+    const existingTable =
+      existing && typeof existing === "object" && !Array.isArray(existing)
+        ? (existing as Record<string, unknown>)
+        : {};
+    const thresholdPercent =
+      input.autoCompactPercent != null
+        ? Math.max(
+            20,
+            Math.min(90, Math.min(input.autoCompactPercent - 5, Math.round(input.autoCompactPercent * 0.9))),
+          )
+        : typeof existingTable.model_async_compact_threshold_percent === "number"
+          ? existingTable.model_async_compact_threshold_percent
+          : 85;
+    next["features.async_compaction"] = {
+      ...existingTable,
+      enabled: true,
+      model_async_compact_threshold_percent: thresholdPercent,
+    };
+    next["suppress_unstable_features_warning"] = true;
   }
   const limit = codexAutoCompactTokenLimit(input);
   if (limit !== undefined) {
@@ -224,6 +241,44 @@ export interface CodexClientFactoryHooks {
   readonly getRuleEntries?: (nativeThreadId: string) => Readonly<Record<string, unknown>> | null;
 }
 
+/** Rewrites Codex `thread/start`, `thread/resume`, `thread/fork`, and `turn/start` params with session config/rules. */
+export function rewriteCodexRequestParams(
+  method: string,
+  params: unknown,
+  openThreadId: string,
+  hooks: CodexClientFactoryHooks,
+): unknown {
+  if (method === "turn/start" && params && typeof params === "object") {
+    const turn = params as { readonly threadId?: unknown; readonly additionalContext?: object };
+    const entries = hooks.getRuleEntries?.(String(turn.threadId));
+    return entries && Object.keys(entries).length > 0
+      ? { ...turn, additionalContext: { ...turn.additionalContext, ...entries } }
+      : params;
+  }
+  if (
+    (method !== "thread/start" && method !== "thread/resume" && method !== "thread/fork") ||
+    !params ||
+    typeof params !== "object"
+  ) {
+    return params;
+  }
+  const rec = params as Record<string, unknown>;
+  const rawCfg =
+    rec.config && typeof rec.config === "object" && !Array.isArray(rec.config)
+      ? (rec.config as Record<string, unknown>)
+      : undefined;
+  const explicitThreadId =
+    typeof rawCfg?.[CODEX_THREAD_ENV_KEY] === "string"
+      ? (rawCfg[CODEX_THREAD_ENV_KEY] as string)
+      : null;
+  // Metadata-only child/thread reads pass `excludeTurns: true`; never inherit Session 1's config.
+  if (rec.excludeTurns === true && explicitThreadId === null) return params;
+  const envThreadId = explicitThreadId ?? openThreadId;
+  const cfg = hooks.getConfig(envThreadId);
+  if (!cfg) return params;
+  return { ...rec, config: applyCodexCompactionConfig(rawCfg, cfg) };
+}
+
 /**
  * Wraps `CodexAppServerClientFactory` so every `thread/start`, `thread/resume`, and `thread/fork`
  * (on both `client.request` and `client.raw.request`) carries the session's unified Codex
@@ -237,48 +292,18 @@ export function makeCodexClientFactoryLayer(hooks: CodexClientFactoryHooks) {
       CodexAdapterSupport.CodexAppServerClientFactory.of({
         open: (openInput) =>
           Effect.map(factory.open(openInput), (client) => {
-            const rewriteParams = (method: string, params: unknown): unknown => {
-              if (method === "turn/start" && params && typeof params === "object") {
-                const turn = params as { readonly threadId?: unknown; readonly additionalContext?: object };
-                const entries = hooks.getRuleEntries?.(String(turn.threadId));
-                return entries && Object.keys(entries).length > 0
-                  ? { ...turn, additionalContext: { ...turn.additionalContext, ...entries } }
-                  : params;
-              }
-              if (
-                (method !== "thread/start" &&
-                  method !== "thread/resume" &&
-                  method !== "thread/fork") ||
-                !params ||
-                typeof params !== "object"
-              ) {
-                return params;
-              }
-              const rec = params as Record<string, unknown>;
-              const rawCfg =
-                rec.config && typeof rec.config === "object" && !Array.isArray(rec.config)
-                  ? (rec.config as Record<string, unknown>)
-                  : undefined;
-              const envThreadId =
-                typeof rawCfg?.[CODEX_THREAD_ENV_KEY] === "string"
-                  ? (rawCfg[CODEX_THREAD_ENV_KEY] as string)
-                  : openInput.threadId;
-              const cfg = hooks.getConfig(envThreadId);
-              if (!cfg) return params;
-              return { ...rec, config: applyCodexCompactionConfig(rawCfg, cfg) };
-            };
             const baseRequest = client.request.bind(client) as (
               m: string,
               p: unknown,
             ) => Effect.Effect<unknown, unknown>;
             const wrappedRequest = ((method: string, params: unknown) =>
-              baseRequest(method, rewriteParams(method, params))) as typeof client.request;
+              baseRequest(method, rewriteCodexRequestParams(method, params, openInput.threadId, hooks))) as typeof client.request;
             const baseRawRequest = client.raw.request.bind(client.raw) as (
               m: string,
               p: unknown,
             ) => Effect.Effect<unknown, unknown>;
             const wrappedRawRequest = ((method: string, params: unknown) =>
-              baseRawRequest(method, rewriteParams(method, params))) as typeof client.raw.request;
+              baseRawRequest(method, rewriteCodexRequestParams(method, params, openInput.threadId, hooks))) as typeof client.raw.request;
             return {
               ...client,
               request: wrappedRequest,

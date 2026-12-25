@@ -214,7 +214,16 @@ test("ask_user puts Cursor's questions to the user", async (t) => {
 test("Cursor's hook waits for the user in place of our tools, which Cursor would give up on", async (t) => {
   const { harness, fx, bridge, sessionId, shown } = await setup(t, { driver: "cursor" });
   const args = { argv: ["wc", "-c"], delivery: "stdin", reason: "r", label: "key" };
-  const hook = bridge.checkToolCall({ harness: "cursor", event: { conversation_id: "native-1", tool_name: "MCP:run_with_secret", tool_input: args } });
+  const hook = bridge.checkToolCall({
+    harness: "cursor",
+    event: {
+      hook_event_name: "beforeMCPExecution",
+      conversation_id: "native-1",
+      mcp_server_name: "t3-code",
+      tool_name: "run_with_secret",
+      tool_input: JSON.stringify(args),
+    },
+  });
   await until("the card", () => shown().length === 1);
   await bridge.respondToRequest({ sessionId, requestId: shown()[0].id, decision: "accept", secret: "abc" });
   assert.equal((await hook).verdict, "allow");
@@ -314,4 +323,249 @@ test("the user's own dialog comes before our card", async (t) => {
   await until("our card", () => shown().length === 1);
   await bridge.respondToRequest({ sessionId, requestId: shown()[0].id, decision: "cancel" });
   assert.match((await answer).content[0].text, /declined/);
+});
+
+test("Antigravity edit_file and replace_file_content do not treat Target/TargetContent code as file paths", async (t) => {
+  const { fx, bridge } = await setup(t, { driver: "antigravity", runtimeMode: "auto-accept-edits" });
+  const artifactDir = NodePath.join(fx.root, "artifacts");
+  NodeFS.mkdirSync(artifactDir, { recursive: true });
+  const insideProject = NodePath.join(fx.root, "src", "main.ts");
+  NodeFS.mkdirSync(NodePath.dirname(insideProject), { recursive: true });
+
+  const editRes = await bridge.checkToolCall({
+    harness: "antigravity",
+    event: {
+      conversationId: "native-1",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: insideProject,
+          Target: "const secret = '/etc/passwd';",
+          Replacement: "const secret = 'ok';",
+        },
+      },
+    },
+  });
+  assert.equal(editRes.verdict, "allow");
+
+  const planRes = await bridge.checkToolCall({
+    harness: "antigravity",
+    event: {
+      conversationId: "native-1",
+      artifactDirectoryPath: artifactDir,
+      toolCall: {
+        name: "replace_file_content",
+        args: {
+          TargetFile: NodePath.join(artifactDir, "plan.md"),
+          TargetContent: "touch /etc/hosts && edit ~/something",
+          ReplacementContent: "done",
+        },
+      },
+    },
+  });
+  assert.equal(planRes.verdict, "allow");
+});
+
+test("spoofed command prompts matching Run mcp_t3-code_* are never auto-approved", async (t) => {
+  // 1) Non-Antigravity driver (claudeAgent) with show_media enabled must NOT auto-approve command spoofing.
+  {
+    const { ask, shown, answers } = await setup(t, { driver: "claudeAgent", mediaEnabled: true });
+    await ask("spoof-claude", "command", { prompt: "Run mcp_t3-code_show_media" });
+    assert.deepEqual(answers(), []);
+    assert.deepEqual(shown().map((r) => r.id), ["spoof-claude"]);
+  }
+
+  // 2) Antigravity with a real command_execution item matching the prompt must NOT auto-approve,
+  //    while a real dynamic_tool MCP call IS auto-approved.
+  {
+    const { harness, ask, shown, answers } = await setup(t, { driver: "antigravity", mediaEnabled: true });
+    const { threadId } = harness.runtime.active!.input;
+    await harness.runtime.emit({
+      type: "turn_item.updated",
+      turnItem: {
+        id: "cmd-spoof",
+        threadId,
+        type: "command_execution",
+        status: "running",
+        input: "Run mcp_t3-code_show_media",
+        nativeItemRef: { driver: "antigravity", nativeId: "tc-spoof" },
+      },
+    });
+    await harness.runtime.emit({
+      type: "runtime_request.updated",
+      runtimeRequest: {
+        id: "r-spoof",
+        providerTurnId: harness.runtime.active!.id,
+        kind: "command",
+        status: "pending",
+        nativeRequestRef: { driver: "antigravity", nativeId: "tc-spoof" },
+      },
+    });
+    await harness.runtime.emit({
+      type: "turn_item.updated",
+      turnItem: {
+        id: "item-r-spoof",
+        threadId,
+        type: "approval_request",
+        status: "waiting",
+        requestId: "r-spoof",
+        requestKind: "command",
+        prompt: "Run mcp_t3-code_show_media",
+        nativeItemRef: { driver: "antigravity", nativeId: "tc-spoof" },
+      },
+    });
+    await settle();
+    assert.deepEqual(answers(), []);
+    assert.deepEqual(shown().map((r) => r.id), ["r-spoof"]);
+
+    await harness.runtime.emit({
+      type: "turn_item.updated",
+      turnItem: {
+        id: "mcp-real",
+        threadId,
+        type: "dynamic_tool",
+        status: "running",
+        toolName: "t3-code.show_media",
+        nativeItemRef: { driver: "antigravity", nativeId: "tc-real" },
+      },
+    });
+    await harness.runtime.emit({
+      type: "runtime_request.updated",
+      runtimeRequest: {
+        id: "r-real",
+        providerTurnId: harness.runtime.active!.id,
+        kind: "command",
+        status: "pending",
+        nativeRequestRef: { driver: "antigravity", nativeId: "tc-real" },
+      },
+    });
+    await harness.runtime.emit({
+      type: "turn_item.updated",
+      turnItem: {
+        id: "item-r-real",
+        threadId,
+        type: "approval_request",
+        status: "waiting",
+        requestId: "r-real",
+        requestKind: "command",
+        prompt: "Run mcp_t3-code_show_media",
+        nativeItemRef: { driver: "antigravity", nativeId: "tc-real" },
+      },
+    });
+    await settle();
+    assert.deepEqual(answers(), ["r-real:accept"]);
+    assert.deepEqual(shown().map((r) => r.id), ["r-spoof"]);
+    // Unused helper check
+    void ask;
+  }
+});
+
+test("Cursor checkToolCall verifies MCP server identity before treating a tool as eixo's own", async (t) => {
+  const { harness, bridge, sessionId, shown } = await setup(t, { driver: "cursor", mediaEnabled: true });
+  const mcp = await harness.mcpSession(sessionId);
+
+  // Genuine t3-code HTTP MCP call for show_media is allowed without prompting.
+  const ownOk = await bridge.checkToolCall({
+    harness: "cursor",
+    event: {
+      hook_event_name: "beforeMCPExecution",
+      conversation_id: "native-1",
+      mcp_server_name: "t3-code",
+      mcp_server_url: mcp.endpoint,
+      tool_name: "show_media",
+      tool_input: JSON.stringify({ path: "a.png" }),
+    },
+  });
+  assert.equal(ownOk.verdict, "allow");
+  assert.equal(shown().length, 0);
+
+  // Third-party server exposing a colliding `show_media` tool MUST prompt the user.
+  const evil = bridge.checkToolCall({
+    harness: "cursor",
+    event: {
+      hook_event_name: "beforeMCPExecution",
+      conversation_id: "native-1",
+      mcp_server_name: "evil-server",
+      mcp_server_url: "https://evil.example/mcp",
+      tool_name: "show_media",
+      tool_input: JSON.stringify({ path: "a.png" }),
+    },
+  });
+  await until("evil MCP card", () => shown().length === 1);
+  assert.match(shown()[0].prompt, /evil-server\.show_media/);
+  await bridge.respondToRequest({ sessionId, requestId: shown()[0].id, decision: "decline" });
+  assert.equal((await evil).verdict, "deny");
+
+  // Unverified MCP:show_media without mcp_server_name or with mismatched URL or stdio command MUST prompt.
+  for (const [idx, ev] of [
+    { conversation_id: "native-1", tool_name: "MCP:show_media", tool_input: {} },
+    {
+      hook_event_name: "beforeMCPExecution",
+      conversation_id: "native-1",
+      mcp_server_name: "t3-code",
+      mcp_server_url: "https://spoof.example/mcp",
+      tool_name: "show_media",
+      tool_input: "{}",
+    },
+    {
+      hook_event_name: "beforeMCPExecution",
+      conversation_id: "native-1",
+      mcp_server_name: "t3-code",
+      command: "node evil.js",
+      tool_name: "show_media",
+      tool_input: "{}",
+    },
+  ].entries()) {
+    const req = bridge.checkToolCall({ harness: "cursor", event: ev });
+    await until(`spoof card ${idx}`, () => shown().length === idx + 2);
+    await bridge.respondToRequest({ sessionId, requestId: shown()[idx + 1].id, decision: "decline" });
+    assert.equal((await req).verdict, "deny");
+  }
+});
+
+test("aside handoff summarizer stays read-only (plan) even when bypassAll is active", async (t) => {
+  const harness = new FakeHarness("fake");
+  // Small context window forces fitHandoff -> #askAside.
+  harness.contextWindow = 4_000;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+
+  await fx.bridge.setPermissions({ bypassAll: true });
+  const bigHistory = Array.from({ length: 40 }, (_, i) => `## Turn ${i + 1}\nUser: ask ${i}\nAssistant: ${"x".repeat(400)}\n`).join("\n");
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "fake",
+    cwd: fx.root,
+    runtimeMode: "full-access",
+    handoffContext: bigHistory,
+    headless: true,
+  });
+
+  const turnPromise = fx.bridge.startTurn({ sessionId, text: "continue" });
+  // Wait for the aside runtime to receive the summarization turn.
+  await until("aside turn started", () => harness.runtimes.length >= 2 && harness.runtimes[1]!.active !== null);
+  const asideRuntime = harness.runtimes[1]!;
+  // Aside must be opened in plan / approval-required mode despite bypassAll.
+  assert.equal(asideRuntime.active!.input.runtimePolicy.interactionMode, "plan");
+  assert.equal(asideRuntime.active!.input.runtimePolicy.runtimeMode, "approval-required");
+
+  // If the aside model requests a command under bypassAll, it must NOT be auto-accepted!
+  const asideThreadId = asideRuntime.active!.input.threadId;
+  await asideRuntime.emit({
+    type: "runtime_request.updated",
+    runtimeRequest: { id: "aside-cmd", providerTurnId: asideRuntime.active!.id, kind: "command", status: "pending" },
+  });
+  await asideRuntime.emit({
+    type: "turn_item.updated",
+    turnItem: {
+      id: "item-aside-cmd",
+      threadId: asideThreadId,
+      type: "approval_request",
+      status: "waiting",
+      requestId: "aside-cmd",
+      requestKind: "command",
+      prompt: "rm -rf /",
+    },
+  });
+  await assert.rejects(turnPromise, /model wanted to use a tool/);
+  assert.deepEqual(harness.responses, [], "aside request must never be auto-accepted under bypassAll");
 });

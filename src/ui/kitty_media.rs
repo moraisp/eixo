@@ -70,7 +70,85 @@ fn stop_child_proc(child: &mut Option<Child>) {
     }
 }
 
+const MAX_IMAGE_DECODE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_DECODE_PIXELS: u64 = 64_000_000;
+const MEDIA_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn ffmpeg_file_input(path: &str) -> String {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    format!("file:{}", abs.to_string_lossy())
+}
+
+fn is_safe_magick_path(path_str: &str) -> bool {
+    !path_str.is_empty()
+        && !path_str.starts_with('-')
+        && !path_str.starts_with('@')
+        && !path_str.contains([':', '[', ']'])
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout_pipe {
+            let _ = s.take(4 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr_pipe {
+            let _ = s.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return Err("command timed out".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn spawn_audio_player(source: &str, start_secs: f32) -> Option<Child> {
+    let abs = fs::canonicalize(source).ok()?;
+    let abs_str = abs.to_string_lossy();
+    let file_uri = format!("file:{abs_str}");
     let ss = format!("{:.2}", start_secs.max(0.0));
     if let Ok(c) = Command::new("ffplay")
         .args([
@@ -79,9 +157,12 @@ fn spawn_audio_player(source: &str, start_secs: f32) -> Option<Child> {
             "-autoexit",
             "-loglevel",
             "quiet",
+            "-protocol_whitelist",
+            "file,pipe",
             "-ss",
             &ss,
-            source,
+            "-i",
+            &file_uri,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -93,7 +174,8 @@ fn spawn_audio_player(source: &str, start_secs: f32) -> Option<Child> {
     if start_secs < 0.5 {
         for bin in ["pw-play", "paplay", "aplay"] {
             if let Ok(c) = Command::new(bin)
-                .arg(source)
+                .arg("--")
+                .arg(&abs)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -242,9 +324,20 @@ pub fn kitty_supported_from_env(
 }
 
 pub fn detect_kitty_support() -> bool {
+    let force_kitty = std::env::var("EIXO_FORCE_KITTY").ok();
+    let forced = matches!(force_kitty.as_deref(), Some("1" | "true" | "TRUE" | "yes"));
+    // Inside tmux/screen/zellij, raw Kitty graphics escape sequences without DCS passthrough
+    // produce blank boxes; fall back to halfblock/glyphs unless the user forces Kitty.
+    if !forced
+        && ["TMUX", "STY", "ZELLIJ"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
     kitty_supported_from_env(
         std::env::var("EIXO_NO_KITTY").ok().as_deref(),
-        std::env::var("EIXO_FORCE_KITTY").ok().as_deref(),
+        force_kitty.as_deref(),
         std::env::var("KITTY_WINDOW_ID").ok().as_deref(),
         std::env::var("TERM_PROGRAM").ok().as_deref(),
         std::env::var("TERM").ok().as_deref(),
@@ -307,7 +400,11 @@ fn read_own_file(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if fs::metadata(path).ok()?.uid() != unsafe { libc::geteuid() } {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
             return None;
         }
     }
@@ -659,13 +756,17 @@ fn try_palette_png8_compact(path: &Path, max_bytes: usize, max_edge: u32) -> Opt
     let edges = candidate_display_edges(max_edge);
     let pid = std::process::id();
     let seq = PNG8_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = native_media_root().join("tmp");
+    let root = native_media_root();
+    if ensure_private_media_dir(&root).is_err() {
+        return None;
+    }
+    let tmp_dir = root.join("tmp");
     if ensure_private_media_dir(&tmp_dir).is_err() {
         return None;
     }
     let tmp_path = tmp_dir.join(format!("png8_{pid}_{seq}.png"));
     let path_str = path.to_string_lossy();
-    let can_use_magick = !path_str.contains(':');
+    let can_use_magick = is_safe_magick_path(&path_str);
     let src_frame0 = format!("{path_str}[0]");
     let png8_dst = format!("PNG8:{}", tmp_path.to_string_lossy());
 
@@ -674,26 +775,22 @@ fn try_palette_png8_compact(path: &Path, max_bytes: usize, max_edge: u32) -> Opt
     if can_use_magick {
         for &edge in &edges {
             let resize_arg = format!("{edge}x{edge}>");
-            let status = Command::new("magick")
-                .args([
-                    &src_frame0,
-                    "-auto-orient",
-                    "+repage",
-                    "-strip",
-                    "-resize",
-                    &resize_arg,
-                    "-colors",
-                    "256",
-                    &png8_dst,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let Ok(st) = status else {
+            let mut cmd = Command::new("magick");
+            cmd.args([
+                &src_frame0,
+                "-auto-orient",
+                "+repage",
+                "-strip",
+                "-resize",
+                &resize_arg,
+                "-colors",
+                "256",
+                &png8_dst,
+            ]);
+            let Ok(out) = run_command_with_timeout(cmd, MEDIA_CMD_TIMEOUT) else {
                 break;
             };
-            if !st.success() {
+            if !out.status.success() {
                 break;
             }
             magick_ok = true;
@@ -713,38 +810,36 @@ fn try_palette_png8_compact(path: &Path, max_bytes: usize, max_edge: u32) -> Opt
     }
 
     // Fallback to ffmpeg Lanczos + 256-color sierra2_4a palette (no hqdn3d spatial blur).
-    let src_str = path.to_string_lossy().to_string();
+    let src_uri = ffmpeg_file_input(&path.to_string_lossy());
     let dst_str = tmp_path.to_string_lossy().to_string();
     for &edge in &edges {
         let fc = format!(
             "scale='min({edge},iw)':'min({edge},ih)':force_original_aspect_ratio=decrease:flags=lanczos,\
              split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=single[p];[s1][p]paletteuse=dither=sierra2_4a"
         );
-        let status = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                &src_str,
-                "-filter_complex",
-                &fc,
-                "-compression_level",
-                "9",
-                "-frames:v",
-                "1",
-                "-update",
-                "1",
-                &dst_str,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let Ok(st) = status else {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            &src_uri,
+            "-filter_complex",
+            &fc,
+            "-compression_level",
+            "9",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            &dst_str,
+        ]);
+        let Ok(out) = run_command_with_timeout(cmd, MEDIA_CMD_TIMEOUT) else {
             break;
         };
-        if !st.success() {
+        if !out.status.success() {
             break;
         }
         if let Ok(buf) = fs::read(&tmp_path) {
@@ -761,18 +856,43 @@ fn try_palette_png8_compact(path: &Path, max_bytes: usize, max_edge: u32) -> Opt
 }
 
 /// The file as it is, if it is a PNG that is small enough.
+/// Peeks the 24-byte PNG header first so non-PNGs never trigger a full read/decode on the UI thread.
 fn read_small_png(path: &Path, max_bytes: usize, max_edge: u32) -> Option<Vec<u8>> {
-    if fs::metadata(path).ok()?.len() > max_bytes as u64 {
+    use std::io::Read;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes as u64 {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-    let fits = png_dimensions_from_bytes(&bytes).is_none_or(|(w, h)| w.max(h) <= max_edge);
-    (is_png && fits).then_some(bytes)
+    let mut f = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 24];
+    f.read_exact(&mut hdr).ok()?;
+    if !hdr.starts_with(b"\x89PNG\r\n\x1a\n") || &hdr[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let h = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    if w == 0 || h == 0 || w.max(h) > max_edge {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    bytes.extend_from_slice(&hdr);
+    f.take((max_bytes as u64).saturating_sub(24))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
 }
 
 /// Makes a PNG of any image, as large as the limits allow. Can take seconds.
 fn convert_to_png(path: &Path, max_bytes: usize, max_edge: u32) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_DECODE_FILE_BYTES {
+        return None;
+    }
+    if let Ok((w, h)) = image::image_dimensions(path) {
+        if u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_DECODE_PIXELS {
+            return None;
+        }
+    }
     if let Some(png8) = try_palette_png8_compact(path, max_bytes, max_edge) {
         return Some(png8);
     }
@@ -983,6 +1103,15 @@ impl KittyMediaManager {
         if let Some(cached) = self.halfblock_thumbs.get(&key) {
             return Some(cached.clone());
         }
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_IMAGE_DECODE_FILE_BYTES {
+            return None;
+        }
+        if let Ok((w, h)) = image::image_dimensions(path) {
+            if u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_DECODE_PIXELS {
+                return None;
+            }
+        }
         let img = image::open(path).ok()?;
         self.dim_cache
             .entry(stamp)
@@ -1144,6 +1273,11 @@ impl KittyMediaManager {
         let now = Instant::now();
         let fps_cap = crate::state::settings::clamp_video_preview_fps(self.max_video_fps) as f32;
         for v in self.videos.values_mut() {
+            if let Some(ref mut child) = v.audio_child {
+                if let Ok(Some(_)) = child.try_wait() {
+                    v.audio_child = None;
+                }
+            }
             if !v.playing || v.frames.is_empty() {
                 continue;
             }
@@ -1757,6 +1891,13 @@ impl KittyMediaManager {
                 video.stop_audio();
             }
         }
+        // Stop modal-owned audio players (slot_id >= 0x8000_0000) when their viewer closes.
+        for (&id, audio) in &mut self.audios {
+            if audio.playing && id >= 0x8000_0000 && !is_shown(id) {
+                audio.playing = false;
+                audio.stop_child();
+            }
+        }
         if self.videos.len() > MAX_VIDEOS {
             self.videos
                 .retain(|&id, video| video.playing || is_shown(id));
@@ -2129,18 +2270,15 @@ const art = mod.render(src);
 if (!art || !Array.isArray(art.plain) || art.plain.length === 0) process.exit(2);
 process.stdout.write(JSON.stringify(art.plain));
 "#;
-    let out = Command::new("node")
-        .args([
-            "--input-type=module",
-            "-e",
-            script,
-            &entry_str,
-            &B64.encode(source.as_bytes()),
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("node");
+    cmd.args([
+        "--input-type=module",
+        "-e",
+        script,
+        &entry_str,
+        &B64.encode(source.as_bytes()),
+    ]);
+    let out = run_command_with_timeout(cmd, std::time::Duration::from_secs(15)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2161,20 +2299,21 @@ fn parse_ffprobe_rate(raw: &str) -> Option<f32> {
 }
 
 fn ffprobe_duration_size_fps(path: &str) -> (u32, u32, f32, f32) {
-    let Ok(out) = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-            path,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let file_uri = ffmpeg_file_input(path);
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_format",
+        "-i",
+        &file_uri,
+    ]);
+    let Ok(out) = run_command_with_timeout(cmd, std::time::Duration::from_secs(15)) else {
         return (0, 0, 0.0, 24.0);
     };
     if !out.status.success() {
@@ -2244,16 +2383,13 @@ fn make_cached(
     made
 }
 
-/// Runs a tool that has nothing to say but whether it worked.
+/// Runs a tool that has nothing to say but whether it worked, with a hard timeout.
 fn run_quietly(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("{program}: {e}"))?;
-    status
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let out =
+        run_command_with_timeout(cmd, MEDIA_CMD_TIMEOUT).map_err(|e| format!("{program}: {e}"))?;
+    out.status
         .success()
         .then_some(())
         .ok_or_else(|| format!("{program} failed"))
@@ -2316,14 +2452,17 @@ fn prepare_direct_media_blocking(path: &str, kind: &str, max_fps: u8) -> Result<
             };
             make_cached(&frames_dir, |dir| {
                 fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                let file_uri = ffmpeg_file_input(path);
                 run_quietly(
                     "ffmpeg",
                     &[
                         "-y",
                         "-v",
                         "error",
+                        "-protocol_whitelist",
+                        "file,pipe",
                         "-i",
-                        path,
+                        &file_uri,
                         filter_kind,
                         &filter,
                         "-compression_level",
@@ -2372,14 +2511,17 @@ fn prepare_direct_media_blocking(path: &str, kind: &str, max_fps: u8) -> Result<
             let (_, _, dur, _) = ffprobe_duration_size_fps(path);
             let wave = root.join("audio").join(format!("{digest}.png"));
             make_cached(&wave, |file| {
+                let file_uri = ffmpeg_file_input(path);
                 run_quietly(
                     "ffmpeg",
                     &[
                         "-y",
                         "-v",
                         "error",
+                        "-protocol_whitelist",
+                        "file,pipe",
                         "-i",
-                        path,
+                        &file_uri,
                         "-filter_complex",
                         "color=c=#0f172a:s=840x180[bg];[0:a]showwavespic=s=820x156:colors=#38bdf8|#a855f7:split_channels=1[fg];[bg][fg]overlay=10:12",
                         "-frames:v",
@@ -2524,11 +2666,37 @@ fn prepare_direct_media_blocking(path: &str, kind: &str, max_fps: u8) -> Result<
                 let url = format!("file://{encoded}");
                 let size = format!("--window-size={win_size}");
                 let screenshot = format!("--screenshot={}", file.display());
-                let args = ["--headless=new", "--disable-gpu", &size, &screenshot, &url];
-                ["chromium", "google-chrome", "chromium-browser"]
+                static CHROME_SEQ: AtomicU64 = AtomicU64::new(0);
+                let seq = CHROME_SEQ.fetch_add(1, Ordering::Relaxed);
+                let profile_dir = root
+                    .join("tmp")
+                    .join(format!("chrome-profile-{}-{seq}", std::process::id()));
+                let _ = ensure_private_media_dir(&root.join("tmp"));
+                let _ = ensure_private_media_dir(&profile_dir);
+                let user_data_arg = format!("--user-data-dir={}", profile_dir.display());
+                // Always isolate local HTML preview captures from outbound network, localhost SSRF,
+                // and the user's real browser profile/cookies/extensions.
+                let args = [
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--disable-extensions",
+                    "--no-first-run",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--host-resolver-rules=MAP * ~NOTFOUND",
+                    "--proxy-server=http://127.0.0.1:9",
+                    "--proxy-bypass-list=<-loopback>",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    &user_data_arg,
+                    &size,
+                    &screenshot,
+                    &url,
+                ];
+                let ok = ["chromium", "google-chrome", "chromium-browser"]
                     .iter()
-                    .any(|browser| run_quietly(browser, &args).is_ok() && file.is_file())
-                    .then_some(())
+                    .any(|browser| run_quietly(browser, &args).is_ok() && file.is_file());
+                let _ = fs::remove_dir_all(&profile_dir);
+                ok.then_some(())
                     .ok_or("headless Chromium unavailable (press v for HTML source)".into())
             })?;
             let (hw, hh) = image::image_dimensions(&snap).unwrap_or(if is_hq {

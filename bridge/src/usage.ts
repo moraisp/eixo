@@ -121,17 +121,17 @@ export function computeQuotaPill(
 
 export function effectiveLimitsWithCursorFallback(
   driverKind: string,
-  limits: ServerProviderUsageLimits | null | undefined,
+  limits: KnownLimits | null | undefined,
   cursorDashboard?: CursorDashboardUsageResult | null,
-): ServerProviderUsageLimits | null | undefined {
+): KnownLimits | null | undefined {
   if (
     driverKind === "cursor" &&
-    (limits?.windows?.length ?? 0) === 0 &&
+    ((limits?.windows?.length ?? 0) === 0 || limits?.stale === true) &&
     cursorDashboard &&
     cursorDashboard.windows.length > 0
   ) {
     return {
-      checkedAt: limits?.checkedAt ?? new Date().toISOString(),
+      checkedAt: cursorDashboard.spend?.checkedAt ?? new Date().toISOString(),
       windows: cursorDashboard.windows.map((w) => ({
         id: w.id,
         kind: w.kind,
@@ -140,6 +140,7 @@ export function effectiveLimitsWithCursorFallback(
         ...(w.resetsAt ? { resetsAt: w.resetsAt } : {}),
         ...(w.windowDurationMins ? { windowDurationMins: w.windowDurationMins } : {}),
       })),
+      stale: false,
     };
   }
   return limits;
@@ -228,7 +229,7 @@ export function serializeUsagePayload(
     oscApp: driverToOscApp(driverKind),
     source: USAGE_SOURCE_LABELS[driverKind] ?? null,
     windows,
-    stale: limits?.stale === true,
+    stale: effectiveLimits?.stale === true,
     spend: effectiveSpend,
     quotaPill: computeQuotaPill(effectiveLimits, effectiveSpend),
     unavailable,

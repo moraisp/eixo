@@ -35,4 +35,10 @@ export class ItemDetails extends Map<string, OrchestrationV2TurnItem> {
     this.#chars.delete(id);
     return super.delete(id);
   }
+
+  override clear(): void {
+    this.#chars.clear();
+    this.#total = 0;
+    super.clear();
+  }
 }

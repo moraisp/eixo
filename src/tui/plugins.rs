@@ -343,14 +343,16 @@ impl Ui {
         let stamps = ConfigStamps::now();
         let before = std::mem::replace(&mut self.config_stamps, stamps);
         let mut changed = false;
-        let mut reload_plugins = stamps.plugins != before.plugins;
+        let plugins_changed_on_disk = stamps.plugins != before.plugins;
         if stamps.settings != before.settings {
-            let plugins = self.app.settings.plugins.clone();
             changed |= self.take_settings(Settings::load());
-            reload_plugins |= self.app.settings.plugins != plugins;
         }
-        if reload_plugins {
-            self.load_plugins();
+        // Plugins are unsandboxed Lua; never auto-execute new/edited plugin files on disk
+        // silently while an agent may have written them. User-initiated toggles in `/settings`
+        // still call `load_plugins()` immediately.
+        if plugins_changed_on_disk {
+            self.app
+                .set_toast("Plugins changed on disk — restart eixo to load them");
             changed = true;
         }
         changed |= self.reload_theme();
@@ -360,23 +362,32 @@ impl Ui {
 
     /// Goes on with what the settings file says now, and with what was wrong in it.
     pub(super) fn take_settings(&mut self, read: (Settings, Option<String>)) -> bool {
-        let (settings, problem) = read;
+        let (raw_settings, problem) = read;
         let app = &mut self.app;
         if let Some(problem) = &problem {
             app.set_toast(problem.clone());
         }
         // A file that cannot be read is most likely being written.
-        if problem.is_some() && settings == Settings::default() {
+        if problem.is_some() && raw_settings == Settings::default() {
             return true;
         }
-        // An agent can write that file, so it does not change what agents may do.
-        let settings = settings.with_permissions_of(&app.settings);
+        // An agent can write that file, so it does not change what agents may do or run.
+        let settings = raw_settings.clone().with_permissions_of(&app.settings);
+        let restart_only_changed = settings != raw_settings;
         if settings == app.settings {
+            if restart_only_changed && problem.is_none() {
+                app.set_toast(
+                    "Hooks, permissions, plugins and bar commands take effect on restart",
+                );
+                return true;
+            }
             return problem.is_some();
         }
         app.use_settings(settings);
         if let Some(mistake) = look_problem(app).filter(|_| problem.is_none()) {
             app.set_toast(mistake);
+        } else if restart_only_changed && problem.is_none() {
+            app.set_toast("Hooks, permissions, plugins and bar commands take effect on restart");
         }
         sync_compaction_config(app, &self.client);
         sync_recovery_config(app, &self.client);
@@ -640,8 +651,10 @@ fn log(plugin: &str, text: &str) {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path);
+        .mode(0o600)
+        .open(&path);
     if let Ok(mut file) = file {
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         let _ = writeln!(file, "{} {plugin}: {text}", now_secs());
     }
 }

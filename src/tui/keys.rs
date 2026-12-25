@@ -40,7 +40,9 @@ impl Ui {
         }
         if app.pending_ctrl_x {
             app.pending_ctrl_x = false;
-            if matches!(kev.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+            if matches!(kev.code, KeyCode::Char('e') | KeyCode::Char('E'))
+                && !kev.modifiers.intersects(KeyModifiers::ALT)
+            {
                 *editor_requested = true;
                 return;
             }
@@ -424,7 +426,9 @@ impl Ui {
                 jump_and_expand_find(app, last_areas);
             }
         } else if matches!(app.overlay, Overlay::None) && app.role == PaneRole::Main {
+            let mut pasted = pasted;
             if paste_into_request(app, &pasted) {
+                unsafe { pasted.as_bytes_mut().fill(0) };
                 return;
             }
             handle_smart_text_paste(app, &pasted);

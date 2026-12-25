@@ -10,7 +10,9 @@ import { execFileAsync, expectReply, once, skip } from "../suite.mjs";
 /** The user's real folder. Nothing here may write to it. */
 const REAL_CONFIG_DIR =
   process.env.EIXO_CONFIG_DIR?.trim() ||
-  NodePath.join(process.env.XDG_CONFIG_HOME || NodePath.join(NodeOS.homedir(), ".config"), "eixo");
+  (process.platform === "darwin"
+    ? NodePath.join(NodeOS.homedir(), "Library", "Application Support", "eixo")
+    : NodePath.join(process.env.XDG_CONFIG_HOME || NodePath.join(NodeOS.homedir(), ".config"), "eixo"));
 
 export function binaryChecks(s) {
   const { harness, root } = s;
@@ -161,6 +163,10 @@ export function binaryChecks(s) {
         }
         const lost = others.flatMap((text) => text.match(/\{\w+\}/g)).filter((item) => !texts.join(" ").includes(item));
         if (lost.length > 0) throw new Error(`${lost.join(", ")} went missing from the bar: ${JSON.stringify(bar)}`);
+        await execFileAsync(TUI_BIN, ["customize", "check"], {
+          cwd: dir,
+          env: { ...process.env, EIXO_CONFIG_DIR: configDir, EIXO_DATA_DIR: root },
+        });
         return `the bar ends with ${JSON.stringify(texts.at(-1))}`;
       } finally {
         await s.closeSession(sessionId);

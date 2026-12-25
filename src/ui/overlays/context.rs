@@ -212,7 +212,7 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
     render_row(frame, 2, Line::from(gauge_spans));
 
     // Make the visual gauge bar directly clickable to pick a percentage (snapped to 5%)!
-    if 2 < inner.height.saturating_sub(1) {
+    if 2 < inner.height {
         let bar_x = inner.x.saturating_add(label_prefix.width() as u16);
         let bar_y = inner.y.saturating_add(2);
         let total_visual_w = bar_cells + usize::from(thr_col.is_some());
@@ -277,7 +277,7 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
             let rem_tok = win.saturating_sub(used);
             let chosen_tok = cfg
                 .auto_compact_percent
-                .map(|pct| (win * u64::from(pct)) / 100);
+                .map(|pct| win.saturating_mul(u64::from(pct)) / 100);
             let target_suffix = match (chosen_tok, app.auto_compact_threshold) {
                 (Some(chosen), Some(point)) if point < chosen => {
                     format!(" · harness cap {}", format_tok_short(point))
@@ -348,8 +348,12 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
                     CacheWarmth::ExpiringSoon => ("◐ ", t.yellow),
                     CacheWarmth::Expired => ("○ ", t.red),
                 };
+                let recommend_floor = app
+                    .context_window
+                    .filter(|&w| w > 0)
+                    .map_or(200_000, |w| (w / 2).min(200_000));
                 let recommend = warmth == CacheWarmth::Expired
-                    && app.used_tokens.unwrap_or(0) >= 200_000
+                    && app.used_tokens.unwrap_or(0) >= recommend_floor
                     && crate::state::settings::normalize_idle_compaction_mode(
                         &app.settings.idle_compaction_mode,
                     ) == "on_return";
@@ -540,7 +544,7 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
                 Span::styled(mode_note, Style::default().fg(t.muted)),
             ]),
         );
-        if 8 < inner.height.saturating_sub(1) {
+        if 8 < inner.height {
             push_clamped_hit(
                 &mut hits,
                 inner,
@@ -600,7 +604,7 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
         let mut cx = inner
             .x
             .saturating_add((arrow.width() + label_str.width()) as u16);
-        if 9 < inner.height.saturating_sub(1) {
+        if 9 < inner.height {
             push_clamped_hit(
                 &mut hits,
                 inner,
@@ -614,7 +618,7 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
             );
         }
         cx = cx.saturating_add((minus_lbl.width() + val_lbl.width()) as u16);
-        if 9 < inner.height.saturating_sub(1) {
+        if 9 < inner.height {
             push_clamped_hit(
                 &mut hits,
                 inner,
@@ -654,7 +658,7 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
                     Style::default().fg(t.muted)
                 };
                 spans.push(Span::styled(plbl, pstyle));
-                if 9 < inner.height.saturating_sub(1) {
+                if 9 < inner.height {
                     push_clamped_hit(
                         &mut hits,
                         inner,
@@ -702,7 +706,7 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
                 Span::styled(compact_btn_lbl, compact_style),
             ]),
         );
-        if 11 < inner.height.saturating_sub(1) {
+        if 11 < inner.height {
             let x0 = inner.x.saturating_add(arrow.width() as u16);
             let w0 = compact_btn_lbl.width() as u16;
             push_clamped_hit(

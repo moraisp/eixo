@@ -45,7 +45,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "eixo"
+def _default_cache_dir() -> Path:
+    explicit = os.environ.get("EIXO_CACHE_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "eixo"
+    return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "eixo"
+
+
+CACHE_DIR = _default_cache_dir()
 STATE_PATH = CACHE_DIR / "herdr-hook-state.json"
 LOCK_PATH = CACHE_DIR / "herdr-hook.lock"
 LOG_PATH = CACHE_DIR / "herdr-hook.log"
@@ -121,7 +130,11 @@ def state_lock() -> Iterator[dict[str, dict[str, Any]]]:
                     state = {}
             yield state
             tmp = STATE_PATH.with_name(f"{STATE_PATH.name}.tmp-{os.getpid()}")
-            tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
             os.chmod(tmp, 0o600)
             os.replace(tmp, STATE_PATH)
         finally:
@@ -910,6 +923,19 @@ def format_bg_header(label: str, command: str) -> str:
     return "\n".join(parts) + "\n"
 
 
+_NON_SGR_ESC = re.compile(
+    rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    rb"|\x1b[PX^_].*?\x1b\\"
+    rb"|\x1b\[[0-9;?]*[A-LN-Za-ln-z]"
+    rb"|\x1b[@-Z\\-_]",
+    re.DOTALL,
+)
+
+
+def _strip_dangerous_escapes(chunk: bytes) -> bytes:
+    return _NON_SGR_ESC.sub(b"", chunk)
+
+
 def watch_bg(log_file: str = "", label: str = "background task", command: str = "") -> int:
     label, command = plain(label), plain(command)
     emit_osc7501("working", "eixo", label)
@@ -929,7 +955,7 @@ def watch_bg(log_file: str = "", label: str = "background task", command: str = 
                     # As bytes, as a character may only be half written yet.
                     while chunk := fh.read(1 << 20):
                         offset += len(chunk)
-                        out.write(chunk)
+                        out.write(_strip_dangerous_escapes(chunk))
                 out.flush()
             except OSError:
                 pass

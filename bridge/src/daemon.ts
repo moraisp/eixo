@@ -4,7 +4,12 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { DEFAULT_DAEMON_IDLE_MS, formatRpcError, resolveTuiPaths } from "./tuiProviderHost.ts";
+import {
+  DEFAULT_DAEMON_IDLE_MS,
+  ensurePrivateDir,
+  formatRpcError,
+  resolveTuiPaths,
+} from "./tuiProviderHost.ts";
 import { installTuiInstructionHooks } from "./tuiInstructionHooks.ts";
 
 const command = process.argv[2];
@@ -105,15 +110,25 @@ async function main(): Promise<void> {
 
   const paths = resolveTuiPaths();
   enableCompileCache(paths.compileCacheDir);
-  NodeFS.mkdirSync(NodePath.dirname(paths.socketPath), { recursive: true, mode: 0o700 });
+  const socketDir = NodePath.dirname(paths.socketPath);
+  const fallbackRuntimeDir = NodePath.join(
+    "/tmp",
+    `eixo-${typeof process.getuid === "function" ? process.getuid() : "user"}`,
+  );
+  if (NodePath.resolve(socketDir) === NodePath.resolve(fallbackRuntimeDir) || !process.env.EIXO_SOCKET) {
+    ensurePrivateDir(socketDir);
+  } else {
+    NodeFS.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  }
   NodeFS.mkdirSync(paths.runtimeDir, { recursive: true, mode: 0o700 });
   NodeFS.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
   try {
     NodeFS.chmodSync(paths.logsDir, 0o700);
   } catch {}
 
-  if (NodeFS.existsSync(paths.socketPath)) {
-    if (await isSocketAlive(paths.socketPath)) {
+  const existingSocket = NodeFS.lstatSync(paths.socketPath, { throwIfNoEntry: false });
+  if (existingSocket) {
+    if (!existingSocket.isSymbolicLink() && existingSocket.isSocket() && (await isSocketAlive(paths.socketPath))) {
       console.error(`[eixo daemon] Already listening on ${paths.socketPath}`);
       process.exit(0);
     }
@@ -210,7 +225,12 @@ async function main(): Promise<void> {
     sendEncoded(socket, `${JSON.stringify(obj)}\n`);
   };
 
-  const broadcastEvent = (event: string, sessionId: string | null, payload: unknown) => {
+  const broadcastEvent = (
+    event: string,
+    sessionId: string | null,
+    payload: unknown,
+    targetClientId?: string,
+  ) => {
     if (event === "client_tool.call" && sessionId !== null) {
       const owner = clients.get(toolOwners.get(sessionId) ?? "");
       if (owner) sendLine(owner.socket, { event, sessionId, payload });
@@ -222,6 +242,13 @@ async function main(): Promise<void> {
       event === "reasoning.delta" ||
       event === "command_output.frame" ||
       event === "subagent.activity";
+    if (targetClientId !== undefined) {
+      const target = clients.get(targetClientId);
+      if (target) {
+        sendEncoded(target.socket, `${JSON.stringify({ event, sessionId, payload })}\n`, droppable);
+      }
+      return;
+    }
     let encoded: string | null = null;
     for (const client of clients.values()) {
       if (sessionId === null || client.sessionIds.has(sessionId) || client.viewerSessionIds.has(sessionId)) {
@@ -592,6 +619,7 @@ async function main(): Promise<void> {
         return bridge.rewindSession(params as Parameters<typeof bridge.rewindSession>[0]);
       case "session.fork": {
         const oldSid = String(params.sessionId ?? "");
+        const hadTools = toolOwners.has(oldSid);
         const otherClientAttached =
           Boolean(oldSid) &&
           Array.from(clients.values()).some((c) => c.id !== client.id && c.sessionIds.has(oldSid));
@@ -603,17 +631,18 @@ async function main(): Promise<void> {
         if (params.closeSource !== false && res.sessionId !== oldSid) {
           client.sessionIds.delete(oldSid);
         }
-        if (toolOwners.has(oldSid)) toolOwners.set(res.sessionId, client.id);
+        if (hadTools && clients.has(client.id)) toolOwners.set(res.sessionId, client.id);
         adoptSession(client, res.sessionId);
         return res;
       }
       case "session.switchHarness": {
         const oldSid = String(params.sessionId ?? "");
+        const hadTools = toolOwners.has(oldSid);
         const res = await bridge.switchHarness(params as Parameters<typeof bridge.switchHarness>[0]);
         if (res.sessionId !== oldSid) {
           client.sessionIds.delete(oldSid);
         }
-        if (toolOwners.has(oldSid)) toolOwners.set(res.sessionId, client.id);
+        if (hadTools && clients.has(client.id)) toolOwners.set(res.sessionId, client.id);
         adoptSession(client, res.sessionId);
         return res;
       }

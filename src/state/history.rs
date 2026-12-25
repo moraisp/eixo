@@ -486,7 +486,15 @@ static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why the last save in the background failed, if it did.
 pub fn take_save_error() -> Option<String> {
-    SAVE_ERROR.lock().unwrap().take()
+    SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Whether a background save failed and has not yet been cleared.
+pub fn has_save_error() -> bool {
+    SAVE_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
 fn history_writer_tx() -> &'static mpsc::Sender<HistoryWriteJob> {
@@ -497,9 +505,13 @@ fn history_writer_tx() -> &'static mpsc::Sender<HistoryWriteJob> {
             .name("eixo-history-writer".into())
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
+                    // Per-session ordered queue: a newer save replaces the previous pending save
+                    // ONLY when `new.hidden_earlier <= prev.hidden_earlier`. When `hidden_earlier`
+                    // grew (turn eviction), the earlier save holds the evicted turns and MUST hit
+                    // disk before the later save reads them back from the file.
                     let mut pending: HashMap<
                         String,
-                        (PathBuf, SessionIndexEntry, Vec<TurnState>, usize),
+                        Vec<(PathBuf, SessionIndexEntry, Vec<TurnState>, usize)>,
                     > = HashMap::new();
                     let mut flushers: Vec<mpsc::SyncSender<()>> = Vec::new();
                     let mut ingest = |job: HistoryWriteJob| match job {
@@ -509,10 +521,14 @@ fn history_writer_tx() -> &'static mpsc::Sender<HistoryWriteJob> {
                             turns,
                             hidden_earlier,
                         } => {
-                            pending.insert(
-                                meta.session_id.clone(),
-                                (dir, *meta, turns, hidden_earlier),
-                            );
+                            let queue = pending.entry(meta.session_id.clone()).or_default();
+                            if let Some(last) = queue.last_mut() {
+                                if hidden_earlier <= last.3 {
+                                    *last = (dir, *meta, turns, hidden_earlier);
+                                    return;
+                                }
+                            }
+                            queue.push((dir, *meta, turns, hidden_earlier));
                         }
                         HistoryWriteJob::Flush(done) => {
                             flushers.push(done);
@@ -522,9 +538,12 @@ fn history_writer_tx() -> &'static mpsc::Sender<HistoryWriteJob> {
                     while let Ok(more) = rx.try_recv() {
                         ingest(more);
                     }
-                    for (_, (dir, meta, turns, hidden_earlier)) in pending {
-                        if let Err(e) = save_turns_in_dir(&dir, &meta, &turns, hidden_earlier) {
-                            *SAVE_ERROR.lock().unwrap() = Some(e);
+                    for (_, queue) in pending {
+                        for (dir, meta, turns, hidden_earlier) in queue {
+                            if let Err(e) = save_turns_in_dir(&dir, &meta, &turns, hidden_earlier) {
+                                *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                                break;
+                            }
                         }
                     }
                     for done in flushers {
@@ -557,7 +576,7 @@ pub fn save_turns_preserving_hidden_async(
     }) {
         // Synchronous fallback if background worker ever failed or exited.
         if let Err(e) = save_turns_in_dir(&dir, &meta, &turns, hidden_earlier) {
-            *SAVE_ERROR.lock().unwrap() = Some(e);
+            *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
         }
     }
 }
@@ -651,12 +670,12 @@ pub fn load_turn_range(
     start: usize,
     end: usize,
 ) -> Result<Vec<TurnState>, String> {
+    flush_history_writer();
     let range = |total: usize| start.min(total)..end.min(total);
     load_turns_in_dir(&sessions_dir(), session_id, range).map(|(turns, _)| turns)
 }
 
 pub fn load_hidden_prefix(session_id: &str, count: usize) -> Vec<TurnState> {
-    flush_history_writer();
     load_turn_range(session_id, 0, count).unwrap_or_default()
 }
 

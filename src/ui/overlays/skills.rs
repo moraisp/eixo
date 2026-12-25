@@ -471,7 +471,7 @@ pub(super) fn tilde_shorten(path: &str, home_dir: &str) -> String {
 }
 
 pub fn format_skill_last_used(iso_opt: Option<&str>, now_secs: i64) -> String {
-    let Some(iso) = iso_opt else {
+    let Some(iso) = iso_opt.map(str::trim) else {
         return "Never".to_string();
     };
     let Some(ts) = parse_rfc3339_utc_secs(iso) else {
@@ -490,10 +490,9 @@ pub fn format_skill_last_used(iso_opt: Option<&str>, now_secs: i64) -> String {
     if diff < 7 * 86_400 {
         return format!("{}d ago", diff / 86_400);
     }
-    let bytes = iso.as_bytes();
-    if bytes.len() >= 10 {
-        let month: usize = iso[5..7].parse().unwrap_or(0);
-        let day: u32 = iso[8..10].parse().unwrap_or(0);
+    if let (Some(m_str), Some(d_str)) = (iso.get(5..7), iso.get(8..10)) {
+        let month: usize = m_str.parse().unwrap_or(0);
+        let day: u32 = d_str.parse().unwrap_or(0);
         let months = [
             "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
@@ -1718,5 +1717,16 @@ pub(super) fn render_skills(frame: &mut Frame, full: Rect, app: &AppState) -> Ov
         modal: area,
         hits,
         media: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_skill_last_used_handles_multibyte_leading_whitespace_without_panicking() {
+        let formatted = format_skill_last_used(Some("\u{3000}2020-03-09T00:00:00Z"), 1_800_000_000);
+        assert_eq!(formatted, "Mar  9");
     }
 }

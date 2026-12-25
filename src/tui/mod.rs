@@ -143,6 +143,7 @@ pub struct HotReloadPlan {
     pub snapshot_path: PathBuf,
     pub socket: Option<String>,
     pub no_hot_reload: bool,
+    pub osc7577_token: Option<String>,
 }
 
 pub enum TuiExit {
@@ -247,6 +248,7 @@ pub(crate) enum InternalMsg {
     SkillsCheckDone(Result<Value, String>),
     /// `session.compact` was answered. If a compaction has begun, a `turn.completed` ends it.
     CompactAnswered {
+        session_id: String,
         begun: bool,
         message: String,
     },
@@ -354,6 +356,7 @@ pub async fn run_tui(
     mut osc7577_token: Option<String>,
     reload_state_path: Option<PathBuf>,
 ) -> Result<TuiExit, String> {
+    hot_reload::sweep_stale_snapshots();
     let self_exe = hot_reload::resolve_self_exe();
     let mut startup_toast: Option<String> = None;
     let reload_snapshot = match reload_state_path.as_deref().map(hot_reload::take_snapshot) {
@@ -435,7 +438,8 @@ pub async fn run_tui(
     if let Some(ref snap) = reload_snapshot {
         snap.restore_into(&mut app);
         if Settings::config_path().exists() {
-            app.use_settings(settings);
+            let safe = settings.with_permissions_of(&app.settings);
+            app.use_settings(safe);
         }
     } else if let Some(ref entry) = resumed_entry {
         resume_into(&mut app, entry, resumed_turns, &opts);
@@ -488,7 +492,15 @@ pub async fn run_tui(
     }
     let keybindings = Keybindings::load();
 
+    let mut sigterm = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut sighup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
+    // Ctrl+C in an editor that we started reaches us too. Handled by nobody, it does no harm.
+    let _sigint = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let mut received_signal: Option<i32> = None;
+
     enable_raw_mode().map_err(|e| e.to_string())?;
+    let mut guard = TerminalGuard::new(false, kitty.enabled);
+    guard.restore_before_panic();
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -506,8 +518,7 @@ pub async fn run_tui(
         )
     )
     .is_ok();
-    let mut guard = TerminalGuard::new(kitty_kbd_pushed, kitty.enabled);
-    guard.restore_before_panic();
+    guard.kitty_kbd_pushed = kitty_kbd_pushed;
     app.kitty_enabled = kitty.enabled;
 
     // Stdout alone writes a frame in pieces of 1 KB.
@@ -535,7 +546,7 @@ pub async fn run_tui(
     let mut rx_bridge = client.events();
     restore_workers(&mut app, saved_team.filter(|_| opts.view.is_none()), &tx);
 
-    let mut term_events = EventStream::new();
+    let mut term_events = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut hq_video_tick = tokio::time::interval(Duration::from_millis(16));
@@ -544,11 +555,6 @@ pub async fn run_tui(
     let hot_reload_on = opts.view.is_none() && hot_reload::hot_reload_enabled(opts.no_hot_reload);
     let mut binary_watcher = BinaryWatcher::new(self_exe.clone(), hot_reload_on);
     let mut needs_redraw = true;
-    let mut sigterm = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
-    let mut sighup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
-    // Ctrl+C in an editor that we started reaches us too. Handled by nobody, it does no harm.
-    let _sigint = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    let mut received_signal: Option<i32> = None;
 
     let mut ui = Ui {
         app,
@@ -619,34 +625,46 @@ pub async fn run_tui(
                 }
                 needs_redraw = true;
             }
-            Some(Ok(ev)) = term_events.next() => {
-                needs_redraw = true;
-                match ev {
-                    Event::FocusGained => {
-                        ui.proto.set_focused(true);
-                        ui.reload_theme();
-                        ui.refresh_git();
-                        ui.kitty.files_may_have_changed();
-                        ui.kitty.notify_terminal_resync();
-                        if binary_watcher.check_updated() {
-                            ui.app.pending_binary_reload = true;
+            maybe_ev = async {
+                match term_events.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_ev {
+                    Some(Ok(Event::Key(kev)))
+                        if !matches!(kev.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {}
+                    Some(Ok(ev)) => {
+                        needs_redraw = true;
+                        match ev {
+                            Event::FocusGained => {
+                                ui.proto.set_focused(true);
+                                ui.reload_theme();
+                                ui.refresh_git();
+                                ui.kitty.files_may_have_changed();
+                                ui.kitty.notify_terminal_resync();
+                                if binary_watcher.check_updated() {
+                                    ui.app.pending_binary_reload = true;
+                                }
+                                enable_mouse_tracking(&mut io::stdout());
+                            }
+                            Event::FocusLost => {
+                                ui.proto.set_focused(false);
+                                ui.drag = None;
+                            }
+                            Event::Resize(_, _) => {
+                                ui.kitty.notify_terminal_resync();
+                                enable_mouse_tracking(&mut io::stdout());
+                            }
+                            Event::Paste(pasted) => ui.on_paste(pasted),
+                            Event::Mouse(m) => ui.on_mouse(m),
+                            Event::Key(kev) => ui.on_key(kev),
                         }
-                        enable_mouse_tracking(&mut io::stdout());
                     }
-                    Event::FocusLost => {
-                        ui.proto.set_focused(false);
-                        ui.drag = None;
+                    None | Some(Err(_)) => {
+                        ui.app.should_quit = true;
+                        ui.app.intentional_exit = false;
                     }
-                    Event::Resize(_, _) => {
-                        ui.kitty.notify_terminal_resync();
-                        enable_mouse_tracking(&mut io::stdout());
-                    }
-                    Event::Paste(pasted) => ui.on_paste(pasted),
-                    Event::Mouse(m) => ui.on_mouse(m),
-                    Event::Key(kev) if matches!(kev.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                        ui.on_key(kev);
-                    }
-                    Event::Key(_) => {}
                 }
             }
             Some(ev) = rx_bridge.recv() => {
@@ -694,7 +712,11 @@ pub async fn run_tui(
         }
         if std::mem::take(&mut ui.editor_requested) {
             let draft = ui.app.resolve_composer_text_for_send();
-            match open_external_editor(&draft, &mut guard, &mut ui.kitty) {
+            // Drop crossterm's tty reader while the external editor owns `/dev/tty`.
+            drop(term_events.take());
+            let edit_res = open_external_editor(&draft, &mut guard, &mut ui.kitty).await;
+            term_events = Some(EventStream::new());
+            match edit_res {
                 Ok(updated) => ui.app.set_composer_text(&updated),
                 Err(e) => ui.app.set_toast(format!("editor error: {e}")),
             }
@@ -707,7 +729,7 @@ pub async fn run_tui(
         }
         ui.reload_when_idle();
         if let Some(reason) = ui.app.hot_reload_requested.take() {
-            match ui.save_for_reload(self_exe.as_deref(), &saved_osc7577_token, reason) {
+            match ui.save_for_reload(self_exe.as_deref(), reason) {
                 Ok((exe_path, snapshot_path)) => {
                     drop(guard);
                     return Ok(TuiExit::HotReload(HotReloadPlan {
@@ -715,6 +737,7 @@ pub async fn run_tui(
                         snapshot_path,
                         socket: opts.socket,
                         no_hot_reload: opts.no_hot_reload,
+                        osc7577_token: saved_osc7577_token,
                     }));
                 }
                 Err(e) => ui.app.set_toast(format!("Reload failed: {e}")),
@@ -907,15 +930,18 @@ impl Ui {
     fn save_for_reload(
         &mut self,
         exe: Option<&Path>,
-        osc7577_token: &Option<String>,
         reason: String,
     ) -> Result<(PathBuf, PathBuf), String> {
         let exe = exe
             .filter(|p| hot_reload::is_valid_executable(p))
             .ok_or("the new build is not executable")?;
         self.app.hook_runner.flush(Duration::from_secs(2));
+        for worker in &mut self.app.team.workers {
+            persist_session(&mut worker.app);
+        }
+        save_team(&mut self.app);
         persist_session_sync(&mut self.app);
-        let snapshot = HotReloadSnapshot::capture(&self.app, osc7577_token.clone(), reason);
+        let snapshot = HotReloadSnapshot::capture(&self.app, None, reason);
         let path = hot_reload::save_snapshot(&snapshot)?;
         self.kitty.clear_all();
         Ok((exe.to_path_buf(), path))

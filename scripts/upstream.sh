@@ -35,7 +35,11 @@ short() { echo "$1" | cut -c1-10; }
 
 guard() {
   command -v git >/dev/null || die "git is missing."
-  command -v npm >/dev/null || die "Node.js 26 or newer, with npm, is missing: https://nodejs.org"
+  command -v node >/dev/null || die "Node.js 26 or newer is missing: https://nodejs.org"
+  [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 26 ] ||
+    die "Node.js 26 or newer is required (\`node\` is $(node --version))."
+  command -v npm >/dev/null || die "npm is missing."
+  command -v npx >/dev/null || die "npx is missing."
   [ ! -L "$VENDOR" ] || die "vendor/t3code is a link to another checkout. Run this there."
   if [ -e "$VENDOR/.git" ] && [ -n "$(vgit status --porcelain)" ]; then
     vgit status --short >&2
@@ -55,6 +59,7 @@ install() { # run | dev
   local version prod=--prod
   [ "$1" = run ] || prod=
   version="$(sed -n 's/.*"packageManager": "pnpm@\([0-9.]*\).*/\1/p' "$VENDOR/package.json")"
+  [ -n "$version" ] || die "Could not read pnpm version from $VENDOR/package.json."
   # Always anew, which takes seconds with pnpm's store: an old install made with another store (the folder was
   # copied, or pnpm has a new major version) makes pnpm stop.
   rm -rf "$VENDOR/node_modules" "$VENDOR"/apps/server/node_modules "$VENDOR"/packages/*/node_modules
@@ -74,14 +79,19 @@ link() {
     dir="$(basename "$(dirname "$manifest")")"
     name="$(sed -n 's/^  "name": "\(.*\)",$/\1/p' "$manifest")"
     case "$name" in
-      @t3tools/*) ln -s "../../../vendor/t3code/packages/$dir" "$LINKS/$name" ;;
+      */*)
+        mkdir -p "$LINKS/$(dirname "$name")"
+        ln -s "../../../vendor/t3code/packages/$dir" "$LINKS/$name"
+        ;;
       ?*) ln -s "../../vendor/t3code/packages/$dir" "$LINKS/$name" ;;
     esac
   done
   ln -s ../../vendor/t3code/apps/server/node_modules/effect "$LINKS/effect"
   ln -s ../../../vendor/t3code/apps/server/node_modules/@effect/platform-node "$LINKS/@effect/platform-node"
   ln -s ../../vendor/t3code/packages/client-runtime/node_modules/gt-i18n "$LINKS/gt-i18n"
-  ln -s ../../../vendor/t3code/packages/shared/node_modules/@types/node "$LINKS/@types/node"
+  if [ -e "$VENDOR/packages/shared/node_modules/@types/node" ]; then
+    ln -s ../../../vendor/t3code/packages/shared/node_modules/@types/node "$LINKS/@types/node"
+  fi
   # Without its dev dependencies the server does not find the packages of its own repo. Node looks here next.
   ln -sfn ../bridge/node_modules "$ROOT/vendor/node_modules"
 }
@@ -146,8 +156,10 @@ update() {
   fi
   say "$(short "$COMMIT") -> $(short "$new"), in the files that the bridge uses:"
   files="$(used_files)"
-  # shellcheck disable=SC2086 # one path per line, without spaces
-  vgit --no-pager diff --stat=110 "$COMMIT" "$new" -- $files
+  if [ -n "$files" ]; then
+    # shellcheck disable=SC2086 # one path per line, without spaces
+    vgit --no-pager diff --stat=110 "$COMMIT" "$new" -- $files
+  fi
   say "All of it: ${URL%.git}/compare/$(short "$COMMIT")...$(short "$new")"
 
   trap roll_back EXIT

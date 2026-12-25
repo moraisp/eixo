@@ -11,6 +11,7 @@ import {
   computeHarnessIdleTimeoutMs,
   defaultInstanceEnvForDriver,
   discoverCursorApiKeyFromEnvFiles,
+  ensurePrivateDir,
   formatRpcError,
   hasLocalDriverCandidate,
   isConfiguredDriverSnapshot,
@@ -18,6 +19,7 @@ import {
   normalizeIdleCompactionMode,
   parseCursorEnvFileApiKey,
   providerCredentialSecretFilename,
+  resolveTuiPaths,
 } from "../src/tuiProviderHost.ts";
 
 test("Cursor env file API key discovery and nested RPC error unwrapping", () => {
@@ -189,5 +191,31 @@ test("hasLocalDriverCandidate detects PATH binaries, cursor credentials, and ski
     );
   } finally {
     NodeFS.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("resolveTuiPaths uses macOS Library directories on darwin and XDG directories on linux", () => {
+  const mac = resolveTuiPaths({ env: {}, homeDir: "/Users/alice", platform: "darwin" });
+  assert.equal(mac.dataDir, "/Users/alice/Library/Application Support/eixo");
+  assert.equal(mac.configDir, "/Users/alice/Library/Application Support/eixo");
+  assert.equal(mac.cacheDir, "/Users/alice/Library/Caches/eixo");
+
+  const linux = resolveTuiPaths({ env: {}, homeDir: "/home/alice", platform: "linux" });
+  assert.equal(linux.dataDir, "/home/alice/.local/share/eixo");
+  assert.equal(linux.configDir, "/home/alice/.config/eixo");
+  assert.equal(linux.cacheDir, "/home/alice/.cache/eixo");
+});
+
+test("ensurePrivateDir enforces 0o700 real directory owned by current user", (t) => {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo_priv_dir_"));
+  t.after(() => NodeFS.rmSync(tmp, { recursive: true, force: true }));
+  const target = NodePath.join(tmp, "priv");
+  ensurePrivateDir(target);
+  assert.equal(NodeFS.statSync(target).mode & 0o777, 0o700);
+  const link = NodePath.join(tmp, "link");
+  NodeFS.symlinkSync(target, link);
+  assert.throws(() => ensurePrivateDir(link), /belongs to someone else/);
+  if (process.getuid?.() !== 0) {
+    assert.throws(() => ensurePrivateDir("/usr"), /belongs to someone else/);
   }
 });

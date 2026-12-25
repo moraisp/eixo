@@ -61,3 +61,14 @@ test("the limit leaves room to work, and takes a quarter of a small context", ()
   assert.equal(handoffLimit(140_000), 300_000);
   assert.equal(handoffLimit(20_000), 15_000);
 });
+
+test("fitHandoff clamps half when maxBytes is very small without hanging", async () => {
+  const all = turns(10, "y".repeat(60));
+  let calls = 0;
+  const res = await fitHandoff(all, 120, async () => {
+    calls += 1;
+    return "short";
+  });
+  assert.equal(res.loss, "summary");
+  assert.ok(calls >= 1);
+});

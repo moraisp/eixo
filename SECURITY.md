@@ -40,7 +40,7 @@ page. They do not protect you from:
   covers all commands or all edits on most harnesses; the card says so.
 - **Bypass.** Use it only where losing everything would be fine, such as in a container.
 
-An HTML page that an agent shows with `show_media` has no network, except in Bypass.
+An HTML page rendered inline (via `show_media`, `/doc`, or the Herdr viewer) runs in an ephemeral Chromium profile with no network, except `show_media` in Bypass.
 
 ## Projects of other people
 
@@ -62,7 +62,7 @@ eixo itself takes no hooks, rules, plugins or settings from a project.
 - **MCP servers** are programs that run as you. The modes cover their tools, not what the server does by
   itself.
 
-An agent that may edit your configuration folder can add any of these. Look at such a request twice.
+An agent that may edit your configuration folder cannot activate new hooks, bar `run` commands, plugins, or looser permission settings until you restart eixo (and eixo treats its own config and data folders as protected in Edits mode). Still, look at any request to write there twice.
 
 ## Passwords and tokens
 

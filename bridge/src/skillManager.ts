@@ -1144,20 +1144,15 @@ export async function deleteManagedSkill(input: {
   };
 }
 
-export function dedupManagedSkill(input: {
-  readonly id: string;
-  readonly cwd: string;
-  readonly targetScope?: "global" | "local" | undefined;
-  readonly options?: SkillManagerOptions | undefined;
-}): { readonly ok: boolean; readonly message: string; readonly targetPath?: string } {
-  const homeDir = homeDirOf(input.options);
-  const normCwd = realPathOrSelf(input.cwd);
-  const normHome = realPathOrSelf(homeDir);
-  const skills = discoverManagedSkills({ cwd: normCwd, options: input.options });
-  const target = skills.find((s) => s.id === input.id || s.name === input.id);
-  if (!target) {
-    return { ok: false, message: `Skill not found: ${input.id}` };
-  }
+function dedupDiscoveredSkill(
+  target: ManagedSkillRecord,
+  input: {
+    readonly normCwd: string;
+    readonly normHome: string;
+    readonly targetScope?: "global" | "local" | undefined;
+  },
+): { readonly ok: boolean; readonly message: string; readonly targetPath?: string } {
+  const { normCwd, normHome } = input;
   if (!target.canDedup || !target.dedupTarget) {
     return { ok: false, message: `${target.name} is already canonical or cannot be consolidated.` };
   }
@@ -1273,6 +1268,23 @@ export function dedupManagedSkill(input: {
   };
 }
 
+export function dedupManagedSkill(input: {
+  readonly id: string;
+  readonly cwd: string;
+  readonly targetScope?: "global" | "local" | undefined;
+  readonly options?: SkillManagerOptions | undefined;
+}): { readonly ok: boolean; readonly message: string; readonly targetPath?: string } {
+  const homeDir = homeDirOf(input.options);
+  const normCwd = realPathOrSelf(input.cwd);
+  const normHome = realPathOrSelf(homeDir);
+  const skills = discoverManagedSkills({ cwd: normCwd, options: input.options });
+  const target = skills.find((s) => s.id === input.id || s.name === input.id);
+  if (!target) {
+    return { ok: false, message: `Skill not found: ${input.id}` };
+  }
+  return dedupDiscoveredSkill(target, { normCwd, normHome, targetScope: input.targetScope });
+}
+
 /**
  * Automatically merges ONLY byte-identical real-directory duplicates (duplicatePaths.length > 0)
  * into `.agents/skills` and replaces duplicate folders with symlinks.
@@ -1284,12 +1296,14 @@ export function autoDedupDuplicateSkills(input: {
 }): {
   readonly deduped: ReadonlyArray<{ readonly name: string; readonly targetPath: string; readonly message: string }>;
 } {
-  const normCwd = NodePath.resolve(input.cwd);
+  const homeDir = homeDirOf(input.options);
+  const normCwd = realPathOrSelf(input.cwd);
+  const normHome = realPathOrSelf(homeDir);
   const skills = discoverManagedSkills({ cwd: normCwd, options: input.options });
   const deduped: Array<{ name: string; targetPath: string; message: string }> = [];
   for (const sk of skills) {
     if (!sk.canDedup || sk.duplicatePaths.length === 0 || sk.copiesDiffer) continue;
-    const res = dedupManagedSkill({ id: sk.id, cwd: normCwd, options: input.options });
+    const res = dedupDiscoveredSkill(sk, { normCwd, normHome });
     if (res.ok && res.targetPath) {
       deduped.push({ name: sk.name, targetPath: res.targetPath, message: res.message });
     }
@@ -1312,7 +1326,9 @@ export function dedupAllManagedSkills(input: {
   readonly message: string;
   readonly moved: ReadonlyArray<string>;
 } {
-  const normCwd = NodePath.resolve(input.cwd);
+  const homeDir = homeDirOf(input.options);
+  const normCwd = realPathOrSelf(input.cwd);
+  const normHome = realPathOrSelf(homeDir);
   const skills = discoverManagedSkills({ cwd: normCwd, options: input.options });
   const moved: Array<string> = [];
   const differing: Array<string> = [];
@@ -1322,7 +1338,7 @@ export function dedupAllManagedSkills(input: {
       differing.push(sk.name);
       continue;
     }
-    const res = dedupManagedSkill({ id: sk.id, cwd: normCwd, options: input.options });
+    const res = dedupDiscoveredSkill(sk, { normCwd, normHome });
     if (res.ok) {
       moved.push(sk.name);
     }

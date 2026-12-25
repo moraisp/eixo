@@ -26,7 +26,7 @@ only on their own models.
 ## Install
 
 eixo runs on Linux and macOS, and is built from source. You need git, [Node.js](https://nodejs.org) 26 or newer with npm,
-[Rust](https://rustup.rs), a C compiler, and at least one [harness](#harnesses) that is installed and signed in.
+[Rust](https://rustup.rs) 1.91 or newer, a C compiler, and at least one [harness](#harnesses) that is installed and signed in.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/moraisp/eixo/main/scripts/install.sh | bash
@@ -37,8 +37,8 @@ The [script](scripts/install.sh) checks for these tools, gets the code into `~/.
 have a clone already, run `scripts/install.sh` in it.
 
 Images need a terminal with the graphics protocol of Kitty: Kitty, Ghostty, WezTerm or Konsole. Everything else works in
-any terminal. To show more than plain images, eixo uses `ffmpeg` (video, audio), `pdftoppm` (PDF) and Chromium or Chrome
-(HTML), if you have them.
+any terminal. To show more than plain images, eixo uses `ffmpeg` (video, audio), `pdftoppm` (PDF), Chromium or Chrome
+(HTML), and optionally `magick` / `rsvg-convert` (extra image formats and SVG), if you have them.
 
 ## Quick start
 
@@ -190,11 +190,11 @@ how, and `eixo customize check` finds mistakes. This is a changed bar with a lig
 
 ![A conversation in light colors, with another bar that ends in a clock](assets/screenshots/light.png)
 
-- **Theme:** eixo uses the colors of your terminal unless you choose a theme. The pictures here use themes of their own.
+- **Theme:** eixo uses your terminal's colors (or the active Omarchy theme when present) unless you choose a theme. The pictures here use themes of their own.
 - **Plugins** are Lua files that add commands, cards and items for the bar. `/usage` is one:
   `eixo customize copy usage` gives you a copy to change.
 - **Hooks** are your own commands for opening files, showing background tasks or subagents, and asking for passwords.
-  `eixo --setup=herdr` sets them up for the terminal multiplexer Herdr.
+  `eixo --setup=herdr` sets up the file, background-task and subagent hooks for the terminal multiplexer Herdr.
 
 [More on customization](docs/customization.md)
 

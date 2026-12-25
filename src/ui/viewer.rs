@@ -74,6 +74,13 @@ pub fn render_viewer(
         app.end_doc_scroll();
         overlay_rect = Some(overlay.modal);
         ui_hits.extend(overlay.hits);
+        // Prevent header/timeline Kitty graphics from punching through the open modal.
+        media.retain(|slot| {
+            slot.screen_row < overlay.modal.y
+                || slot.screen_row >= overlay.modal.bottom()
+                || slot.screen_col >= overlay.modal.right()
+                || slot.screen_col.saturating_add(slot.cols) <= overlay.modal.x
+        });
         media.extend(overlay.media);
     }
     LayoutAreas {

@@ -215,7 +215,7 @@ pub(super) fn apply_earlier_turns_loaded(
     let jumps = filtered_turn_jumps(app).len();
     merged.append(&mut app.turns);
     app.turns = merged;
-    app.hidden_earlier_turns = range.start;
+    app.hidden_earlier_turns = range.end.saturating_sub(loaded);
     if app.overlay == Overlay::TurnJump {
         let next_jumps = filtered_turn_jumps(app).len();
         if jumps > 0 {
@@ -275,6 +275,7 @@ pub(super) fn evict_distant_turns_if_safe(
         || app.has_selection()
         || !matches!(app.overlay, Overlay::None)
         || app.pending_quick_return.is_some()
+        || history::has_save_error()
     {
         return 0;
     }
@@ -699,10 +700,18 @@ pub(super) fn trigger_reload_command(
             trigger_bridge_reload(app, client, tx, false);
         }
         _ => {
-            if app.is_running || !app.pending_requests.is_empty() || !app.queued_prompts.is_empty()
+            if app.role != PaneRole::Main {
+                app.set_toast("Reload is only available in the main session");
+            } else if app.is_running
+                || app.team.is_busy()
+                || !app.pending_requests.is_empty()
+                || !app.queued_prompts.is_empty()
+                || app.activity == ActivityState::Compacting
+                || app.reconnecting_bridge
+                || app.bridge_reloading
             {
                 app.pending_binary_reload = true;
-                app.set_toast("Turn running — will hot-reload as soon as it finishes");
+                app.set_toast("Busy — will hot-reload as soon as idle");
             } else if app.bridge_update_pending {
                 app.pending_binary_reload = true;
                 trigger_bridge_reload(app, client, tx, false);
@@ -769,8 +778,13 @@ pub(super) fn saved_default_for_harness_switch(
 pub(super) fn can_leave_session(app: &mut AppState) -> bool {
     if app.is_running {
         app.set_toast("Stop the active turn first (Esc)");
+        return false;
     }
-    !app.is_running
+    if app.activity == ActivityState::Compacting {
+        app.set_toast("Wait for compaction to finish first");
+        return false;
+    }
+    true
 }
 
 /// Tries again with another harness when the session could not be opened with the first.
@@ -782,6 +796,9 @@ fn open_on_other_harness(
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
+    if !carry_context && !can_leave_team(app) {
+        return;
+    }
     let chosen = model
         .or_else(|| saved_default_for_harness_switch(app, &driver))
         .unwrap_or_default();
@@ -795,6 +812,7 @@ fn open_on_other_harness(
     }
     app.native_thread_id = None;
     if !carry_context {
+        leave_team(app);
         app.turns.clear();
         app.hidden_earlier_turns = 0;
         app.session_id.clear();

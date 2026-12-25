@@ -677,7 +677,7 @@ fn read_bg_log_tail(path: &str, max_bytes: usize) -> Option<String> {
         let _ = f.seek(SeekFrom::End(-(to_read as i64)));
     }
     let mut buf = Vec::with_capacity(to_read);
-    f.read_to_end(&mut buf).ok()?;
+    f.take(to_read as u64).read_to_end(&mut buf).ok()?;
     let s = String::from_utf8_lossy(&buf).into_owned();
     if len > to_read {
         if let Some(pos) = s.find('\n') {

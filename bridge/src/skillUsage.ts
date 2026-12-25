@@ -256,7 +256,7 @@ async function scanFileRangeNode(
   const buf = Buffer.allocUnsafe(chunkSize);
   let pos = startOffset;
   let totalRead = 0;
-  let carry = "";
+  let carryBuf: Buffer = Buffer.alloc(0);
   let committedOffset = startOffset;
 
   try {
@@ -266,24 +266,29 @@ async function scanFileRangeNode(
       if (bytesRead <= 0) break;
       pos += bytesRead;
       totalRead += bytesRead;
-      const chunkStr = buf.toString("utf8", 0, bytesRead);
-      const combined = carry + chunkStr;
-      const lastNl = combined.lastIndexOf("\n");
+      const combined =
+        carryBuf.length > 0
+          ? Buffer.concat([carryBuf, buf.subarray(0, bytesRead)])
+          : buf.subarray(0, bytesRead);
+      const lastNl = combined.lastIndexOf(0x0a);
       if (lastNl === -1) {
-        carry = combined;
+        carryBuf = Buffer.from(combined);
         continue;
       }
-      const complete = combined.slice(0, lastNl);
-      carry = combined.slice(lastNl + 1);
-      committedOffset = pos - Buffer.byteLength(carry, "utf8");
+      const complete = combined.subarray(0, lastNl).toString("utf8");
+      carryBuf = Buffer.from(combined.subarray(lastNl + 1));
+      committedOffset = pos - carryBuf.length;
       for (const line of complete.split("\n")) {
         extractSkillsFromLogLine(harness, line, outSkills);
       }
     }
     // Parse trailing line without newline if at EOF and looks like complete JSON
-    if (carry.trim().endsWith("}")) {
-      extractSkillsFromLogLine(harness, carry, outSkills);
-      committedOffset = pos;
+    if (carryBuf.length > 0) {
+      const tail = carryBuf.toString("utf8");
+      if (tail.trim().endsWith("}")) {
+        extractSkillsFromLogLine(harness, tail, outSkills);
+        committedOffset = pos;
+      }
     }
   } finally {
     await fh.close().catch(() => {});
@@ -315,7 +320,7 @@ async function scanRootViaLocalRg(
   return new Promise<boolean>((resolve) => {
     const child = spawn("rg", args, { stdio: ["ignore", "pipe", "ignore"] });
     const perFile: Record<string, Record<string, { calls: number; lastTs: string }>> = {};
-    let carry = "";
+    let carryBuf: Buffer = Buffer.alloc(0);
     let errored = false;
 
     child.on("error", () => {
@@ -324,14 +329,14 @@ async function scanRootViaLocalRg(
     });
 
     child.stdout.on("data", (chunk: Buffer) => {
-      const text = carry + chunk.toString("utf8");
-      const lastNl = text.lastIndexOf("\n");
+      const combined = carryBuf.length > 0 ? Buffer.concat([carryBuf, chunk]) : chunk;
+      const lastNl = combined.lastIndexOf(0x0a);
       if (lastNl === -1) {
-        carry = text;
+        carryBuf = Buffer.from(combined);
         return;
       }
-      const complete = text.slice(0, lastNl);
-      carry = text.slice(lastNl + 1);
+      const complete = combined.subarray(0, lastNl).toString("utf8");
+      carryBuf = Buffer.from(combined.subarray(lastNl + 1));
       for (const line of complete.split("\n")) {
         const sep = line.indexOf(":");
         if (sep <= 0) continue;
@@ -349,7 +354,8 @@ async function scanRootViaLocalRg(
 
     child.on("close", (code) => {
       if (errored) return;
-      if (carry) {
+      if (carryBuf.length > 0) {
+        const carry = carryBuf.toString("utf8");
         const sep = carry.indexOf(":");
         if (sep > 0) {
           const fpath = carry.slice(0, sep);
@@ -548,6 +554,13 @@ export class SkillUsageCache {
     let skippedFiles = 0;
     let bytesRead = 0;
     let dirty = false;
+    const scannedHarnesses = new Set<string>();
+    const markScannedHarness = (harness: LogRootSpec["harness"]) => {
+      scannedHarnesses.add(harness);
+      if (harness === "eixo-agy" || harness === "agy-cli") {
+        scannedHarnesses.add("antigravity");
+      }
+    };
 
     for (const root of roots) {
       const discovered = await walkLogFiles(root);
@@ -569,6 +582,7 @@ export class SkillUsageCache {
           prev.byteOffset = res.nextOffset;
           scannedFiles += 1;
           bytesRead += res.bytesRead;
+          markScannedHarness(root.harness);
           dirty = true;
           continue;
         }
@@ -584,6 +598,7 @@ export class SkillUsageCache {
         if (usedRg) {
           scannedFiles += freshForRoot.size;
           bytesRead += freshBytesForRoot;
+          markScannedHarness(root.harness);
           dirty = true;
         } else {
           for (const [fpath, meta] of freshForRoot.entries()) {
@@ -599,6 +614,7 @@ export class SkillUsageCache {
             };
             scannedFiles += 1;
             bytesRead += res.bytesRead;
+            markScannedHarness(root.harness);
             dirty = true;
           }
         }
@@ -616,8 +632,18 @@ export class SkillUsageCache {
     const nowIso = new Date().toISOString();
     if (dirty) {
       this.#cache.updatedAt = nowIso;
-      // Clear live bumps once the real log files have been refreshed
-      this.#liveBumps.clear();
+      // Clear live bumps only for harnesses whose logs were scanned in this refresh (preserve e.g. Cursor live bumps).
+      for (const [skill, bump] of this.#liveBumps.entries()) {
+        for (const h of Object.keys(bump.byHarness)) {
+          if (scannedHarnesses.has(h)) {
+            bump.calls -= bump.byHarness[h] ?? 0;
+            delete bump.byHarness[h];
+          }
+        }
+        if (bump.calls <= 0 || Object.keys(bump.byHarness).length === 0) {
+          this.#liveBumps.delete(skill);
+        }
+      }
       try {
         this.#saveToDisk();
       } catch {}

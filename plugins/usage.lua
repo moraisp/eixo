@@ -7,11 +7,12 @@
 --   warn_at   percentage from which a quota is yellow (70)
 --   alert_at  percentage from which it is red (90)
 
-local warn_at = eixo.options.warn_at or 70
-local alert_at = eixo.options.alert_at or 90
+local warn_at = tonumber(eixo.options.warn_at) or 70
+local alert_at = tonumber(eixo.options.alert_at) or 90
 
 local data = {}     -- what the bridge said last, by harness
-local loading = {}  -- harnesses that it has been asked about
+local loading = {}  -- latest request sequence number for each in-flight harness
+local seq = 0
 local selected      -- the harness whose tab is open
 local show_all = false
 
@@ -47,13 +48,16 @@ end
 
 local function request(driver, fresh)
   local session = eixo.session()
-  loading[driver] = true
+  seq = seq + 1
+  local token = seq
+  loading[driver] = token
   eixo.call("usage.summary", {
     driver = driver,
     sessionId = driver == session.driver and session.id or nil,
     cwd = session.cwd,
     fresh = fresh,
   }, function(result, err)
+    if loading[driver] ~= token then return end
     loading[driver] = nil
     data[driver] = result or { error = err }
     if result and result.quotaPill and driver == eixo.session().driver then
@@ -82,11 +86,13 @@ local function harnesses()
 end
 
 eixo.on("usage.updated", function(usage)
+  if not usage then return end
   if usage.quotaPill then show_in_bar(usage.quotaPill) end
-  if usage.windows or usage.unavailable then data[eixo.session().driver] = usage end
+  if usage.windows or usage.spend or usage.unavailable then data[eixo.session().driver] = usage end
 end)
 
 eixo.on("session.models_updated", function(update)
+  if not update then return end
   if update.quotaPill then show_in_bar(update.quotaPill) end
 end)
 
@@ -160,7 +166,13 @@ local function add_harness(rows, harness, session, many)
     if usage and loading[harness.id] then table.insert(title, { "  refreshing…", "muted italic" }) end
     table.insert(rows, title)
   else
-    table.insert(rows, { { name, "accent bold" }, { " · ", "muted" }, model })
+    local title = { { name, "accent bold" } }
+    if model[1] ~= "" then
+      table.insert(title, { " · ", "muted" })
+      table.insert(title, model)
+    end
+    if usage and loading[harness.id] then table.insert(title, { "  refreshing…", "muted italic" }) end
+    table.insert(rows, title)
   end
   if not show_all then table.insert(rows, { divider = true }) end
 

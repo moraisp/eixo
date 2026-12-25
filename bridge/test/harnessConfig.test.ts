@@ -12,6 +12,8 @@ import {
   compactionModeForDriver,
   mergeClaudeNativeSettings,
   resolveOpenCodeBackgroundCompaction,
+  rewriteCodexRequestParams,
+  toServerIdleCompaction,
 } from "../src/harnessConfig.ts";
 import { mergeMcpServers } from "../src/skillsMcpBridge.ts";
 
@@ -133,6 +135,49 @@ test("Codex compaction config proxies async_compaction and model_auto_compact_to
     enabled: true,
     model_async_compact_threshold_percent: 63,
   });
+
+  // Explicitly constructs async_compaction table even when upstream config omitted it or Session 1 disabled it.
+  const fromEmpty = applyCodexCompactionConfig(undefined, {
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 70,
+    contextWindow: 200_000,
+  });
+  assert.deepEqual(fromEmpty["features.async_compaction"], {
+    enabled: true,
+    model_async_compact_threshold_percent: 63,
+  });
+  assert.equal(fromEmpty["suppress_unstable_features_warning"], true);
+  assert.equal(fromEmpty.model_auto_compact_token_limit, 140_000);
+
+  const fromFalseAuto = applyCodexCompactionConfig(
+    { "features.async_compaction": false },
+    { backgroundCompactionEnabled: true, autoCompactPercent: null, contextWindow: 200_000 },
+  );
+  assert.deepEqual(fromFalseAuto["features.async_compaction"], {
+    enabled: true,
+    model_async_compact_threshold_percent: 85,
+  });
+
+  // Idle compaction mode mapping to upstream ServerSettings.
+  assert.equal(toServerIdleCompaction("off"), "off");
+  assert.equal(toServerIdleCompaction("on_return"), "onReturn");
+  assert.equal(toServerIdleCompaction("before_cache_expires"), "beforeCacheExpires");
+});
+
+test("rewriteCodexRequestParams skips openInput.threadId fallback on excludeTurns: true metadata calls", () => {
+  const hooks = {
+    getConfig: (threadId: string) =>
+      threadId === "thread-s1"
+        ? { backgroundCompactionEnabled: false, autoCompactPercent: 50, contextWindow: 200_000 }
+        : null,
+  };
+  const metaCall = { threadId: "child-native-1", excludeTurns: true };
+  assert.deepEqual(rewriteCodexRequestParams("thread/resume", metaCall, "thread-s1", hooks), metaCall);
+
+  const realResume = { threadId: "native-1" };
+  const rewritten = rewriteCodexRequestParams("thread/resume", realResume, "thread-s1", hooks) as Record<string, any>;
+  assert.equal(rewritten.config["features.async_compaction"], false);
+  assert.equal(rewritten.config.model_auto_compact_token_limit, 100_000);
 });
 
 test("resolveOpenCodeBackgroundCompaction defaults true and honors settings.json compaction.opencode", () => {

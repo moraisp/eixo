@@ -2,10 +2,42 @@
 
 use super::*;
 
+/// Drops completed command-output buffers that no active background task or open viewer needs.
+fn prune_stale_bg_task_outputs(app: &mut AppState) {
+    let open_id = app.open_bg_task_id.as_deref();
+    let snap_id = app
+        .closed_bg_snapshot
+        .as_ref()
+        .map(|s| s.task.task_id.as_str());
+    let snap_item = app
+        .closed_bg_snapshot
+        .as_ref()
+        .and_then(|s| s.task.item_id.as_deref());
+    let keep: std::collections::HashSet<String> = app
+        .background_tasks
+        .iter()
+        .flat_map(|t| std::iter::once(t.task_id.clone()).chain(t.item_id.clone()))
+        .chain(open_id.map(str::to_string))
+        .chain(snap_id.map(str::to_string))
+        .chain(snap_item.map(str::to_string))
+        .collect();
+    app.bg_task_outputs
+        .retain(|k, buf| buf.running || keep.contains(k));
+}
+
 pub(super) fn apply_token_usage_json(app: &mut AppState, u: &Value) {
     // Null when it is not known, as after a compaction whose result the harness does not tell.
     if let Some(used) = u.get("usedTokens") {
         app.used_tokens = used.as_u64();
+        if used.is_null() {
+            app.token_details.input_tokens = None;
+            app.token_details.cached_input_tokens = None;
+            app.token_details.output_tokens = None;
+            app.token_details.reasoning_output_tokens = None;
+            app.token_details.cache_hit_percent = None;
+            app.token_details.prompt_cache_expires_at = None;
+            app.token_details.prompt_cache_ttl_ms = None;
+        }
     }
     if let Some(win) = u
         .get("contextWindow")
@@ -308,6 +340,7 @@ pub(super) fn apply_bridge_event(
                     sync_background_tasks(app, tasks, client, tx);
                 }
             }
+            prune_stale_bg_task_outputs(app);
             if !app.is_running && app.activity != ActivityState::Compacting {
                 if app.pending_background_tasks > 0 {
                     app.activity = ActivityState::Waiting;
@@ -1182,6 +1215,7 @@ pub(super) fn apply_bridge_event(
                 }
             }
             app.active_steers.clear();
+            prune_stale_bg_task_outputs(app);
             if let Some(nt) = p.get("nativeThreadId").and_then(|v| v.as_str()) {
                 app.native_thread_id = Some(nt.to_string());
             }

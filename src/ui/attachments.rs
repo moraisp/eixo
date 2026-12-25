@@ -975,14 +975,35 @@ fn macos_would_run(path: &Path) -> bool {
     }
 }
 
+/// Whether `xdg-open` on Linux could execute or launch this file as a program.
+fn linux_would_run(path: &Path) -> bool {
+    const PROGRAMS: [&str; 6] = ["desktop", "jar", "appimage", "run", "bin", "sh"];
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| PROGRAMS.contains(&ext.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 fn spawn_default_opener(arg: &std::ffi::OsStr) -> Result<(), String> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
+    let path = Path::new(arg);
+    if !cfg!(target_os = "macos") && linux_would_run(path) {
+        return Err(format!(
+            "Refusing to launch executable/launcher via {opener}: {}",
+            path.display()
+        ));
+    }
     let mut cmd = Command::new(opener);
-    if cfg!(target_os = "macos") && macos_would_run(Path::new(arg)) {
+    if cfg!(target_os = "macos") && macos_would_run(path) {
         cmd.arg("-R");
     }
     cmd.arg(arg)
@@ -1234,6 +1255,9 @@ pub fn is_binary_or_media_file(path: &Path) -> bool {
     ) {
         return true;
     }
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return true;
+    }
     if let Ok(mut f) = fs::File::open(path) {
         use std::io::Read;
         let mut buf = [0u8; 4096];
@@ -1372,8 +1396,12 @@ impl OpenRequest {
         line: Option<usize>,
         force_external: bool,
     ) -> Result<Self, String> {
-        if !path.exists() {
-            return Err(format!("File not found: {}", path.display()));
+        let meta = fs::metadata(path).map_err(|_| format!("File not found: {}", path.display()))?;
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(format!(
+                "Not a regular file or directory: {}",
+                path.display()
+            ));
         }
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let kind = classify_local_path(&canon);

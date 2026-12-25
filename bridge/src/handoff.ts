@@ -88,7 +88,7 @@ export async function fitHandoff(
   summarize: (part: string, summaryBefore: string) => Promise<string>,
 ): Promise<FittedHandoff> {
   if (byteLength(conversation) <= maxBytes) return { text: conversation, loss: null };
-  const half = Math.floor(maxBytes / 2) - 100;
+  const half = Math.max(256, Math.floor(maxBytes / 2) - 100);
   const { older, recent } = splitRecent(conversation, half);
   const slim = older.replace(OUTPUT_BLOCK, "");
   if (byteLength(slim) <= half) {

@@ -28,19 +28,45 @@ export interface TuiPaths {
   readonly socketPath: string;
 }
 
-export function resolveTuiPaths(): TuiPaths {
-  const home = NodeOS.homedir();
-  const xdgData = process.env.XDG_DATA_HOME || NodePath.join(home, ".local", "share");
-  const xdgConfig = process.env.XDG_CONFIG_HOME || NodePath.join(home, ".config");
-  const xdgCache = process.env.XDG_CACHE_HOME || NodePath.join(home, ".cache");
+export function ensurePrivateDir(dir: string): void {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  let st = NodeFS.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) {
+    NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    st = NodeFS.lstatSync(dir);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory() || (uid !== undefined && st.uid !== uid)) {
+    throw new Error(`Refusing the private folder ${dir}: it is a link or belongs to someone else.`);
+  }
+  NodeFS.chmodSync(dir, 0o700);
+}
+
+export function resolveTuiPaths(opts?: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly homeDir?: string;
+  readonly platform?: NodeJS.Platform;
+}): TuiPaths {
+  const env = opts?.env ?? process.env;
+  const home = opts?.homeDir ?? NodeOS.homedir();
+  const platform = opts?.platform ?? process.platform;
+  const isDarwin = platform === "darwin";
+  const xdgData =
+    env.XDG_DATA_HOME ||
+    (isDarwin ? NodePath.join(home, "Library", "Application Support") : NodePath.join(home, ".local", "share"));
+  const xdgConfig =
+    env.XDG_CONFIG_HOME ||
+    (isDarwin ? NodePath.join(home, "Library", "Application Support") : NodePath.join(home, ".config"));
+  const xdgCache =
+    env.XDG_CACHE_HOME ||
+    (isDarwin ? NodePath.join(home, "Library", "Caches") : NodePath.join(home, ".cache"));
   const xdgRuntime =
-    process.env.XDG_RUNTIME_DIR ||
+    env.XDG_RUNTIME_DIR ||
     NodePath.join("/tmp", `eixo-${typeof process.getuid === "function" ? process.getuid() : "user"}`);
 
-  const dataDir = process.env.EIXO_DATA_DIR?.trim() || NodePath.join(xdgData, "eixo");
-  const configDir = process.env.EIXO_CONFIG_DIR?.trim() || NodePath.join(xdgConfig, "eixo");
-  const cacheDir = process.env.EIXO_CACHE_DIR?.trim() || NodePath.join(xdgCache, "eixo");
-  const socketPath = process.env.EIXO_SOCKET?.trim() || NodePath.join(xdgRuntime, "eixo.sock");
+  const dataDir = env.EIXO_DATA_DIR?.trim() || NodePath.join(xdgData, "eixo");
+  const configDir = env.EIXO_CONFIG_DIR?.trim() || NodePath.join(xdgConfig, "eixo");
+  const cacheDir = env.EIXO_CACHE_DIR?.trim() || NodePath.join(xdgCache, "eixo");
+  const socketPath = env.EIXO_SOCKET?.trim() || NodePath.join(xdgRuntime, "eixo.sock");
 
   return {
     dataDir,

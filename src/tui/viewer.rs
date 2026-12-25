@@ -121,13 +121,20 @@ pub(super) fn view_session(
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
+    static VIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let my_gen = VIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let request = app.begin_session_request();
     let params = json!({ "sessionId": app.session_id, "readOnly": true });
     let (client, tx) = (client.clone(), tx.clone());
     tokio::spawn(async move {
         for attempt in 0.. {
+            if VIEW_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                return;
+            }
             if client.connect().await.is_ok() {
-                let answer = client.call("session.attach", Some(params.clone())).await;
+                let answer = client
+                    .call_if_connected("session.attach", Some(params.clone()))
+                    .await;
                 let info = answer.map(|v| serde_json::from_value(v["session"].clone()));
                 if let Ok(Ok(info)) = info {
                     let info = Ok(info);
@@ -135,7 +142,7 @@ pub(super) fn view_session(
                     return;
                 }
             }
-            if tx.is_closed() {
+            if tx.is_closed() || VIEW_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
                 return;
             }
             let first = attempt < FIRST_TRIES;

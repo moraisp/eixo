@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import test from "node:test";
 
-import { LastKnownLimits } from "../src/usage.ts";
+import { LastKnownLimits, serializeUsagePayload } from "../src/usage.ts";
 import { BridgeFixture, FakeHarness } from "./fakeDriver.ts";
 
 const HOUR = 60 * 60_000;
@@ -67,4 +67,25 @@ test("signing out forgets the quota of the account, also in open sessions", asyn
   await fx.bridge.authLogout({ driver: "codex", sessionId });
   assert.equal((await fx.bridge.attachSession(sessionId)).session?.quotaPill, null);
   assert.equal((await start()).quotaPill, null);
+});
+
+test("Cursor fresh dashboard fallback supersedes stale raw limits and reports stale: false", () => {
+  const staleRaw = {
+    checkedAt: inHours(-2),
+    windows: [{ id: "old", kind: "session" as const, label: "Old", usedPercent: 99, resetsAt: inHours(1) }],
+    stale: true,
+  };
+  const freshDashboard = {
+    windows: [{ id: "auto", kind: "monthly" as const, label: "Auto", usedPercent: 25 }],
+    spend: null,
+    error: null,
+    tokenSource: "cursor",
+  };
+  const payload = serializeUsagePayload("cursor", staleRaw, null, null, freshDashboard);
+  assert.equal(payload.stale, false);
+  assert.equal(payload.windows.length, 1);
+  assert.equal(payload.windows[0]?.usedPercent, 25);
+
+  const withoutDashboard = serializeUsagePayload("cursor", staleRaw, null, null, null);
+  assert.equal(withoutDashboard.stale, true);
 });

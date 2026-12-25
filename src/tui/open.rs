@@ -39,7 +39,11 @@ pub(super) fn copy_text_everywhere(text: &str, proto: &TerminalProto) {
 }
 
 pub(super) fn read_doc_capped(path: &Path) -> Result<String, String> {
+    use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     if meta.len() > MAX_DOC_READ_BYTES {
         return Err(format!(
             "{} is too large ({:.1} MB > 1.0 MB cap)",
@@ -47,7 +51,14 @@ pub(super) fn read_doc_capped(path: &Path) -> Result<String, String> {
             meta.len() as f64 / (1024.0 * 1024.0)
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_DOC_READ_BYTES as usize));
+    file.take(MAX_DOC_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_DOC_READ_BYTES {
+        return Err(format!("{} exceeds 1.0 MB cap", path.display()));
+    }
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -586,7 +597,7 @@ pub(super) fn open_diff_viewer(app: &mut AppState, tx: &mpsc::UnboundedSender<In
     app.overlay = Overlay::DocDiff;
 }
 
-pub(super) fn open_external_editor(
+pub(super) async fn open_external_editor(
     initial: &str,
     guard: &mut TerminalGuard,
     kitty: &mut KittyMediaManager,
@@ -629,14 +640,16 @@ pub(super) fn open_external_editor(
         io::stdout(),
         DisableBracketedPaste,
         DisableFocusChange,
+        crossterm::cursor::Show,
         LeaveAlternateScreen
     );
     let _ = disable_raw_mode();
 
-    let status = std::process::Command::new(program)
+    let status = tokio::process::Command::new(program)
         .args(&extra_args)
         .arg(&tmp)
-        .status();
+        .status()
+        .await;
 
     let _ = enable_raw_mode();
     let _ = execute!(

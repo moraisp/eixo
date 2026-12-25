@@ -63,11 +63,38 @@ test("a client's tools reach the agent, and its answers come back", async (t) =>
   assert.deepEqual(await second, { content: [{ type: "text", text: "gone" }], isError: true });
 });
 
-test("a call nobody answers times out", async () => {
+test("a call nobody answers times out, and an aborted signal releases immediately", async (t) => {
   const calls = new PendingClientCalls();
   const result = await calls.call(() => {}, 5);
   assert.equal(result.isError, true);
   assert.equal(calls.size, 0);
+
+  const ac = new AbortController();
+  const pending = calls.call(() => {}, 60_000, ac.signal);
+  assert.equal(calls.size, 1);
+  ac.abort();
+  const cancelled = await pending;
+  assert.equal(cancelled.isError, true);
+  assert.equal(calls.size, 0);
+
+  // Aborting an HTTP MCP client tool call releases Bridge.hasActiveWork immediately instead of waiting 60s.
+  const { harness, fx, bridge, sessionId } = await setup(t, { clientTools: [TOOL] });
+  await bridge.startTurn({ sessionId, text: "work" });
+  const config = await harness.mcpSession(sessionId);
+  const fetchAbort = new AbortController();
+  const mcpCall = fetch(config.endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: config.authorizationHeader },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delegate", arguments: {} } }),
+    signal: fetchAbort.signal,
+  }).catch(() => {});
+  await until("client tool call emitted", () => fx.of("client_tool.call").length === 1);
+  await harness.runtime.finish();
+  await until("turn finished", () => fx.of("turn.completed").length === 1);
+  assert.equal(bridge.hasActiveWork, true);
+  fetchAbort.abort();
+  await mcpCall;
+  await until("hasActiveWork released after MCP abort", () => bridge.hasActiveWork === false);
 });
 
 test("tools set in the middle of a session reopen the same conversation with its new instructions", async (t) => {

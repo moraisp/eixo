@@ -26,6 +26,84 @@ pub fn worktrees_dir() -> PathBuf {
     default_data_dir().join("worktrees")
 }
 
+/// Validates that a saved worktree path is a direct, non-symlink child under `worktrees_dir()`.
+pub fn is_safe_worktree_path(path: &Path) -> bool {
+    let base = worktrees_dir();
+    if path.parent() != Some(base.as_path()) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn next_temp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Path segments that must not be silently overwritten by worktree apply in Edits mode.
+fn is_protected_rel_path(name: &str) -> bool {
+    const PROTECTED: &[&str] = &[
+        ".git",
+        ".gitmodules",
+        ".gitattributes",
+        ".husky",
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".gemini",
+        ".gemini-plugin",
+        ".antigravity-plugin",
+        ".mcp.json",
+        ".opencode",
+        "opencode.json",
+        "opencode.jsonc",
+        ".pi",
+        ".vscode",
+        ".idea",
+        ".config",
+        ".envrc",
+        ".bashrc",
+        ".bash_profile",
+        ".zshrc",
+        ".zprofile",
+        ".profile",
+        ".ssh",
+        ".gnupg",
+    ];
+    Path::new(name).components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|seg| PROTECTED.iter().any(|p| p.eq_ignore_ascii_case(seg)))
+    })
+}
+
+fn apply_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn with_temp_index<T, F, Fut>(worktree: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let seq = next_temp_seq();
+    let idx = std::env::temp_dir().join(format!("eixo-wt-idx-{}-{seq}", std::process::id()));
+    if let Ok(git_dir) = git(worktree, &["rev-parse", "--absolute-git-dir"]).await {
+        let src = Path::new(git_dir.trim_end()).join("index");
+        let _ = tokio::fs::copy(&src, &idx).await;
+    }
+    let res = f(idx.clone()).await;
+    let _ = tokio::fs::remove_file(&idx).await;
+    res
+}
+
 async fn run(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut command = tokio::process::Command::new("git");
     command.arg("-C").arg(cwd).args(IDENTITY).args(args);
@@ -117,8 +195,8 @@ pub async fn add_worktree(path: &Path, cwd: &str) -> Result<String, String> {
 pub async fn remove_worktree(path: &Path) {
     let target = path.to_string_lossy();
     // Git finds the repository through the worktree itself.
-    let removed = git(path, &["worktree", "remove", "--force", &target]).await;
-    if removed.is_err() {
+    let removed = git(path, &["worktree", "remove", "--force", "--force", &target]).await;
+    if removed.is_err() && is_safe_worktree_path(path) {
         let _ = tokio::fs::remove_dir_all(path).await;
     }
 }
@@ -129,15 +207,24 @@ pub async fn unmerged_changes(worktree: &Path) -> Vec<String> {
     if !worktree.exists() {
         return Vec::new();
     }
-    let changed = async {
-        git_on_files(worktree, &["add", "--all", "--intent-to-add"]).await?;
-        git(
+    let changed = with_temp_index(worktree, |idx| async move {
+        let idx = Some(idx.as_path());
+        run(
             worktree,
+            idx,
+            &[&["add", "--all", "--intent-to-add"][..], &FILES[..]].concat(),
+        )
+        .await?;
+        let raw = run(
+            worktree,
+            idx,
             &["diff", "--name-only", "--no-renames", "-z", BASE],
         )
-        .await
-    };
-    match changed.await {
+        .await?;
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    })
+    .await;
+    match changed {
         Ok(names) => {
             let names = names.split_terminator('\0');
             names.take(20).map(String::from).collect()
@@ -149,7 +236,8 @@ pub async fn unmerged_changes(worktree: &Path) -> Vec<String> {
 /// Makes `paths`, which were applied, a part of the base. The executor's own commits, index and
 /// HEAD stay as they are.
 async fn move_base(worktree: &Path, paths: &[&str]) -> Result<(), String> {
-    let index = worktree.with_extension("index");
+    let seq = next_temp_seq();
+    let index = std::env::temp_dir().join(format!("eixo-wt-base-{}-{seq}", std::process::id()));
     let commit = async {
         let index = Some(index.as_path());
         run(worktree, index, &["read-tree", BASE]).await?;
@@ -176,24 +264,26 @@ async fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 
 /// Merges a file three ways. The flag says whether both sides changed the same place.
 async fn merge(ours: &Path, base: &[u8], theirs: &Path) -> Result<(Vec<u8>, bool), String> {
-    let base_file = theirs.with_file_name(format!(".eixo-base-{}", std::process::id()));
+    let seq = next_temp_seq();
+    let base_file = std::env::temp_dir().join(format!("eixo-base-{}-{seq}", std::process::id()));
     tokio::fs::write(&base_file, base)
         .await
         .map_err(|e| format!("write {}: {e}", base_file.display()))?;
-    let output = tokio::process::Command::new("git")
-        .args([
-            "merge-file",
-            "-p",
-            "-L",
-            "here",
-            "-L",
-            "before",
-            "-L",
-            "executor",
-        ])
-        .args([ours, &base_file, theirs])
-        .output()
-        .await;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "merge-file",
+        "-p",
+        "-L",
+        "here",
+        "-L",
+        "before",
+        "-L",
+        "executor",
+    ])
+    .args([ours, &base_file, theirs])
+    .stdin(std::process::Stdio::null())
+    .kill_on_drop(true);
+    let output = cmd.output().await;
     let _ = tokio::fs::remove_file(&base_file).await;
     let output = output.map_err(|e| format!("git: {e}"))?;
     match output.status.code() {
@@ -284,28 +374,56 @@ async fn write(
 }
 
 /// Brings the changes of a worktree into the repository of `cwd`, as uncommitted changes.
+#[cfg(test)]
 pub async fn apply_worktree(worktree: &Path, cwd: &str) -> Result<String, String> {
-    git_on_files(worktree, &["add", "--all"]).await?;
-    let raw = ["diff", "--cached", "--raw", "--no-renames", "-z", BASE];
-    let raw = git(worktree, &raw).await?;
+    apply_worktree_with_policy(worktree, cwd, false).await
+}
+
+pub async fn apply_worktree_with_policy(
+    worktree: &Path,
+    cwd: &str,
+    reject_protected: bool,
+) -> Result<String, String> {
+    let _guard = apply_lock().lock().await;
+    let raw = with_temp_index(worktree, |idx| async move {
+        let idx = Some(idx.as_path());
+        run(worktree, idx, &[&["add", "--all"][..], &FILES[..]].concat()).await?;
+        let out = run(
+            worktree,
+            idx,
+            &["diff", "--cached", "--raw", "--no-renames", "-z", BASE],
+        )
+        .await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    })
+    .await?;
     // `:100644 100755 <blob> <blob> M`, and then the name.
     let raw: Vec<&str> = raw.split_terminator('\0').collect();
     let changed = raw.chunks(2).filter(|pair| pair.len() == 2).map(|pair| {
-        let mut modes = pair[0].trim_start_matches(':').split(' ');
-        let (before, after) = (modes.next(), modes.next());
+        let mut parts = pair[0].trim_start_matches(':').split(' ');
+        let (before, after) = (parts.next(), parts.next());
+        let status = parts.next_back().unwrap_or("");
         let is_file = |mode: Option<&str>| mode.is_some_and(|m| m.starts_with("100"));
+        let is_delete = status.starts_with('D');
         (
             pair[1],
             is_file(before) && is_file(after) && before != after,
+            is_delete,
         )
     });
-    let changed: Vec<(&str, bool)> = changed.collect();
+    // Apply deletions before additions/modifications so replacing a dir with a file avoids EISDIR.
+    let mut changed: Vec<(&str, bool, bool)> = changed.collect();
+    changed.sort_by_key(|&(_, _, is_delete)| !is_delete);
     if changed.is_empty() {
         return Ok("It changed nothing since the last time.".into());
     }
     let root = root_of(Path::new(cwd)).await?;
     let (mut applied, mut conflicts, mut problems) = (Vec::new(), Vec::new(), Vec::new());
-    for (name, new_mode) in changed {
+    for (name, new_mode, _) in changed {
+        if reject_protected && is_protected_rel_path(name) {
+            problems.push(format!("{name} is protected in Edits mode"));
+            continue;
+        }
         match bring_file(worktree, name, &root, new_mode).await {
             Ok(true) => applied.push(name),
             Ok(false) => conflicts.push(name),
@@ -319,6 +437,7 @@ pub async fn apply_worktree(worktree: &Path, cwd: &str) -> Result<String, String
     }
     let mut text = Vec::new();
     if !applied.is_empty() {
+        applied.sort();
         text.push(format!("Applied: {}.", applied.join(", ")));
     }
     if !conflicts.is_empty() {
@@ -361,8 +480,19 @@ impl Changes {
     pub async fn diff(self) -> Result<String, String> {
         let diff = match self {
             Self::Worktree(path) => {
-                git_on_files(&path, &["add", "--all", "--intent-to-add"]).await?;
-                git(&path, &["diff", BASE]).await?
+                let wt = path.clone();
+                with_temp_index(&wt, |idx| async move {
+                    let idx = Some(idx.as_path());
+                    run(
+                        &path,
+                        idx,
+                        &[&["add", "--all", "--intent-to-add"][..], &FILES[..]].concat(),
+                    )
+                    .await?;
+                    let out = run(&path, idx, &["diff", BASE]).await?;
+                    Ok(String::from_utf8_lossy(&out).into_owned())
+                })
+                .await?
             }
             // Others may work in the same folder, so this looks only at files it edited.
             Self::Files { cwd, files } => {
@@ -378,10 +508,34 @@ impl Changes {
                     }
                 };
                 let mut diff = of(on_files(&["diff", "HEAD", "--"])).await?;
-                let new = ["ls-files", "--others", "--exclude-standard", "--"];
-                for path in of(on_files(&new)).await?.lines() {
-                    let text = tokio::fs::read_to_string(cwd.join(path)).await;
-                    let text = text.unwrap_or_else(|e| format!("({e})"));
+                let new = ["ls-files", "-z", "--others", "--exclude-standard", "--"];
+                const MAX_UNTRACKED_DIFF_BYTES: u64 = 128 * 1024;
+                for path in of(on_files(&new)).await?.split_terminator('\0') {
+                    use tokio::io::AsyncReadExt;
+                    let text = match tokio::fs::File::open(cwd.join(path)).await {
+                        Ok(file) => {
+                            let mut buf = Vec::new();
+                            match file
+                                .take(MAX_UNTRACKED_DIFF_BYTES + 1)
+                                .read_to_end(&mut buf)
+                                .await
+                            {
+                                Ok(_) => {
+                                    let truncated = buf.len() as u64 > MAX_UNTRACKED_DIFF_BYTES;
+                                    if truncated {
+                                        buf.truncate(MAX_UNTRACKED_DIFF_BYTES as usize);
+                                    }
+                                    let mut s = String::from_utf8_lossy(&buf).into_owned();
+                                    if truncated {
+                                        s.push_str("\n… (truncated)");
+                                    }
+                                    s
+                                }
+                                Err(e) => format!("({e})"),
+                            }
+                        }
+                        Err(e) => format!("({e})"),
+                    };
                     diff.push_str(&format!("new file {path}\n"));
                     for line in text.lines() {
                         diff.push_str(&format!("+{line}\n"));
@@ -610,5 +764,14 @@ mod tests {
         let problem = add_worktree(&dir.join("copy"), &dir.to_string_lossy()).await;
         assert!(problem.unwrap_err().contains("with a commit"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn is_safe_worktree_path_rejects_external_and_traversal_paths() {
+        let base = worktrees_dir();
+        assert!(is_safe_worktree_path(&base.join("w-123")));
+        assert!(!is_safe_worktree_path(Path::new("/tmp")));
+        assert!(!is_safe_worktree_path(&base.join("..")));
+        assert!(!is_safe_worktree_path(&base.join("sub/nested")));
     }
 }

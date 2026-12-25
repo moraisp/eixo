@@ -44,7 +44,7 @@ own record of the conversation and resumes from that.
 `bridge/src/daemon.ts` listens on a socket that only the user can open, takes requests such as `turn.start`, and sends
 events such as `assistant.delta` to the terminals that opened the session. `bridge/src/bridge.ts` has the sessions.
 
-- A driver is loaded when a harness is first used.
+- A driver is initialized when a harness is first used.
 - An idle harness process ends after a while: 2 minutes for most, 8 for Codex, 30 for Antigravity, Pi and harnesses that
   cannot resume. The next prompt starts it again and resumes the conversation. Work in the background and prepared
   compactions keep it open.

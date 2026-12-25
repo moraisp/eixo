@@ -37,7 +37,11 @@ import * as ResetCreditCoordinator from "../../vendor/t3code/apps/server/src/pro
 import * as ServerSettings from "../../vendor/t3code/apps/server/src/serverSettings.ts";
 import { mergeAntigravityOrchestratorSettingsJson } from "./modelResolver.ts";
 import { makeClaudeQueryRunnerLayer, type ClaudeQueryRunnerHooks } from "./claudePermissions.ts";
-import { makeCodexClientFactoryLayer, type CodexClientFactoryHooks } from "./harnessConfig.ts";
+import {
+  makeCodexClientFactoryLayer,
+  type CodexClientFactoryHooks,
+  type ServerIdleCompactionMode,
+} from "./harnessConfig.ts";
 import { type TuiPaths } from "./tuiProviderHost.ts";
 
 function buildMinimalServerConfigLayer(paths: TuiPaths) {
@@ -153,6 +157,7 @@ export function buildHostLayer(
     readonly claude: ClaudeQueryRunnerHooks;
     readonly codex: CodexClientFactoryHooks;
     readonly opencodeBackgroundCompaction: boolean;
+    readonly idleCompaction: ServerIdleCompactionMode;
   },
 ) {
   const wrappedFsLayer = Layer.effect(
@@ -180,6 +185,7 @@ export function buildHostLayer(
   const settingsLayer = ServerSettings.layerTest({
     enableProviderUpdateChecks: false,
     backgroundCompactionEnabled: hooks.opencodeBackgroundCompaction,
+    idleCompaction: hooks.idleCompaction,
   });
   const secretStoreLayer = ServerSecretStore.layer.pipe(Layer.provideMerge(configLayer));
   const modelManifestLayer = ModelManifest.layerModelCatalog.pipe(

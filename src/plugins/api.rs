@@ -87,22 +87,34 @@ fn restrict(lua: &Lua, registry: &Reg, plugin: &str) -> mlua::Result<()> {
     let (registry, plugin) = (registry.clone(), plugin.to_string());
     let print = lua.create_function(move |lua, args: Variadic<Value>| {
         let show: Function = lua.globals().get("tostring")?;
-        let word = |arg| {
+        let mut out = String::new();
+        for (idx, arg) in args.iter().enumerate() {
+            if idx > 0 {
+                if out.len() >= MAX_PRINT_BYTES {
+                    break;
+                }
+                out.push('\t');
+            }
             let word = show.call::<LuaString>(arg)?;
-            let start = &word.as_bytes()[..word.as_bytes().len().min(MAX_PRINT_BYTES)];
-            Ok(String::from_utf8_lossy(start).into_owned())
-        };
-        let words: Vec<String> = args.iter().map(word).collect::<mlua::Result<_>>()?;
+            let remaining = MAX_PRINT_BYTES.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let raw = word.as_bytes();
+            let slice = &raw[..raw.len().min(remaining)];
+            out.push_str(&String::from_utf8_lossy(slice));
+        }
         registry.borrow_mut().want(Effect::Log {
             plugin: plugin.clone(),
-            text: words.join("\t"),
+            text: out,
         });
         Ok(())
     })?;
     globals.set("print", print)
 }
 
-/// A plugin that takes too long cannot go on by catching the error that stops it.
+/// A plugin that takes too long cannot go on by catching the error that stops it
+/// or by hopping through short-lived coroutines.
 const STRICT_PCALL: &str = r#"
 local check = ...
 for _, name in ipairs({ "pcall", "xpcall" }) do
@@ -112,6 +124,17 @@ for _, name in ipairs({ "pcall", "xpcall" }) do
     return ...
   end
   _G[name] = function(...) return checked(real(...)) end
+end
+if type(coroutine) == "table" and type(coroutine.resume) == "function" then
+  local real_resume = coroutine.resume
+  local function checked(...)
+    check()
+    return ...
+  end
+  coroutine.resume = function(...)
+    check()
+    return checked(real_resume(...))
+  end
 end
 "#;
 
@@ -238,10 +261,14 @@ fn when_it_runs(
         let command = PluginCommand {
             plugin: plugin.clone(),
             name: format!("/{name}"),
-            description: spec
-                .get::<Option<String>>("description")?
-                .unwrap_or_default(),
-            shortcut: spec.get::<Option<String>>("shortcut")?.unwrap_or_default(),
+            description: crate::ui::text::sanitize_terminal_text(
+                &spec
+                    .get::<Option<String>>("description")?
+                    .unwrap_or_default(),
+            ),
+            shortcut: crate::ui::text::sanitize_terminal_text(
+                &spec.get::<Option<String>>("shortcut")?.unwrap_or_default(),
+            ),
         };
         let mut shared = all.borrow_mut();
         if shared.world.reserved.contains(&name.as_str()) {
@@ -285,19 +312,27 @@ fn when_it_runs(
             // `max` also takes care of a number that is none.
             let wait = Duration::from_secs_f64(secs.max(least).min(MAX_TIMER_SECS));
             let id = next_id(&shared);
-            let timers = &mut reg.borrow_mut().timers;
-            has_room(timers.len(), "timers")?;
-            timers.push(Timer {
+            // Check capacity and allocate the cancel closure BEFORE mutably borrowing `reg`
+            // so Lua 5.4 incremental GC (`__gc`) cannot re-enter and trigger `BorrowMutError`
+            // or leak an uncancellable timer on OOM.
+            has_room(reg.borrow().timers.len(), "timers")?;
+            let cancel_reg = reg.clone();
+            let cancel = lua.create_function(move |_, ()| {
+                cancel_reg
+                    .borrow_mut()
+                    .timers
+                    .retain(|timer| timer.id != id);
+                Ok(())
+            })?;
+            let mut registry = reg.borrow_mut();
+            has_room(registry.timers.len(), "timers")?;
+            registry.timers.push(Timer {
                 id,
                 due: Instant::now() + wait,
                 every: repeats.then_some(wait),
                 run,
             });
-            let reg = reg.clone();
-            lua.create_function(move |_, ()| {
-                reg.borrow_mut().timers.retain(|timer| timer.id != id);
-                Ok(())
-            })
+            Ok(cancel)
         };
         eixo.set(name, lua.create_function(timer)?)?;
     }

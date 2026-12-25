@@ -48,12 +48,14 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = target.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let mut created = false;
     let written = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
             .open(&tmp)?;
+        created = true;
         // Explicit chmod so process umask never downgrades an existing file's permissions.
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(content)?;
@@ -68,7 +70,9 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
         Ok::<(), std::io::Error>(())
     })();
     written.map_err(|e| {
-        let _ = fs::remove_file(&tmp);
+        if created {
+            let _ = fs::remove_file(&tmp);
+        }
         format!("write {}: {e}", path.display())
     })
 }

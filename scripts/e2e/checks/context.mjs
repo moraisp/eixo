@@ -92,8 +92,9 @@ export function contextChecks(s) {
     // What the TUI has of the conversation goes along. The other harness gets no prompt.
     const { drivers } = await client.call("driver.list", { probe: true, cwd: dir }, 30_000);
     const usable = (d) => d.installed && d.authStatus !== "unauthenticated" && s.isKnown(d.kind);
-    const other = drivers.find((d) => d.kind !== harness && usable(d))?.kind ?? harness;
+    const other = drivers.find((d) => d.kind !== harness && usable(d))?.kind ?? null;
     const switchFrom = async (conversation, prompt, { config, ...options } = {}) => {
+      if (!other) skip("no other harness is signed in");
       const { sessionId } = await client.call("session.create", { driver: other, cwd: dir, runtimeMode: "full-access" });
       try {
         const to = { driver: harness, model: cfg.model, effort: cfg.effort };
@@ -195,7 +196,13 @@ export function contextChecks(s) {
       await s.check("rules", async () => {
         const before = untouched.of("ending");
         if (untouched.taken || before?.state !== "on" || before.inSession) throw new Error(`Before the first prompt: ${JSON.stringify(before)}`);
-        const channel = { claudeAgent: "system_prompt", antigravity: "system_prompt", pi: "system_prompt", codex: "developer_context" }[harness];
+        const channel = {
+          claudeAgent: "system_prompt",
+          antigravity: "system_prompt",
+          pi: "system_prompt",
+          codex: "developer_context",
+          opencode: "session_instructions",
+        }[harness];
         if (untouched.channel !== (channel ?? "prompt")) throw new Error(`The channel is ${untouched.channel}`);
         expectReply((await start()).reply, /KESTREL\W*$/, "A new session does not follow the rule");
         const after = await rulesOf(first);

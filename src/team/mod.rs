@@ -390,7 +390,7 @@ impl Team {
 
     /// Whether a new build or a new daemon would get in the way.
     pub fn is_busy(&self) -> bool {
-        self.has_active() || !self.calls.is_empty()
+        self.has_active() || !self.calls.is_empty() || !self.outbox.is_empty()
     }
 
     pub fn new_id(&mut self, wanted: Option<&str>) -> Result<String, String> {

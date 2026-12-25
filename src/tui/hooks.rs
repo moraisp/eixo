@@ -22,6 +22,17 @@ fn is_shell_word_sep(c: char) -> bool {
     c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '\n')
 }
 
+fn escape_for_backticks(s: &str, outer_double_quoted: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '`' | '$') || (outer_double_quoted && c == '"') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Fills in the `{name}` placeholders of a hook as literal text for the shell.
 ///
 /// - Unquoted `{name}` expands as one POSIX single-quoted word (`herdr open {path}`).
@@ -30,12 +41,15 @@ fn is_shell_word_sep(c: char) -> bool {
 ///   `sh -c "printf %s '{label}'"`, `sh -c 'printf %s "{label}"'`) tracks nested quotes and quotes
 ///   safely for both the inner and outer shells.
 /// - `#` shell comments are skipped so quotes inside comments cannot flip quote state.
+/// - Backtick command substitutions (`` `...` ``) escape `\`, `` ` ``, `$` (and `"` inside outer
+///   double quotes) so untrusted values cannot break out of backticks.
 /// - Values are never re-scanned for placeholders.
 pub(super) fn expand_hook(template: &str, values: &[(&str, String)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut outer: Option<char> = None;
     let mut outer_at_word_start = true;
     let mut outer_just_opened = false;
+    let mut in_backticks = false;
     let mut inner: Option<char> = None;
     let mut inner_at_word_start = true;
     let mut inner_in_comment = false;
@@ -101,6 +115,11 @@ pub(super) fn expand_hook(template: &str, values: &[(&str, String)]) -> String {
         });
         if let Some((value, after)) = placeholder {
             match outer {
+                None if in_backticks => {
+                    let quoted = posix_shell_quote(value);
+                    out.push_str(&escape_for_backticks(&quoted, false));
+                    outer_at_word_start = false;
+                }
                 None => {
                     out.push_str(&posix_shell_quote(value));
                     outer_at_word_start = false;
@@ -125,7 +144,9 @@ pub(super) fn expand_hook(template: &str, values: &[(&str, String)]) -> String {
                             Some(_) => posix_shell_quote(value),
                         }
                     };
-                    if q == '"' {
+                    if q == '"' && in_backticks {
+                        out.push_str(&escape_for_backticks(&inner_text, true));
+                    } else if q == '"' {
                         out.push_str(&escape_double_quoted(&inner_text));
                     } else {
                         out.push_str(&escape_single_quoted(&inner_text));
@@ -147,6 +168,12 @@ pub(super) fn expand_hook(template: &str, values: &[(&str, String)]) -> String {
                     out.push_str(&rest[..total]);
                     rest = &rest[total..];
                     outer_at_word_start = false;
+                }
+                '`' => {
+                    out.push(c);
+                    rest = &rest[len..];
+                    in_backticks = !in_backticks;
+                    outer_at_word_start = in_backticks;
                 }
                 '\'' | '"' => {
                     out.push(c);
@@ -193,10 +220,21 @@ pub(super) fn expand_hook(template: &str, values: &[(&str, String)]) -> String {
                     }
                     outer_just_opened = false;
                 }
+                '`' => {
+                    out.push(c);
+                    rest = &rest[len..];
+                    in_backticks = !in_backticks;
+                    outer_just_opened = false;
+                    inner = None;
+                    inner_at_word_start = true;
+                    inner_in_comment = false;
+                    inner_escaped = false;
+                }
                 '"' => {
                     out.push(c);
                     rest = &rest[len..];
                     outer = None;
+                    in_backticks = false;
                     outer_just_opened = false;
                     outer_at_word_start = false;
                     inner = None;
@@ -950,6 +988,33 @@ pub(super) fn handle_bg_command(
             } else {
                 app.set_toast("Usage: /bg [close | <num> | hook [num] | kill [num]]");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hook_security_tests {
+    use super::*;
+
+    #[test]
+    fn expand_hook_neutralizes_backtick_injection() {
+        let payload = "a`echo PWNED`b\\c$HOME\"d'e".to_string();
+        for template in [
+            "x=`printf '%s' {label}`; printf '%s' \"$x\"",
+            "printf '%s' \"`printf '%s' {label}`\"",
+        ] {
+            let expanded = expand_hook(template, &[("label", payload.clone())]);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&expanded)
+                .output()
+                .expect("run sh");
+            assert!(out.status.success(), "{template} -> {expanded}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                payload,
+                "{template} -> {expanded}"
+            );
         }
     }
 }

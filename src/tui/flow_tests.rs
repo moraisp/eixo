@@ -1230,7 +1230,7 @@ async fn a_reload_that_cannot_start_leaves_the_tui_running() {
     pane.enter("/reload");
     assert!(pane.ui.app.hot_reload_requested.is_some());
     assert!(!pane.ui.app.should_quit);
-    let result = pane.ui.save_for_reload(None, &None, "test".into());
+    let result = pane.ui.save_for_reload(None, "test".into());
     assert!(result.unwrap_err().contains("not executable"));
 }
 

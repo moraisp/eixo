@@ -822,3 +822,37 @@ test("checking for updates never runs a `skills` that the project brings along",
     env.cleanup();
   }
 });
+
+test("SkillUsageCache preserves unscanned harness live bumps and decodes multi-byte UTF-8 across chunk boundaries", async () => {
+  const env = makeTempEnv();
+  try {
+    const claudeDir = NodePath.join(env.home, ".claude", "projects", "p");
+    NodeFS.mkdirSync(claudeDir, { recursive: true });
+    // Place a 4-byte emoji right across the 256 KB read chunk boundary so naïve chunk decoding would corrupt UTF-8/offsets.
+    const filler = "a".repeat(256 * 1024 - 2);
+    const line1 = `${JSON.stringify({ msg: `${filler}😀` })}\n`;
+    const line2 = `${JSON.stringify({
+      timestamp: "2026-12-24T12:00:00Z",
+      message: { content: [{ type: "tool_use", name: "Skill", input: { skill: "utf8-skill" } }] },
+    })}\n`;
+    const logPath = NodePath.join(claudeDir, "s.jsonl");
+    NodeFS.writeFileSync(logPath, line1 + line2);
+
+    const cache = new SkillUsageCache({
+      homeDir: env.home,
+      dataDir: env.dataDir,
+      cacheDir: env.cacheDir,
+      logRoots: [{ harness: "claude", dir: claudeDir, mode: "jsonl-recursive" }],
+    });
+    // Record live bumps for both cursor (no log root) and claude (scanned).
+    cache.recordLiveUse("cursor-only-skill", "cursor");
+    cache.recordLiveUse("utf8-skill", "claude");
+
+    await cache.refreshIncremental();
+    const totals = cache.getTotals();
+    assert.equal(totals.get("utf8-skill")?.calls, 1, "claude live bump cleared once log scanned; UTF-8 line parsed");
+    assert.equal(totals.get("cursor-only-skill")?.calls, 1, "cursor live bump must survive claude log refresh");
+  } finally {
+    env.cleanup();
+  }
+});

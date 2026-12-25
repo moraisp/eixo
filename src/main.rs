@@ -458,6 +458,15 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             "Cannot combine -p/--prompt (headless) with a positional interactive prompt".into(),
         );
     }
+    if opts.view.is_some()
+        && (opts.continue_last
+            || opts.resume_id.is_some()
+            || opts.prompt.is_some()
+            || opts.initial_prompt.is_some()
+            || opts.team)
+    {
+        return Err("--view cannot be combined with --resume, -c, -p, --team, or a prompt".into());
+    }
     Ok(opts)
 }
 
@@ -675,8 +684,13 @@ fn main() {
                 &plan.snapshot_path,
                 plan.socket.as_deref(),
                 plan.no_hot_reload,
+                plan.osc7577_token.as_deref(),
             ) {
                 let _ = std::fs::remove_file(&plan.snapshot_path);
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stdout(),
+                    b"\x1b]7501;state=clear\x1b\\\x1b]9;4;0\x07\x1b]0;\x07",
+                );
                 eprintln!("error: hot-reload failed: {e}");
                 std::process::exit(1);
             }

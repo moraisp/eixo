@@ -32,10 +32,16 @@ export function withCursorHook(userHooks: string | null, command: string): strin
   } catch {}
   const hooks = config.hooks && typeof config.hooks === "object" ? config.hooks : {};
   const before = Array.isArray(hooks.preToolUse) ? hooks.preToolUse : [];
+  const beforeMcp = Array.isArray(hooks.beforeMCPExecution) ? hooks.beforeMCPExecution : [];
   return JSON.stringify({
     ...config,
     version: config.version ?? 1,
-    hooks: { ...hooks, preToolUse: [{ command, timeout: HOOK_TIMEOUT_SECONDS, failClosed: true }, ...before] },
+    hooks: {
+      ...hooks,
+      // MCP calls go through beforeMCPExecution, which carries mcp_server_name and mcp_server_url.
+      preToolUse: [{ command, matcher: "^(?!MCP:)", timeout: HOOK_TIMEOUT_SECONDS, failClosed: true }, ...before],
+      beforeMCPExecution: [{ command, timeout: HOOK_TIMEOUT_SECONDS, failClosed: true }, ...beforeMcp],
+    },
   });
 }
 

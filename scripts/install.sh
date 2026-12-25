@@ -18,14 +18,24 @@ check_tools() {
   elif ! command -v npm >/dev/null; then
     need "npm. Some systems have it in a package of its own, apart from Node.js."
   fi
-  command -v cargo >/dev/null || need "Rust: https://rustup.rs"
+  if !command -v cargo >/dev/null || !command -v rustc >/dev/null; then
+    need "Rust 1.91 or newer: https://rustup.rs"
+  else
+    local rver rmaj rmin
+    rver="$(rustc --version | sed -n 's/^rustc \([0-9]*\.[0-9]*\).*/\1/p')"
+    rmaj="${rver%%.*}"
+    rmin="${rver#*.}"
+    if [ -n "$rmaj" ] && [ -n "$rmin" ] && { [ "$rmaj" -lt 1 ] || { [ "$rmaj" -eq 1 ] && [ "$rmin" -lt 91 ]; }; }; then
+      need "Rust 1.91 or newer. \`rustc\` is $(rustc --version) now: https://rustup.rs"
+    fi
+  fi
   command -v cc >/dev/null || need "a C compiler (Linux: the package gcc or build-essential; macOS: xcode-select --install)"
   [ "$missing" = 0 ] || exit 1
 }
 
 get_code() {
   local src="${EIXO_SRC:-$HOME/.local/src/eixo}" repo="${EIXO_REPO:-https://github.com/moraisp/eixo.git}"
-  if [ -d "$src/.git" ]; then
+  if [ -e "$src/.git" ]; then
     say "Updating $src"
     git -C "$src" pull --ff-only
   else
@@ -59,7 +69,7 @@ install() {
 main() {
   local self="${BASH_SOURCE[0]:-}"
   check_tools
-  if [ -f "$self" ]; then
+  if [ -f "$self" ] && [ -f "$(dirname "$self")/upstream.sh" ] && [ -f "$(dirname "$self")/../Cargo.toml" ]; then
     install "$(cd "$(dirname "$self")/.." && pwd)"
   else
     get_code

@@ -12,7 +12,8 @@ use crate::team::tools::{
     TEAM_OFF_NOTICE,
 };
 use crate::team::worktree::{
-    add_worktree, apply_worktree, remove_worktree, unmerged_changes, worktrees_dir, Changes,
+    add_worktree, apply_worktree_with_policy, remove_worktree, unmerged_changes, worktrees_dir,
+    Changes,
 };
 use crate::team::{default_executor, executor_model, Ask, HeldCall, Team, Worker, WorkerState};
 
@@ -181,7 +182,17 @@ pub(super) fn switch_team_mode(app: &mut AppState, on: bool, client: &BridgeClie
     }
     if !on {
         close_all_workers(app, client, tx);
-        app.team = Team::default();
+        let saved = std::mem::take(&mut app.team.saved);
+        let ended_rows = std::mem::take(&mut app.team.ended_rows);
+        let closed = app.team.closed;
+        let started = app.team.started;
+        app.team = Team {
+            saved,
+            ended_rows,
+            closed,
+            started,
+            ..Team::default()
+        };
     }
     set_team_on(app, on);
     sync_team_tools(app, (!on).then(|| TEAM_OFF_NOTICE.into()), client);
@@ -614,8 +625,13 @@ fn worker_app(app: &AppState, session_id: String, driver: String, read_only: boo
         environment,
         inherit_skills: Some(app.settings.team_worker_skills),
         inherit_mcp: Some(app.settings.team_worker_mcp),
-        toolset: (app.settings.team_worker_tools == "core")
-            .then(|| if read_only { "read" } else { "core" }.into()),
+        toolset: if read_only {
+            Some("read".into())
+        } else if app.settings.team_worker_tools == "core" {
+            Some("core".into())
+        } else {
+            None
+        },
         title_locked: true,
     };
     session
@@ -676,8 +692,13 @@ fn message(
         (_, Some(at)) => {
             let answers = answers_for(&worker.app.pending_requests[at], &call)?;
             let request = worker.app.pending_requests.remove(at);
+            worker.working = true;
+            worker.quiet_since = None;
             let answer = json!({ "answers": answers });
             respond(&mut worker.app, request, answer, client, &worker.tx);
+        }
+        (MessageMode::Answer, None) => {
+            return Err(format!("{} is not waiting for an answer.", worker.id));
         }
         (MessageMode::Steer, None) if running => {
             let prompt = QueuedPrompt::new(call.text, Vec::new());
@@ -713,7 +734,8 @@ fn message(
 pub(super) fn give_work(app: &mut AppState, id: &str, text: String) {
     if let Some(worker) = app.team.worker_mut(id) {
         worker.add_work(text);
-        worker.waits_for_slot = !worker.app.is_running;
+        worker.waits_for_slot =
+            !worker.app.is_running && worker.app.session_state != SessionState::Opening;
     }
 }
 
@@ -863,8 +885,16 @@ fn workers_call(
             if worker.state().is_active() {
                 return Err(format!("{id} still works on it."));
             }
+            let perm = app.permission_mode();
+            if perm == PermissionMode::Ask {
+                return Err(
+                    "Ask mode does not apply worktree changes automatically; switch to Edits or Bypass first."
+                        .into(),
+                );
+            }
+            let reject_protected = perm == PermissionMode::Edits;
             answer_from_task(client, session_id, call_id, async move {
-                apply_worktree(&worktree, &cwd).await
+                apply_worktree_with_policy(&worktree, &cwd, reject_protected).await
             });
             Ok(Answer::Later)
         }
@@ -1053,9 +1083,16 @@ fn workers_disconnected(app: &mut AppState, ev: &BridgeEvent, client: &BridgeCli
         return;
     }
     for worker in &mut app.team.workers {
-        let session = &mut worker.app;
-        if session.is_running || session.session_state == SessionState::Opening {
-            apply_bridge_event(ev.clone(), session, &mut worker.proto, client, &worker.tx);
+        if worker.app.session_state == SessionState::Opening {
+            worker.open(client);
+        } else if worker.app.is_running {
+            apply_bridge_event(
+                ev.clone(),
+                &mut worker.app,
+                &mut worker.proto,
+                client,
+                &worker.tx,
+            );
         } else {
             put_to_sleep(worker);
         }
@@ -1082,26 +1119,48 @@ pub(super) fn note_failed_steer(worker: &mut Worker, msg: &InternalMsg) {
     }
 }
 
+/// Highest runtime mode in `supported` that does not exceed `ceiling`.
+fn clamp_mode_to_supported(ceiling: &str, supported: &[String]) -> Option<String> {
+    if supported.is_empty() {
+        return Some(ceiling.to_string());
+    }
+    RUNTIME_MODES
+        .iter()
+        .rev()
+        .filter(|m| !is_above(m, ceiling))
+        .find(|m| supported.iter().any(|s| s == *m))
+        .map(|m| (*m).to_string())
+}
+
 /// Keeps executors within what the orchestrator may do, also when that changes.
-fn sync_modes(app: &mut AppState, client: &BridgeClient) {
+pub(super) fn sync_modes(app: &mut AppState, client: &BridgeClient) {
+    let base_wanted = worker_modes(app);
     for at in 0..app.team.workers.len() {
-        let wanted = worker_modes(app);
         let worker = &mut app.team.workers[at];
-        if worker.modes == wanted {
+        let clamped_runtime = clamp_mode_to_supported(&base_wanted.1, &worker.app.runtime_modes)
+            .unwrap_or_else(|| "approval-required".to_string());
+        let wanted = (base_wanted.0.clone(), clamped_runtime);
+        if worker.modes == wanted
+            && (worker.app.session_state != SessionState::Live
+                || (worker.app.interaction_mode == wanted.0
+                    && !is_above(&worker.app.runtime_mode, &wanted.1)))
+        {
             continue;
         }
         let before = std::mem::replace(&mut worker.modes, wanted.clone());
         let session = &mut worker.app;
-        if session.session_state == SessionState::Failed {
+        if session.session_state != SessionState::Live {
             (session.interaction_mode, session.runtime_mode) = wanted;
             continue;
         }
         // Both at once, so that leaving plan mode never frees it for a moment.
-        let changed = |before: String, wanted: String| (before != wanted).then_some(wanted);
+        let changed = |cur: &str, prev: &str, target: &str| {
+            (prev != target || cur != target).then(|| target.to_string())
+        };
         send_mode_set(
             session.session_id.clone(),
-            changed(before.0, wanted.0),
-            changed(before.1, wanted.1),
+            changed(&session.interaction_mode, &before.0, &wanted.0),
+            changed(&session.runtime_mode, &before.1, &wanted.1),
             None,
             client,
             &worker.tx,
@@ -1325,12 +1384,32 @@ fn stop_worker(app: &mut AppState, id: &str, by_call: bool, client: &BridgeClien
         cancel_pending_recovery(&mut worker.app, client);
     }
     let session_id = worker.app.session_id.clone();
-    let tasks: Vec<String> = worker
-        .app
-        .background_tasks
-        .iter()
-        .map(|t| t.task_id.clone())
-        .collect();
+    // Cancel pending user-input/approval cards so a blocked worker settles cleanly after stop.
+    let pending: Vec<PendingRequest> = std::mem::take(&mut worker.app.pending_requests);
+    for req in pending {
+        let answer = if req.is_user_input {
+            json!({ "cancelled": true })
+        } else {
+            json!({ "decision": "cancel" })
+        };
+        respond(&mut worker.app, req, answer, client, &worker.tx);
+    }
+    app.pending_requests.retain(|r| {
+        r.asked_by
+            .as_ref()
+            .is_none_or(|o| o.session_id != session_id)
+    });
+    let tasks: Vec<String> = app
+        .team
+        .worker(id)
+        .map(|w| {
+            w.app
+                .background_tasks
+                .iter()
+                .map(|t| t.task_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let client = client.clone();
     tokio::spawn(async move {
         let params = json!({ "sessionId": session_id, "force": false });
@@ -1362,6 +1441,10 @@ pub(super) fn stop_or_close_worker(
 }
 
 fn close_by_user(app: &mut AppState, id: &str, client: &BridgeClient, tx: &Tx) {
+    if app.team.worker(id).is_some_and(|w| w.state().is_active()) {
+        app.set_toast(format!("{id} still works — stop it first"));
+        return;
+    }
     let worktree = app.team.worker(id).and_then(|w| w.worktree.clone());
     let Some(worktree) = worktree else {
         close_worker(app, id, client, tx);
@@ -1387,8 +1470,11 @@ pub(super) fn close_checked_worker(
     client: &BridgeClient,
     tx: &Tx,
 ) {
-    let refused = !unmerged.is_empty();
-    let text = if refused {
+    let active = app.team.worker(id).is_some_and(|w| w.state().is_active());
+    let refused = active || !unmerged.is_empty();
+    let text = if active {
+        format!("{id} still works. Stop it first, or pass `force` to drop what it does.")
+    } else if !unmerged.is_empty() {
         format!(
             "{id} has changes that are not merged: {}. Use `workers apply`, or close it with `force`.",
             unmerged.join(", ")
@@ -1704,7 +1790,9 @@ pub(super) fn restore_workers(
             app: Box::new(session),
             proto: TerminalProto::silent(),
             read_only: entry.read_only,
-            worktree: entry.worktree,
+            worktree: entry
+                .worktree
+                .filter(|p| crate::team::worktree::is_safe_worktree_path(p)),
             wake_each: false,
             waits_for_slot: false,
             working: false,
@@ -1762,12 +1850,13 @@ pub(super) fn request_quit(app: &mut AppState) {
 /// `/team`, which opens the Team tab, and what can come after it.
 pub(super) fn run_team_command(arg: &str, app: &mut AppState, client: &BridgeClient, tx: &Tx) {
     let (action, rest) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+    let action = action.trim().to_ascii_lowercase();
     let (id, text) = rest
         .trim()
         .split_once(char::is_whitespace)
         .unwrap_or((rest.trim(), ""));
     let text = text.trim();
-    match action {
+    match action.as_str() {
         "" => return open_team_tab(app, client, tx),
         "on" => return switch_team_mode(app, true, client, tx),
         "off" => return switch_team_mode(app, false, client, tx),
@@ -1778,10 +1867,10 @@ pub(super) fn run_team_command(arg: &str, app: &mut AppState, client: &BridgeCli
             return;
         }
     }
-    if id == "all" && matches!(action, "stop" | "close") {
+    if id.eq_ignore_ascii_case("all") && matches!(action.as_str(), "stop" | "close") {
         let ids: Vec<String> = app.team.workers.iter().map(|w| w.id.clone()).collect();
         for id in &ids {
-            match action {
+            match action.as_str() {
                 "stop" => stop_worker(app, id, false, client),
                 _ => close_by_user(app, id, client, tx),
             }
@@ -1801,7 +1890,7 @@ pub(super) fn run_team_command(arg: &str, app: &mut AppState, client: &BridgeCli
         Ok(worker) => worker.app.session_id.clone(),
         Err(problem) => return app.set_toast(problem),
     };
-    match action {
+    match action.as_str() {
         "stop" => {
             stop_worker(app, &only, false, client);
             app.set_toast(format!("Stopping {only}…"));
@@ -1830,7 +1919,7 @@ pub(super) fn run_team_command(arg: &str, app: &mut AppState, client: &BridgeCli
     }
 }
 
-fn save_team(app: &mut AppState) {
+pub(super) fn save_team(app: &mut AppState) {
     if app.role != PaneRole::Main || app.session_id.is_empty() {
         return;
     }

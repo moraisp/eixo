@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { readTuiSettingsJson, resolveTuiPaths } from "./tuiProviderHost.ts";
+import { ensurePrivateDir, readTuiSettingsJson, resolveTuiPaths } from "./tuiProviderHost.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -168,7 +168,7 @@ let lastMediaPruneMs = 0;
 function entryDiskUsage(targetPath: string): { bytes: number; mtimeMs: number } {
   try {
     const st = NodeFS.lstatSync(targetPath);
-    if (!st.isDirectory()) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
       return { bytes: st.size, mtimeMs: st.mtimeMs };
     }
     let bytes = 0;
@@ -187,7 +187,7 @@ function entryDiskUsage(targetPath: string): { bytes: number; mtimeMs: number } 
         try {
           const cst = NodeFS.lstatSync(p);
           if (cst.mtimeMs > mtimeMs) mtimeMs = cst.mtimeMs;
-          if (cst.isDirectory()) stack.push(p);
+          if (!cst.isSymbolicLink() && cst.isDirectory()) stack.push(p);
           else bytes += cst.size;
         } catch {}
       }
@@ -211,9 +211,13 @@ export function pruneNativeMediaTempDir(
     readonly nowMs?: number;
   },
 ): { readonly removedEntries: number; readonly reclaimedBytes: number; readonly remainingBytes: number } {
-  if (!NodeFS.existsSync(rootDir)) {
+  const rootStat = NodeFS.lstatSync(rootDir, { throwIfNoEntry: false });
+  if (!rootStat) {
     return { removedEntries: 0, reclaimedBytes: 0, remainingBytes: 0 };
   }
+  // Never follow a symlinked root or prune someone else's folder.
+  ensurePrivateDir(rootDir);
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
   const nowMs = opts?.nowMs ?? Date.now();
   const maxAgeMs = opts?.maxAgeMs ?? DEFAULT_MEDIA_TEMP_MAX_AGE_MS;
   const maxBytes = opts?.maxBytes ?? DEFAULT_MEDIA_TEMP_MAX_BYTES;
@@ -221,7 +225,9 @@ export function pruneNativeMediaTempDir(
 
   const candidates: Array<{ path: string; bytes: number; mtimeMs: number; removable: boolean }> = [];
   const collectDir = (dir: string) => {
-    if (!NodeFS.existsSync(dir)) return;
+    const dirStat = NodeFS.lstatSync(dir, { throwIfNoEntry: false });
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+    if (uid !== undefined && dirStat.uid !== uid) return;
     let ents: Array<NodeFS.Dirent>;
     try {
       ents = NodeFS.readdirSync(dir, { withFileTypes: true });
@@ -231,8 +237,11 @@ export function pruneNativeMediaTempDir(
     for (const ent of ents) {
       if (ent.name === "next_slot_id") continue;
       const full = NodePath.join(dir, ent.name);
+      const entStat = NodeFS.lstatSync(full, { throwIfNoEntry: false });
+      if (!entStat) continue;
       // Top-level subdirs (`slots/`, `images/`, `frames/`, ...) are containers: evict their children individually.
-      if (dir === rootDir && ent.isDirectory()) {
+      // Never follow symlinked containers.
+      if (dir === rootDir && !entStat.isSymbolicLink() && entStat.isDirectory()) {
         collectDir(full);
         continue;
       }
@@ -290,7 +299,12 @@ export function maybePruneNativeMediaTempDir(rootDir = nativeMediaRootDir()): vo
 }
 
 function ensureDir(dir: string): void {
-  NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensurePrivateDir(dir);
+}
+
+/** Rejects ImageMagick coder/modifier/option prefixes (`:`, `[`, `]`, leading `-` or `@`). */
+export function isSafeMagickPath(filePath: string): boolean {
+  return filePath.length > 0 && !/^[-@]/u.test(filePath) && !/[:[\]]/u.test(filePath);
 }
 
 function touchPath(p: string): void {
@@ -323,6 +337,9 @@ async function renderCachedFile(
   try {
     await render(tmpPath);
     if (!isValid(tmpPath)) return false;
+    try {
+      NodeFS.chmodSync(tmpPath, 0o600);
+    } catch {}
     NodeFS.renameSync(tmpPath, finalPath);
     return true;
   } finally {
@@ -342,12 +359,14 @@ async function renderCachedDir(
   isValid: (dir: string) => boolean = (dir) => NodeFS.readdirSync(dir).length > 0,
 ): Promise<void> {
   if (NodeFS.existsSync(finalDir)) {
-    if (isValid(finalDir)) {
+    const existingStat = NodeFS.lstatSync(finalDir, { throwIfNoEntry: false });
+    if (existingStat && !existingStat.isSymbolicLink() && existingStat.isDirectory() && isValid(finalDir)) {
       touchPath(finalDir);
       return;
     }
     NodeFS.rmSync(finalDir, { recursive: true, force: true });
   }
+  ensureDir(NodePath.dirname(finalDir));
   const scratch = `${finalDir}.${process.pid}.${NodeCrypto.randomBytes(4).toString("hex")}.partial`;
   ensureDir(scratch);
   try {
@@ -390,6 +409,7 @@ function allocateSlotId(rootDir: string): number {
   const bumped = allocated >= 65000 ? 1 : allocated + 1;
   const tmp = `${counterFile}.${process.pid}.${Date.now()}.tmp`;
   NodeFS.writeFileSync(tmp, `${bumped}\n`, { encoding: "utf8", mode: 0o600 });
+  NodeFS.chmodSync(tmp, 0o600);
   NodeFS.renameSync(tmp, counterFile);
   return allocated;
 }
@@ -400,6 +420,7 @@ function writeSlotMeta(rootDir: string, meta: NativeMediaSlotMeta): void {
   const target = NodePath.join(slotsDir, `${meta.slot_id}.json`);
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   NodeFS.writeFileSync(tmp, JSON.stringify(meta, null, 2), { encoding: "utf8", mode: 0o600 });
+  NodeFS.chmodSync(tmp, 0o600);
   NodeFS.renameSync(tmp, target);
 }
 
@@ -499,7 +520,7 @@ async function probeMediaDimensions(filePath: string): Promise<{ width: number; 
   try {
     const { stdout } = await execFileAsync(
       "ffprobe",
-      ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", filePath],
+      ["-v", "error", "-protocol_whitelist", "file,pipe", "-print_format", "json", "-show_streams", "-show_format", filePath],
       { timeout: 10_000, maxBuffer: 2 * 1024 * 1024 },
     );
     const data = JSON.parse(stdout) as {
@@ -579,19 +600,21 @@ async function compactPngToByteBudget(
 
   // 1) Crisp ImageMagick 256-color PNG8 (no spatial blur denoiser, matching `agy` `syw_core.py`).
   let magickWorked = false;
-  for (const edge of edges) {
-    try {
-      await execFileAsync(
-        "magick",
-        [`${srcPath}[0]`, "-auto-orient", "+repage", "-strip", "-resize", `${edge}x${edge}>`, "-colors", "256", `PNG8:${outPng}`],
-        { timeout: 25_000 },
-      );
-      magickWorked = true;
-      if (NodeFS.existsSync(outPng) && NodeFS.statSync(outPng).size <= maxBytes) {
-        return true;
+  if (isSafeMagickPath(srcPath) && isSafeMagickPath(outPng)) {
+    for (const edge of edges) {
+      try {
+        await execFileAsync(
+          "magick",
+          [`${srcPath}[0]`, "-auto-orient", "+repage", "-strip", "-resize", `${edge}x${edge}>`, "-colors", "256", `PNG8:${outPng}`],
+          { timeout: 25_000 },
+        );
+        magickWorked = true;
+        if (NodeFS.existsSync(outPng) && NodeFS.statSync(outPng).size <= maxBytes) {
+          return true;
+        }
+      } catch {
+        break;
       }
-    } catch {
-      break;
     }
   }
   if (magickWorked && NodeFS.existsSync(outPng)) {
@@ -606,7 +629,7 @@ async function compactPngToByteBudget(
     try {
       await execFileAsync(
         "ffmpeg",
-        ["-y", "-v", "error", "-i", srcPath, "-filter_complex", fc, "-compression_level", "9", "-frames:v", "1", "-update", "1", outPng],
+        ["-y", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", srcPath, "-filter_complex", fc, "-compression_level", "9", "-frames:v", "1", "-update", "1", outPng],
         { timeout: 25_000 },
       );
       if (NodeFS.existsSync(outPng) && NodeFS.statSync(outPng).size <= maxBytes) {
@@ -655,13 +678,15 @@ async function ensureCompactDisplayPng(
           timeout: 15_000,
         });
       } catch {
-        try {
-          await execFileAsync(
-            "magick",
-            ["-background", "none", srcPath, "-resize", `${maxEdge}x${maxEdge}>`, tmpSvg],
-            { timeout: 15_000 },
-          );
-        } catch {}
+        if (isSafeMagickPath(srcPath) && isSafeMagickPath(tmpSvg)) {
+          try {
+            await execFileAsync(
+              "magick",
+              ["-background", "none", srcPath, "-resize", `${maxEdge}x${maxEdge}>`, tmpSvg],
+              { timeout: 15_000 },
+            );
+          } catch {}
+        }
       }
     });
     if (ok) inputForCompact = svgRaster;
@@ -730,7 +755,7 @@ async function prepareCompare(rootDir: string, input: ShowMediaInput): Promise<S
   ensureDir(cmpDir);
   const sidePath = NodePath.join(cmpDir, `${hashKey([fileFingerprint(beforePng), fileFingerprint(afterPng)])}.png`);
 
-  await renderCachedFile(sidePath, async (tmpSide) => {
+  const ok = await renderCachedFile(sidePath, async (tmpSide) => {
     const infoB = await probeMediaDimensions(beforePng);
     const infoA = await probeMediaDimensions(afterPng);
     const targetH = Math.min(800, Math.max(240, Math.max(infoB.height || 480, infoA.height || 480)));
@@ -738,7 +763,7 @@ async function prepareCompare(rootDir: string, input: ShowMediaInput): Promise<S
     const filter = `[0:v]scale=-2:${targetH}:flags=lanczos[l];[1:v]scale=-2:${targetH}:flags=lanczos[r];color=c=#334155:s=6x${targetH}[sep];[l][sep][r]hstack=inputs=3,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=single[p];[s1][p]paletteuse=dither=sierra2_4a`;
     await execFileAsync(
       "ffmpeg",
-      ["-y", "-v", "error", "-i", beforePng, "-i", afterPng, "-filter_complex", filter, "-compression_level", "9", "-frames:v", "1", "-update", "1", tmpSide],
+      ["-y", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", beforePng, "-i", afterPng, "-filter_complex", filter, "-compression_level", "9", "-frames:v", "1", "-update", "1", tmpSide],
       { timeout: 20_000 },
     );
     if (NodeFS.existsSync(tmpSide) && NodeFS.statSync(tmpSide).size > readMediaBudgetConfig().maxImageBytes) {
@@ -754,6 +779,9 @@ async function prepareCompare(rootDir: string, input: ShowMediaInput): Promise<S
       }
     }
   });
+  if (!ok) {
+    throw new Error(`Failed to render compare image for '${beforeAbs}' and '${afterAbs}'.`);
+  }
 
   const sideInfo = await probeMediaDimensions(sidePath);
   const { cols, rows } = fitCells(sideInfo.width, sideInfo.height, input.size ?? "large");
@@ -811,6 +839,7 @@ async function prepareVideo(rootDir: string, input: ShowMediaInput): Promise<Sho
         "ffmpeg",
         [
           "-y", "-v", "error",
+          "-protocol_whitelist", "file,pipe",
           "-i", abs,
           "-filter_complex", fc,
           "-compression_level", "9",
@@ -875,14 +904,17 @@ async function prepareAudio(rootDir: string, input: ShowMediaInput): Promise<Sho
   ensureDir(audioDir);
   const wavePath = NodePath.join(audioDir, `${hashKey([fileFingerprint(abs)])}.png`);
 
-  await renderCachedFile(wavePath, async (tmpWave) => {
+  const ok = await renderCachedFile(wavePath, async (tmpWave) => {
     const filter = "color=c=#0f172a:s=840x180[bg];[0:a]showwavespic=s=820x156:colors=#38bdf8|#a855f7:split_channels=1[fg];[bg][fg]overlay=10:12";
     await execFileAsync(
       "ffmpeg",
-      ["-y", "-v", "error", "-i", abs, "-filter_complex", filter, "-frames:v", "1", "-update", "1", tmpWave],
+      ["-y", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", abs, "-filter_complex", filter, "-frames:v", "1", "-update", "1", tmpWave],
       { timeout: 20_000 },
     );
   });
+  if (!ok) {
+    throw new Error(`Failed to render audio waveform for '${abs}'.`);
+  }
 
   const { cols, rows } = fitCells(840, 180, input.size ?? "medium");
   const slotId = allocateSlotId(rootDir);
@@ -924,7 +956,7 @@ async function preparePdf(rootDir: string, input: ShowMediaInput): Promise<ShowM
     const budget = readMediaBudgetConfig();
     await execFileAsync(
       "pdftoppm",
-      ["-png", "-r", "120", "-l", String(MAX_PDF_PAGES), abs, NodePath.join(dir, "page")],
+      ["-png", "-r", "120", "-l", String(MAX_PDF_PAGES), "--", abs, NodePath.join(dir, "page")],
       { timeout: 30_000 },
     );
     const rendered = readPages(dir);
@@ -1042,13 +1074,14 @@ async function prepareHtml(rootDir: string, input: ShowMediaInput): Promise<Show
     if (!NodeFS.existsSync(htmlPath)) throw new Error(`HTML file not found: ${htmlPath}`);
   } else if (input.content && input.content.trim()) {
     htmlPath = NodePath.join(htmlDir, `${hashKey([input.content])}.html`);
-    NodeFS.writeFileSync(htmlPath, input.content, "utf8");
+    NodeFS.writeFileSync(htmlPath, input.content, { encoding: "utf8", mode: 0o600 });
+    NodeFS.chmodSync(htmlPath, 0o600);
   } else {
     throw new Error("show_media(html) requires 'path' or 'content'.");
   }
 
   const snapPath = NodePath.join(htmlDir, `${hashKey([fileFingerprint(htmlPath), input.network ? "network" : "offline"])}.png`);
-  await renderCachedFile(snapPath, async (tmpSnap) => {
+  const ok = await renderCachedFile(snapPath, async (tmpSnap) => {
     const browsers = [
       "chromium", "google-chrome", "google-chrome-stable", "chromium-browser",
       ...(process.platform === "darwin"
@@ -1061,12 +1094,19 @@ async function prepareHtml(rootDir: string, input: ShowMediaInput): Promise<Show
     let captured = false;
     let lastErr: unknown = null;
     for (const bin of browsers) {
+      const profileDir = NodeFS.mkdtempSync(NodePath.join(htmlDir, "chrome-profile-"));
+      NodeFS.chmodSync(profileDir, 0o700);
       try {
         await execFileAsync(
           bin,
           [
             "--headless=new",
             "--disable-gpu",
+            `--user-data-dir=${profileDir}`,
+            "--disable-extensions",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--disable-component-update",
             "--window-size=960,540",
             ...(input.network ? [] : NO_NETWORK_ARGS),
             `--screenshot=${tmpSnap}`,
@@ -1081,6 +1121,10 @@ async function prepareHtml(rootDir: string, input: ShowMediaInput): Promise<Show
       } catch (err) {
         // That another browser is not installed says less than why this one failed.
         if ((err as NodeJS.ErrnoException).code !== "ENOENT" || lastErr === null) lastErr = err;
+      } finally {
+        try {
+          NodeFS.rmSync(profileDir, { recursive: true, force: true });
+        } catch {}
       }
     }
     if (!captured) {
@@ -1099,6 +1143,9 @@ async function prepareHtml(rootDir: string, input: ShowMediaInput): Promise<Show
       }
     }
   });
+  if (!ok) {
+    throw new Error(`Failed to render HTML snapshot for '${htmlPath}'.`);
+  }
 
   const info = await probeMediaDimensions(snapPath);
   const { cols, rows } = fitCells(info.width || 960, info.height || 540, input.size ?? "large");
@@ -1129,13 +1176,8 @@ export async function prepareNativeMedia(
   input: ShowMediaInput,
   rootDir = nativeMediaRootDir(),
 ): Promise<ShowMediaResult> {
-  ensureDir(rootDir);
   // It is in /tmp, where someone else may have made it first to read and change what we show.
-  const root = NodeFS.lstatSync(rootDir);
-  if (!root.isDirectory() || (process.getuid && root.uid !== process.getuid())) {
-    throw new Error(`Refusing the media folder ${rootDir}: it belongs to someone else.`);
-  }
-  NodeFS.chmodSync(rootDir, 0o700);
+  ensurePrivateDir(rootDir);
   maybePruneNativeMediaTempDir(rootDir);
   const kind = inferMediaKind(input);
   switch (kind) {

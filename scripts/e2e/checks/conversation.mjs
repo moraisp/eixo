@@ -114,8 +114,10 @@ export function conversationChecks(s) {
           }
           if (after.nativeThreadId !== before.nativeThreadId) throw new Error("The session was forked instead");
           const [from, to] = [thresholdOf(before), thresholdOf(after)];
-          if (from > 0 && !(to < from)) throw new Error(`Claude compacts at ${to} tokens with 20%, and at ${from} by default`);
-          return `at ${from ?? "?"} tokens by default, at ${to ?? "?"} with 20%`;
+          if (!(from > 0 && to > 0 && to < from)) {
+            throw new Error(`Claude compacts at ${to} tokens with 20%, and at ${from} by default`);
+          }
+          return `at ${from} tokens by default, at ${to} with 20%`;
         };
         if (harness === "claudeAgent") await s.check("auto_compact", checkCompactionSettings);
 
@@ -191,7 +193,12 @@ export function conversationChecks(s) {
           const { auto, back, reply } = await sayInAuto();
           expectReply(reply, /MODE_OK/, "Unexpected reply after the switch");
           if (!back?.ok || back.runtimeMode !== "full-access") throw new Error(`Bypass became ${JSON.stringify(back)}`);
-          if (auto?.unsupported) return `edits -> bypass (${auto.message})`;
+          if (auto?.unsupported) {
+            if (["claudeAgent", "codex", "cursor"].includes(harness)) {
+              throw new Error(`Expected ${harness} to support Auto mode, got ${JSON.stringify(auto)}`);
+            }
+            return `edits -> bypass (${auto.message})`;
+          }
           if (auto?.runtimeMode !== "auto") throw new Error(`Auto became ${JSON.stringify(auto)}`);
           return "edits -> auto -> bypass";
         });

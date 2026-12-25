@@ -495,7 +495,13 @@ pub(super) fn render_find_bar(frame: &mut Frame, full: Rect, app: &AppState) -> 
     } else {
         t.cyan
     };
-    let hint = "   Enter/↓ next · ↑ prev · Esc close";
+    let hint = if area.width >= 64 {
+        "   Enter/↓ next · ↑ prev · Esc close"
+    } else if area.width >= 48 {
+        "  ↓/↑ · Esc"
+    } else {
+        ""
+    };
     let fixed_w = "  ⌕ ".width() + "▏".width() + "   ".width() + count.width() + hint.width();
     let max_query_w = (area.width.saturating_sub(2) as usize).saturating_sub(fixed_w);
     let shown_query = end_that_fits(&app.overlay_query, max_query_w);

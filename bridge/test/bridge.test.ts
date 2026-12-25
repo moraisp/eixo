@@ -7,7 +7,9 @@ import test, { type TestContext } from "node:test";
 import * as Effect from "effect/Effect";
 
 import { BridgeFixture, FakeHarness, until } from "./fakeDriver.ts";
-import { MAX_ITEM_CHARS } from "../src/itemDetails.ts";
+import { ItemDetails, MAX_ITEM_CHARS } from "../src/itemDetails.ts";
+import { McpEndpoint } from "../src/mcpEndpoint.ts";
+import * as ServerSettings from "../../vendor/t3code/apps/server/src/serverSettings.ts";
 
 async function setup(t: TestContext, configure: (h: FakeHarness) => void = () => {}, session = {}) {
   const harness = new FakeHarness();
@@ -1024,4 +1026,129 @@ test("native_auto_only harness with default Auto threshold leaves native auto-co
   await fx.turn(harness, created.sessionId, "u1", { usage: usage(850_000) });
   await settle();
   assert.deepEqual(harness.prompts, ["u1"], "Auto threshold does not inject blocking /compact turns");
+});
+
+test("multi-client subscribeCommand unicasts frames per client without duplicating output", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  const output = (chunk: string) =>
+    harness.runtime.emit({ type: "command_output.delta", threadId: `thread:${sessionId}`, itemId: "c1", chunk });
+  await output("one\n");
+  await settle();
+  bridge.subscribeCommand("client-A", sessionId, "c1");
+  await output("two\n");
+  await settle();
+  bridge.subscribeCommand("client-B", sessionId, "c1");
+  await output("three\n");
+  await new Promise((r) => setTimeout(r, 250));
+
+  for (const cid of ["client-A", "client-B"]) {
+    let text = "";
+    const frames = fx.events.filter((e) => e.event === "command_output.frame" && e.targetClientId === cid);
+    assert.ok(frames.length > 0, `${cid} should receive unicast frames`);
+    for (const f of frames) {
+      text = f.payload.kind === "replace" ? f.payload.text : text + f.payload.text;
+    }
+    assert.equal(text, "one\ntwo\nthree\n", `${cid} text must not be duplicated`);
+  }
+});
+
+test("Codex busy setCompactionConfig defers unload/resume until idle, and failed resume clears providerSessionId", async (t) => {
+  const harness = new FakeHarness("codex");
+  harness.shared = true;
+  const fx = new BridgeFixture(harness);
+  t.after(async () => {
+    const disposing = fx.dispose();
+    // Unblock any shared-runtime unloadThread invoked during session close.
+    const iv = setInterval(() => {
+      while (harness.unloads.length > 0) harness.unloads.shift()!();
+    }, 5);
+    try {
+      await disposing;
+    } finally {
+      clearInterval(iv);
+    }
+  });
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "codex",
+    cwd: "/tmp",
+    headless: true,
+    backgroundCompactionEnabled: true,
+  });
+  await fx.bridge.startTurn({ sessionId, text: "u1" });
+  await until("turn active", () => harness.runtime.active !== null);
+
+  // Change compaction config while busy: must NOT unload mid-turn, must defer via dirty flag.
+  await fx.bridge.setCompactionConfig({ sessionId, autoCompactPercent: 60 });
+  assert.equal(harness.unloads.length, 0);
+
+  // Finish the turn: deferred unload triggers once idle!
+  await harness.runtime.finish();
+  await until("deferred unload triggered", () => harness.unloads.length === 1);
+
+  // Simulate resumeThread failing after unload: next turn must re-resume cleanly.
+  harness.failResume = true;
+  harness.unloads.shift()!();
+  await until("failed resume attempted", () => harness.resumes === 1);
+  await settle();
+
+  harness.failResume = false;
+  await fx.turn(harness, sessionId, "u2");
+  assert.equal(harness.resumes, 2, "cleared providerSessionId forces a clean re-resume on next turn");
+});
+
+test("Claude idleCompactionMode syncs to ServerSettings and resetting autoCompactPercent to Auto recycles runtime", async (t) => {
+  const harness = new FakeHarness("claudeAgent");
+  harness.contextWindow = 200_000;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "claudeAgent",
+    cwd: "/tmp",
+    headless: true,
+    autoCompactPercent: 70,
+  });
+  await fx.turn(harness, sessionId, "u1");
+  await fx.bridge.setCompactionConfig({ sessionId, idleCompactionMode: "off" });
+  await settle();
+  const settings = await Effect.runPromise(
+    Effect.gen(function* () {
+      const svc = yield* ServerSettings.ServerSettingsService;
+      return yield* svc.getSettings;
+    }).pipe(Effect.provide(harness.services as any)) as Effect.Effect<any, never, never>,
+  );
+  assert.equal(settings.idleCompaction, "off");
+
+  // Resetting autoCompactPercent back to Auto (null) after opening with a custom window
+  // recycles the idle Claude runtime cleanly so CLAUDE_CODE_AUTO_COMPACT_WINDOW is cleared on next turn.
+  const closedBefore = harness.closed;
+  await fx.bridge.setCompactionConfig({ sessionId, autoCompactPercent: null });
+  assert.equal(harness.closed, closedBefore + 1, "idle Claude runtime must recycle when resetting custom window to Auto");
+});
+
+test("McpEndpoint.close() during pending listen closes immediately without leaking", async () => {
+  const ep = new McpEndpoint({
+    sessionOf: () => undefined,
+    listTools: () => [],
+    callTool: async () => ({}),
+  });
+  const pendingUrl = ep.url();
+  await ep.close();
+  await assert.rejects(pendingUrl, /closed/);
+  assert.equal(ep.boundUrl(), null);
+  await assert.rejects(ep.url(), /closed/);
+});
+
+test("ItemDetails.clear() resets internal character accounting", () => {
+  const cache = new ItemDetails();
+  const big = { id: "a", text: "x".repeat(MAX_ITEM_CHARS) } as any;
+  cache.set("a", big);
+  assert.equal(cache.size, 1);
+  cache.clear();
+  assert.equal(cache.size, 0);
+  cache.set("b", { id: "b", text: "small" } as any);
+  cache.set("c", { id: "c", text: "small2" } as any);
+  assert.equal(cache.size, 2, "items must not be prematurely evicted after clear()");
 });

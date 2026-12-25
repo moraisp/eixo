@@ -196,7 +196,11 @@ pub fn render_app(
             badge: None,
         };
         let title = format!("{harness} commands");
-        render_popup(frame, popup_anchor, &[note], usize::MAX, &title, &app.theme);
+        if let Some((area, _)) =
+            render_popup(frame, popup_anchor, &[note], usize::MAX, &title, &app.theme)
+        {
+            popup_rect = Some(area);
+        }
     } else if !app.slash_popup.is_empty() {
         let title = if for_harness {
             format!("{harness} commands")

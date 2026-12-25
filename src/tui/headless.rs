@@ -49,6 +49,9 @@ pub async fn run_team_prompt(client: &BridgeClient, opts: &CliOptions) -> Result
     app.team.without_user = true;
     restore_workers(&mut app, saved_team, &tx);
     let prompt = opts.prompt.clone().unwrap_or_default();
+    if prompt.trim().is_empty() {
+        return Err("prompt cannot be empty in -p --team mode".into());
+    }
     app.queued_prompts
         .push(QueuedPrompt::new(prompt, Vec::new()));
     let mut ui = Ui {
@@ -72,7 +75,7 @@ pub async fn run_team_prompt(client: &BridgeClient, opts: &CliOptions) -> Result
     let events = client.events();
     ui.open_first_session(opts, entry.as_ref(), &driver);
     let result = ui.run_to_the_end(events, rx).await;
-    ui.shut_down(false).await;
+    ui.shut_down(result.is_err()).await;
     result
 }
 
@@ -129,6 +132,10 @@ struct Printer {
 
 impl Printer {
     fn on_event(&mut self, ev: &BridgeEvent) {
+        if matches!(ev.event.as_str(), "turn.started" | "turn.completed") {
+            self.message.clear();
+            return;
+        }
         let text = |key: &str| ev.payload.get(key).and_then(Value::as_str);
         let new = match ev.event.as_str() {
             "assistant.delta" => text("delta").or_else(|| text("text")),
@@ -142,7 +149,7 @@ impl Printer {
         let Some(new) = new.filter(|t| !t.is_empty()) else {
             return;
         };
-        let id = text("itemId").unwrap_or_default();
+        let id = text("itemId").unwrap_or("__anon__");
         let mut out = io::stdout();
         if id != self.message {
             if self.written {
@@ -234,6 +241,17 @@ impl Ui {
             let error = turn.error.clone();
             return Some(Err(error.unwrap_or_else(|| turn.status.clone())));
         }
-        (!app.team.is_busy() && app.team.outbox.is_empty()).then_some(Ok(()))
+        let only_unanswered_questions = app.team.workers.iter().all(|w| {
+            !w.state().is_active()
+                || (w.state() == crate::team::WorkerState::Blocked
+                    && !w.app.pending_requests.is_empty()
+                    && w.app
+                        .pending_requests
+                        .iter()
+                        .all(|r| r.is_user_input && w.reported_requests.contains(&r.id)))
+        });
+        ((!app.team.is_busy() || (app.team.calls.is_empty() && only_unanswered_questions))
+            && app.team.outbox.is_empty())
+        .then_some(Ok(()))
     }
 }

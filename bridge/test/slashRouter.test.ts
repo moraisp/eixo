@@ -18,7 +18,10 @@ test("a command of the harness is told from a prompt that looks like one", () =>
   const listed = [{ name: "context" }, { name: "codex:review" }];
   const cases: Array<[string, string | null]> = [
     ["//context", "/context"],
-    ["  //codex:review --wait\nand more ", "/codex:review --wait\nand more"],
+    ["  //codex:review --wait ", "/codex:review --wait"],
+    ["  //codex:review --wait\nand more ", null],
+    ["//context\nconst x = 1;", null],
+    ["//clear\nfoo()", null],
     ["/context", "/context"],
     // The harness may know more than it lists.
     ["//doctor now", "/doctor now"],

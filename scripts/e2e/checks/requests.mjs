@@ -80,6 +80,27 @@ export function requestChecks(s) {
           throw new Error("show_media was not called");
         }
         expectReply(told, /⟦media:\d+⟧/, "There is no marker in the reply");
+        if (typeof process.getuid === "function") {
+          const checkSlot = (id, requirePng) => {
+            const slotPath = `/tmp/eixo-media-${process.getuid()}/slots/${id}.json`;
+            if (!NodeFS.existsSync(slotPath)) throw new Error(`Rendered media slot metadata missing at ${slotPath}`);
+            const slot = JSON.parse(NodeFS.readFileSync(slotPath, "utf8"));
+            const hasText = Array.isArray(slot.text_lines) && slot.text_lines.length > 0;
+            const hasPng = typeof slot.png === "string" && NodeFS.existsSync(slot.png);
+            if (hasPng) {
+              const head = NodeFS.readFileSync(slot.png).subarray(0, 8);
+              if (!head.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+                throw new Error(`Rendered media artifact is not a valid PNG: ${slot.png}`);
+              }
+            } else if (requirePng || !hasText) {
+              throw new Error(`Rendered media artifact missing: ${JSON.stringify(slot)}`);
+            }
+          };
+          const picSlot = /⟦media:(\d+)⟧/.exec(reply);
+          if (picSlot) checkSlot(picSlot[1], true);
+          const diagSlot = /⟦media:(\d+)⟧/.exec(told);
+          if (diagSlot) checkSlot(diagSlot[1], false);
+        }
         return `diagram shown; asked without naming the tool: ${how}`;
       });
 

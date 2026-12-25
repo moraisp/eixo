@@ -432,9 +432,9 @@ impl Ui {
                             }
                             _ => {}
                         }
-                    } else if m.column + 1 == areas.timeline.x + areas.timeline.width
+                    } else if m.column.saturating_add(1) == areas.timeline.right()
                         && m.row >= areas.timeline.y
-                        && m.row < areas.timeline.y + areas.timeline.height
+                        && m.row < areas.timeline.bottom()
                     {
                         ds.started_on_rail = true;
                         let rel =
@@ -450,9 +450,9 @@ impl Ui {
                         }
                         ds.suppress_up = true;
                     } else if m.column >= areas.timeline.x
-                        && m.column + 1 < areas.timeline.x + areas.timeline.width
+                        && m.column.saturating_add(1) < areas.timeline.right()
                         && m.row >= areas.timeline.y
-                        && m.row < areas.timeline.y + areas.timeline.height
+                        && m.row < areas.timeline.bottom()
                     {
                         ds.started_in_timeline = true;
                         let doc_line = (m.row - areas.timeline.y) as usize + areas.scroll_y;

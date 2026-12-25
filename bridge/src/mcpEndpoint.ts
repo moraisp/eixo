@@ -24,13 +24,21 @@ export class McpEndpoint<Session> {
   readonly #handlers: McpHandlers<Session>;
   #server: NodeHTTP.Server | null = null;
   #starting: Promise<string> | null = null;
+  #boundUrl: string | null = null;
+  #closed = false;
 
   constructor(handlers: McpHandlers<Session>) {
     this.#handlers = handlers;
   }
 
+  /** The loopback URL once bound, or null when closed or not yet listening. */
+  boundUrl(): string | null {
+    return this.#boundUrl;
+  }
+
   /** The address of the server, which starts with the first session that needs it. */
   url(): Promise<string> {
+    if (this.#closed) return Promise.reject(new Error("MCP server is closed"));
     if (this.#starting) return this.#starting;
     const start = new Promise<string>((resolve, reject) => {
       const server = NodeHTTP.createServer((req, res) => {
@@ -42,19 +50,28 @@ export class McpEndpoint<Session> {
         });
       });
       server.once("error", (err) => {
-        this.#starting = null;
+        if (this.#starting === start) this.#starting = null;
         reject(err);
       });
       server.listen(0, "127.0.0.1", () => {
+        if (this.#closed) {
+          server.close();
+          server.closeAllConnections();
+          if (this.#starting === start) this.#starting = null;
+          reject(new Error("MCP server was closed while starting"));
+          return;
+        }
         const addr = server.address();
         if (!addr || typeof addr === "string") {
-          this.#starting = null;
+          server.close();
+          if (this.#starting === start) this.#starting = null;
           reject(new Error("Failed to bind loopback MCP server"));
           return;
         }
         server.unref();
         this.#server = server;
-        resolve(`http://127.0.0.1:${addr.port}/mcp`);
+        this.#boundUrl = `http://127.0.0.1:${addr.port}/mcp`;
+        resolve(this.#boundUrl);
       });
     });
     this.#starting = start;
@@ -62,15 +79,21 @@ export class McpEndpoint<Session> {
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
+    const starting = this.#starting;
     const server = this.#server;
     this.#server = null;
     this.#starting = null;
-    if (!server) return;
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      // A call that waits for a person, or a connection kept alive, would hold it open.
-      server.closeAllConnections();
-    });
+    this.#boundUrl = null;
+    if (server) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        // A call that waits for a person, or a connection kept alive, would hold it open.
+        server.closeAllConnections();
+      });
+    } else if (starting) {
+      await starting.catch(() => {});
+    }
   }
 
   async #handle(req: NodeHTTP.IncomingMessage, res: NodeHTTP.ServerResponse): Promise<void> {

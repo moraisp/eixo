@@ -114,7 +114,7 @@ export function runningChecks(s) {
         try {
           const mark = client.mark(sessionId);
           const res = await client.call("turn.resume", { sessionId, reason: "manual" });
-          const mode = { antigravity: "fallback", codex: "native", claudeAgent: "native" }[harness];
+          const mode = { antigravity: "fallback", codex: "native", claudeAgent: "native", cursor: "native" }[harness];
           if (!res?.runId || (mode && res.mode !== mode)) throw new Error(`Expected ${mode ?? "any"} resume, got ${JSON.stringify(res)}`);
           const { events } = await s.turnEnd(sessionId, mark);
           const started = events.find((e) => e.event === "turn.started")?.payload;

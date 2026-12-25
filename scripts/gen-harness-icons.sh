@@ -5,6 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$ROOT/vendor/t3code/apps/mobile-nitro/src/features/modelPicker/icons"
 OUT="$ROOT/assets/harness-icons"
 
+[ -d "$SRC" ] || { echo "Missing $SRC — run scripts/upstream.sh setup first" >&2; exit 1; }
+command -v rsvg-convert >/dev/null || { echo "Missing rsvg-convert" >&2; exit 1; }
+command -v magick >/dev/null || { echo "Missing magick (ImageMagick 7)" >&2; exit 1; }
+
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 

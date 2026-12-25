@@ -1323,13 +1323,13 @@ pub(super) fn handle_settings_command(arg: &str, app: &mut AppState, client: &Br
                 }
             }
         },
-        "secret_hook" | "secret-hook" => match raw_rest {
+        "secret_hook" | "secret-hook" => match raw_rest.to_ascii_lowercase().as_str() {
             "" => {
                 let (value, _) = setting_value_display(app, SettingId::SecretHook);
                 app.set_toast(format!("Secret prompt hook: {value}"));
             }
             "off" | "clear" | "none" | "builtin" | "built-in" => save_secret_hook(app, "", client),
-            command => save_secret_hook(app, command, client),
+            _ => save_secret_hook(app, raw_rest, client),
         },
         _ => {
             let key = key.replace('-', "_");

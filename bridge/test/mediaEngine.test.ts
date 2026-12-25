@@ -12,6 +12,7 @@ import {
   SHOW_MEDIA_TOOL_DEFINITION,
   fitCells,
   inferMediaKind,
+  isSafeMagickPath,
   prepareNativeMedia,
   pruneNativeMediaTempDir,
   renderMermaidUnicode,
@@ -247,4 +248,95 @@ test("a media folder that is a link, or someone else's, is refused", async (t) =
   const mermaid = { kind: "mermaid", content: "graph TD; A-->B" };
   await assert.rejects(prepareNativeMedia(mermaid, NodePath.join(root, "link")), /belongs to someone else/);
   if (process.getuid?.() !== 0) await assert.rejects(prepareNativeMedia(mermaid, "/usr"), /belongs to someone else/);
+
+  // pruneNativeMediaTempDir must also refuse a symlinked root and never follow symlinked subdirs.
+  const victim = NodePath.join(root, "theirs", "precious.png");
+  NodeFS.writeFileSync(victim, "keep");
+  const old = new Date(Date.now() - 48 * 3600 * 1000);
+  NodeFS.utimesSync(victim, old, old);
+  assert.throws(() => pruneNativeMediaTempDir(NodePath.join(root, "link")), /belongs to someone else/);
+  assert.equal(NodeFS.existsSync(victim), true);
+
+  const safeRoot = NodePath.join(root, "safe");
+  NodeFS.mkdirSync(safeRoot, { mode: 0o700 });
+  NodeFS.symlinkSync(NodePath.join(root, "theirs"), NodePath.join(safeRoot, "frames"));
+  pruneNativeMediaTempDir(safeRoot, { maxAgeMs: 0, maxBytes: 0, protectRecentMs: 0 });
+  assert.equal(NodeFS.existsSync(victim), true, "symlinked subdir target must never be pruned");
+});
+
+test("isSafeMagickPath rejects ImageMagick special characters and skips magick for unsafe paths", () => {
+  assert.equal(isSafeMagickPath("/tmp/normal-photo_1.png"), true);
+  for (const bad of ["label:foo", "/tmp/a:b.png", "/tmp/a[0].png", "/tmp/a]b.png", "-resize", "@list.txt", ""]) {
+    assert.equal(isSafeMagickPath(bad), false, bad);
+  }
+});
+
+test("prepareCompare and prepareAudio throw clearly if ffmpeg produces no output file", async (t) => {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo_media_fail_"));
+  const oldPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = oldPath;
+    NodeFS.rmSync(tmp, { recursive: true, force: true });
+  });
+  const bin = NodePath.join(tmp, "bin");
+  NodeFS.mkdirSync(bin);
+  // Fake ffmpeg exits 0 without writing any output file, forcing renderCachedFile -> false.
+  NodeFS.writeFileSync(NodePath.join(bin, "ffmpeg"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  NodeFS.writeFileSync(NodePath.join(bin, "ffprobe"), "#!/bin/sh\necho '{}'\n", { mode: 0o755 });
+  process.env.PATH = `${bin}:${oldPath}`;
+
+  const icon = NodePath.resolve(import.meta.dirname, "../../assets/harness-icons/antigravity.png");
+  const root = NodePath.join(tmp, "media");
+  await assert.rejects(
+    prepareNativeMedia({ before: icon, after: icon }, root),
+    /Failed to render compare image/,
+  );
+  const wav = NodePath.join(tmp, "sound.wav");
+  NodeFS.writeFileSync(wav, "RIFF");
+  await assert.rejects(
+    prepareNativeMedia({ path: wav }, root),
+    /Failed to render audio waveform/,
+  );
+});
+
+test("prepareHtml runs Chromium with ephemeral 0o700 --user-data-dir and hardening flags, and writes 0o600 files", async (t) => {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo_html_flags_"));
+  const oldPath = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = oldPath;
+    NodeFS.rmSync(tmp, { recursive: true, force: true });
+  });
+  const bin = NodePath.join(tmp, "bin");
+  NodeFS.mkdirSync(bin);
+  const argsFile = NodePath.join(tmp, "chrome-args.txt");
+  const icon = NodePath.resolve(import.meta.dirname, "../../assets/harness-icons/antigravity.png");
+  NodeFS.writeFileSync(
+    NodePath.join(bin, "chromium"),
+    `#!/bin/sh
+printf '%s\n' "$@" > "${argsFile}"
+for a; do
+  case "$a" in
+    --screenshot=*) cp "${icon}" "\${a#--screenshot=}" ;;
+  esac
+done
+`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${bin}:${oldPath}`;
+
+  const root = NodePath.join(tmp, "media");
+  const res = await prepareNativeMedia({ kind: "html", content: "<html><body>ok</body></html>" }, root);
+  const args = NodeFS.readFileSync(argsFile, "utf8").trim().split("\n");
+  const userDataArg = args.find((a) => a.startsWith("--user-data-dir="));
+  assert.ok(userDataArg, "must pass --user-data-dir");
+  assert.ok(args.includes("--disable-extensions"));
+  assert.ok(args.includes("--no-first-run"));
+  assert.ok(args.includes("--disable-background-networking"));
+  assert.ok(args.includes("--disable-component-update"));
+  // Ephemeral profile dir must be cleaned up after capture.
+  const profileDir = userDataArg.slice("--user-data-dir=".length);
+  assert.equal(NodeFS.existsSync(profileDir), false, "ephemeral Chromium profile must be removed");
+  // HTML source and PNG snapshot must be 0o600.
+  assert.equal(NodeFS.statSync(res.slot.source!).mode & 0o777, 0o600);
+  assert.equal(NodeFS.statSync(res.slot.png!).mode & 0o777, 0o600);
 });

@@ -38,16 +38,62 @@ fn theme_folders() -> Vec<PathBuf> {
     folders
 }
 
+/// Walks subdirectories of `root` up to `max_depth` levels deep.
+fn collect_subdirs(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && !out.contains(&path) {
+            out.push(path.clone());
+            collect_subdirs(&path, max_depth - 1, out);
+        }
+    }
+}
+
+/// If `path` is a symlink, adds its canonicalized target's parent dir so atomic dotfile edits wake us.
+fn push_symlink_target_parent(path: &Path, out: &mut Vec<PathBuf>) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if let Some(parent) = canon.parent() {
+                let p = parent.to_path_buf();
+                if p.is_dir() && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+}
+
 /// Our own folder, and those in it that hold themes and plugins.
 fn config_folders() -> Vec<PathBuf> {
+    let cfg = default_config_dir();
+    let themes = crate::ui::theme::themes_dir();
     let plugins = plugins_dir();
-    let mut folders = vec![
-        default_config_dir(),
-        crate::ui::theme::themes_dir(),
-        plugins.clone(),
-    ];
-    let inside = std::fs::read_dir(&plugins).into_iter().flatten().flatten();
-    folders.extend(inside.map(|e| e.path()).filter(|p| p.is_dir()));
+    let mut folders = vec![cfg.clone(), themes.clone(), plugins.clone()];
+    // If `~/.config/eixo` does not exist yet at startup, watch its direct parent (e.g. `~/.config`,
+    // never `$HOME` or `/`) so creating it later arms the inner watches.
+    if !cfg.is_dir() {
+        let home = dirs::home_dir();
+        if let Some(parent) = cfg.parent() {
+            if parent.is_dir() && parent.parent().is_some() && home.as_deref() != Some(parent) {
+                folders.push(parent.to_path_buf());
+            }
+        }
+    }
+    collect_subdirs(&plugins, 4, &mut folders);
+    push_symlink_target_parent(&Settings::config_path(), &mut folders);
+    for dir in [&themes, &plugins] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                push_symlink_target_parent(&entry.path(), &mut folders);
+            }
+        }
+    }
     folders
 }
 
@@ -59,6 +105,12 @@ fn hash_file(path: &Path, hasher: &mut DefaultHasher) {
         path.hash(hasher);
         meta.len().hash(hasher);
         meta.modified().ok().hash(hasher);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino().hash(hasher);
+            meta.ctime_nsec().hash(hasher);
+        }
     }
 }
 

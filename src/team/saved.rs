@@ -75,11 +75,28 @@ impl SavedWorker {
     }
 }
 
+fn safe_session_file_key(session_id: &str) -> String {
+    session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn team_file(session_id: &str) -> PathBuf {
-    history::sessions_dir().join(format!("{session_id}.team.json"))
+    let key = safe_session_file_key(session_id);
+    history::sessions_dir().join(format!("{key}.team.json"))
 }
 
 pub fn load(session_id: &str) -> Option<SavedTeam> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
     let content = files::read_if_exists(&team_file(session_id)).ok()??;
     serde_json::from_slice(&content).ok()
 }
@@ -87,7 +104,7 @@ pub fn load(session_id: &str) -> Option<SavedTeam> {
 /// Writes the team if something changed that a restart needs. A session that never had a team
 /// gets no file.
 pub fn save(session_id: &str, team: &mut Team) -> Result<(), String> {
-    if !team.on && team.saved.is_empty() {
+    if session_id.trim().is_empty() || (!team.on && team.saved.is_empty()) {
         return Ok(());
     }
     // While an executor works, its tokens change all the time. They are saved when it reports.
@@ -96,10 +113,15 @@ pub fn save(session_id: &str, team: &mut Team) -> Result<(), String> {
         .iter()
         .map(|w| {
             let thread = w.app.native_thread_id.as_deref().unwrap_or_default();
-            format!("{}{thread}{}", w.id, w.reported_turns)
+            format!("{}:{thread}:{}:{}", w.id, w.reported_turns, w.app.cwd)
         })
         .collect();
-    let state = format!("{session_id}{}{}", team.on, state.join(","));
+    let state = format!(
+        "{session_id}:{}:{}:{}",
+        team.on,
+        team.closed.executors,
+        state.join(",")
+    );
     if state == team.saved {
         return Ok(());
     }
@@ -113,6 +135,11 @@ pub fn save(session_id: &str, team: &mut Team) -> Result<(), String> {
     let path = team_file(session_id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     files::write_atomic(&path, &content)?;
     team.saved = state;

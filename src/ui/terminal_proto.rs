@@ -234,7 +234,10 @@ pub fn format_notification(title: &str, body: &str, proto: NotifyProtocol) -> St
             let safe_t = t.replace(';', " ");
             format!("\x1b]777;notify;{safe_t};{b}\x07")
         }
-        NotifyProtocol::Osc9 => format!("\x1b]9;{t}: {b}\x07"),
+        NotifyProtocol::Osc9 => {
+            let safe_t = t.replace(';', " ");
+            format!("\x1b]9;{safe_t}: {b}\x07")
+        }
     }
 }
 

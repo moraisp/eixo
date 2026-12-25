@@ -122,10 +122,92 @@ test("Edits asks before a file that git, a shell or an agent runs by itself", (t
   for (const path of [
     ".git/config", ".git/hooks/pre-commit", ".GIT/config", "innocent/config", "sub/.git/config", ".claude/settings.json",
     ".cursor/hooks.json", ".mcp.json", ".vscode/tasks.json", ".bashrc", `${cwd}/.envrc`,
+    ".config/foo", "opencode.json", "opencode.jsonc",
   ]) {
     assert.equal(edit(path), "ask", path);
   }
   for (const path of [".gitignore", ".github/workflows/ci.yml", "src/git/config", ".env"]) assert.equal(edit(path), "accept", path);
+
+  // eixo's own config/data folders are protected regardless of cwd.
+  const prevCfg = process.env.EIXO_CONFIG_DIR;
+  const prevData = process.env.EIXO_DATA_DIR;
+  const customCfg = NodePath.join(cwd, "my-eixo-cfg");
+  const customData = NodePath.join(cwd, "my-eixo-data");
+  NodeFS.mkdirSync(customCfg, { recursive: true });
+  NodeFS.mkdirSync(customData, { recursive: true });
+  process.env.EIXO_CONFIG_DIR = customCfg;
+  process.env.EIXO_DATA_DIR = customData;
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.EIXO_CONFIG_DIR;
+    else process.env.EIXO_CONFIG_DIR = prevCfg;
+    if (prevData === undefined) delete process.env.EIXO_DATA_DIR;
+    else process.env.EIXO_DATA_DIR = prevData;
+  });
+  assert.equal(
+    decideAction({ kind: "file-change", grant: "file-change", prompt: "", paths: ["settings.json"] }, "edits", { cwd: customCfg }),
+    "ask",
+  );
+  assert.equal(
+    decideAction({ kind: "file-change", grant: "file-change", prompt: "", paths: ["state.json"] }, "edits", { cwd: customData }),
+    "ask",
+  );
+  const macEixo = NodePath.join(NodeOS.homedir(), "Library", "Application Support", "eixo");
+  assert.equal(
+    decideAction({ kind: "file-change", grant: "file-change", prompt: "", paths: [NodePath.join(macEixo, "settings.json")] }, "edits", {
+      cwd: NodeOS.homedir(),
+    }),
+    "ask",
+  );
+});
+
+test("isInside rejects empty base or dangling symlink root", (t) => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-inside-dangling-"));
+  t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+  const brokenRoot = NodePath.join(dir, "broken-root");
+  NodeFS.symlinkSync(NodePath.join(dir, "nonexistent"), brokenRoot);
+  assert.equal(isInside("a.txt", ""), false);
+  assert.equal(isInside("a.txt", brokenRoot), false);
+  assert.equal(isInside(brokenRoot, brokenRoot), false);
+});
+
+test("agyAction ignores code/content keys and extracts only real path keys", () => {
+  const edit = agyAction({
+    tool: "edit_file",
+    input: {
+      Path: "/repo/src/app.ts",
+      Target: "const x = '/etc/passwd';",
+      Replacement: "const x = '/tmp/ok';",
+    },
+  });
+  assert.deepEqual(edit?.paths, ["/repo/src/app.ts"]);
+
+  const replace = agyAction({
+    tool: "replace_file_content",
+    input: {
+      TargetFile: "/repo/src/index.ts",
+      TargetContent: "import foo from '../outside';",
+      ReplacementContent: "import foo from './inside';",
+      FileText: "raw text",
+      SourceCode: "code",
+      TargetSnippet: "snippet",
+      FileBody: "body",
+      FileDiff: "diff",
+      OldTarget: "old",
+      NewContent: "new",
+    },
+  });
+  assert.deepEqual(replace?.paths, ["/repo/src/index.ts"]);
+
+  const move = agyAction({
+    tool: "move_file",
+    input: {
+      SourcePath: "/repo/a.ts",
+      DestinationPath: "/repo/b.ts",
+      TargetDir: "/repo/out",
+      Directory: "/repo",
+    },
+  });
+  assert.deepEqual(move?.paths, ["/repo/a.ts", "/repo/b.ts", "/repo/out", "/repo"]);
 });
 
 test("agy's tools: only file changes are ours to check", () => {
@@ -144,7 +226,8 @@ test("only plain commands that cannot change anything count as reading", () => {
   }
   for (const command of [
     "", "ls; rm a", "ls\nrm a", "cat a > b", "echo $(rm a)", "ls | xargs rm", "touch a", "git push", "git checkout .",
-    "git log --output=x", "git log --outp=x", "git diff --ext-diff", "rg --pre sh foo", "FOO=1 ls", "find . -delete",
+    "git log --output=x", "git log --outp=x", "git diff --ext-diff", "rg --pre sh foo", "rg -z foo", "rg -iz foo", "rg -nz foo",
+    "FOO=1 ls", "find . -delete",
     "git -c core.pager=x log", "ls & rm a", "./ls", "sudo ls",
   ]) {
     assert.ok(!isClearlyReadOnlyCommand(command), command);
@@ -171,6 +254,9 @@ test("a removal that Claude flags reaches the user in words upstream does not de
 
 test("our own MCP tools are told from others by the exact question", () => {
   assert.equal(ownToolAskedFor("command", { prompt: "Run mcp_t3-code_show_media" }), "show_media");
+  assert.equal(ownToolAskedFor("command", { prompt: "Run mcp_t3-code_show_media" }, "antigravity"), "show_media");
+  assert.equal(ownToolAskedFor("command", { prompt: "Run mcp_t3-code_show_media" }, "claudeAgent"), null);
+  assert.equal(ownToolAskedFor("command", { prompt: "Run mcp_t3-code_show_media" }, "codex"), null);
   assert.equal(ownToolAskedFor("command", { prompt: "Run mcp_t3-code_show_media; rm -rf x" }), null);
   const prompt = 'Allow the t3-code MCP server to run tool "show_media"?';
   assert.equal(ownToolAskedFor("mcp-elicitation", { prompt, appName: "t3-code" }), "show_media");
@@ -183,6 +269,9 @@ test("the Cursor hook goes in front of the user's hooks and keeps them", () => {
   assert.deepEqual(merged.hooks.stop, user.hooks.stop);
   assert.deepEqual(merged.hooks.preToolUse.map((h: any) => h.command), ["ours", "b"]);
   assert.equal(merged.hooks.preToolUse[0].failClosed, true);
+  assert.equal(merged.hooks.preToolUse[0].matcher, "^(?!MCP:)");
+  assert.deepEqual(merged.hooks.beforeMCPExecution.map((h: any) => h.command), ["ours"]);
+  assert.equal(merged.hooks.beforeMCPExecution[0].failClosed, true);
   for (const broken of [null, "", "not json", "[]"]) {
     assert.equal(JSON.parse(withCursorHook(broken, "ours")).hooks.preToolUse.length, 1);
   }

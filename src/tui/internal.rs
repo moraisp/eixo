@@ -51,6 +51,7 @@ impl Ui {
             hot_reload_on,
             ..
         } = self;
+        let ceiling_mode = app.runtime_mode.clone();
         // An executor is a session like the main one, so its results are handled the same way.
         let (app, tx, proto, msg) = match msg {
             InternalMsg::ForWorker { session_id, msg } => {
@@ -58,6 +59,23 @@ impl Ui {
                     app.team.message_arrived(&session_id);
                 }
                 let Some(worker) = app.team.by_session_mut(&session_id) else {
+                    // Clean up late session creation / worktree if the worker was closed while opening.
+                    match *msg {
+                        InternalMsg::SessionReady { info: Ok(info), .. }
+                        | InternalMsg::BridgeReconnected {
+                            result: Ok((info, _)),
+                            ..
+                        } => {
+                            close_session(info.session_id, client);
+                        }
+                        _ => {}
+                    }
+                    let wt = crate::team::worktree::worktrees_dir().join(&session_id);
+                    if crate::team::worktree::is_safe_worktree_path(&wt) && wt.exists() {
+                        tokio::spawn(async move {
+                            crate::team::worktree::remove_worktree(&wt).await;
+                        });
+                    }
                     return;
                 };
                 note_failed_steer(worker, &msg);
@@ -85,7 +103,9 @@ impl Ui {
                 }
             }
             InternalMsg::ViewedTurns { turns, hidden } => {
-                if !app.is_running && turns.len() + hidden >= app.turns.len() {
+                if !app.is_running
+                    && turns.len() + hidden >= app.turns.len() + app.hidden_earlier_turns
+                {
                     app.turns = turns;
                     app.hidden_earlier_turns = hidden;
                 }
@@ -118,11 +138,14 @@ impl Ui {
                     close_session(info.session_id, client);
                     return;
                 }
-                if app.role == PaneRole::Worker && is_above(&info.runtime_mode, &app.runtime_mode) {
+                if app.role == PaneRole::Worker
+                    && (is_above(&info.runtime_mode, &app.runtime_mode)
+                        || is_above(&info.runtime_mode, &ceiling_mode))
+                {
                     // It would be free to do what the orchestrator has to ask for.
                     app.open_error = Some(format!(
                         "{} cannot run in {} mode",
-                        app.osc_app, app.runtime_mode
+                        app.osc_app, ceiling_mode
                     ));
                     app.session_state = SessionState::Failed;
                     close_session(info.session_id, client);
@@ -131,7 +154,11 @@ impl Ui {
                 let has_ambiguous = !info.ambiguous_models.is_empty();
                 let amb_json = json!({ "ambiguousModels": info.ambiguous_models });
                 apply_session_info(app, info, proto, client, tx, false);
-                if app.role != PaneRole::Main {
+                if app.role == PaneRole::Viewer {
+                    show_saved_turns(app);
+                    return;
+                }
+                if app.role == PaneRole::Worker {
                     show_saved_turns(app);
                     send_queued(app, proto, client, tx);
                     return;
@@ -182,6 +209,18 @@ impl Ui {
                         return;
                     }
                 };
+                if app.role == PaneRole::Worker
+                    && (is_above(&info.runtime_mode, &app.runtime_mode)
+                        || is_above(&info.runtime_mode, &ceiling_mode))
+                {
+                    app.open_error = Some(format!(
+                        "{} cannot run in {} mode",
+                        app.osc_app, ceiling_mode
+                    ));
+                    app.session_state = SessionState::Failed;
+                    close_session(info.session_id, client);
+                    return;
+                }
                 app.bridge_update_pending = false;
                 let turn_lost = was_running && !info.is_running;
                 if turn_lost {
@@ -420,6 +459,10 @@ impl Ui {
                         sync_picker_effort_for_selected(app);
                     }
                 }
+                if app.model != prev_model {
+                    app.auto_compact_threshold = None;
+                    app.context_window = None;
+                }
                 persist_session(app);
                 sync_herdr_resume(app, proto);
                 if let Some(custom_toast) = toast_override {
@@ -627,7 +670,14 @@ impl Ui {
                     Err(e) => app.set_toast(format!("Update check failed: {e}")),
                 }
             }
-            InternalMsg::CompactAnswered { begun, message } => {
+            InternalMsg::CompactAnswered {
+                session_id,
+                begun,
+                message,
+            } => {
+                if session_id != app.session_id {
+                    return;
+                }
                 app.set_toast(message);
                 // Once the user has stopped it, the queue waits as after a stopped turn.
                 if !begun && app.activity == ActivityState::Compacting {
@@ -656,9 +706,13 @@ impl Ui {
                         Err(e) => app.set_toast(e),
                     }
                 }
-                Ok(ClipboardPayload::Text(s)) => {
-                    if matches!(app.overlay, Overlay::None) && !paste_into_request(app, &s) {
-                        handle_smart_text_paste(app, &s);
+                Ok(ClipboardPayload::Text(mut s)) => {
+                    if matches!(app.overlay, Overlay::None) {
+                        if paste_into_request(app, &s) {
+                            unsafe { s.as_bytes_mut().fill(0) };
+                        } else {
+                            handle_smart_text_paste(app, &s);
+                        }
                     }
                 }
                 Err(e) => app.set_toast(e),

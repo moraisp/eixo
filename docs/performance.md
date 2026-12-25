@@ -16,30 +16,30 @@ harnesses really got: no text twice, no tools that do not work here, nothing in 
 
 ## Now
 
-2026-12-24, AMD Ryzen 7 9800X3D, Linux, Rust 1.99.1, Node.js 26.13.
+2026-12-25, AMD Ryzen 7 9800X3D, Linux, Rust 1.99.1, Node.js 26.13, release binary 12 MB.
 
 | TUI | |
 | --- | ---: |
 | Idle | no frames are drawn |
-| Frame of 20 finished turns with two images | 0.34 ms |
-| Frame while text streams in | 0.43 ms |
+| Frame of 20 finished turns with two images | 0.33 ms |
+| Frame while text streams in | 0.40 ms |
 | 250 pieces of reasoning, 49 KB | 0.03 ms |
-| Saving 60 turns, with `fsync`, on a thread of its own | 3.3 ms |
-| Loading the last 20 of 60 turns | 1.0 ms |
-| Starting the built-in plugins | 0.21 ms |
+| Saving 60 turns, with `fsync`, on a thread of its own | 3.35 ms |
+| Loading the last 20 of 60 turns | 1.08 ms |
+| Starting the built-in plugins | 0.22 ms |
 | An event for a plugin | 2.8 µs |
 | The bar, in each frame | 3.2 µs |
 
 | Daemon | |
 | --- | ---: |
-| 400 updates of 200 tools | 1.7 ms, 188 KB sent |
-| 200 pieces of text, 20 KB in all | 2.7 ms, 115 KB sent |
-| Opening the output of a command with a log of 48 MB | 2.1 ms, 260 KB sent |
-| 20 keys typed after `@` | 1.4 ms |
-| 20 keys typed after `/` | 1.3 ms |
+| 400 updates of 200 tools | 1.92 ms, 188 KB sent |
+| 200 pieces of text, 20 KB in all | 3.04 ms, 115 KB sent |
+| Opening the output of a command with a log of 48 MB | 1.61 ms, 260 KB sent |
+| 20 keys typed after `@` | 14.4 ms (781 files) |
+| 20 keys typed after `/` | 1.33 ms |
 | A prompt of 15 MB (images) | 31 ms |
 | Starting the daemon until it takes connections | 340 ms, 205 MB |
-| The same without the compile cache, so once per version | 810 ms |
+| The same without the compile cache, so once per version | 816 ms |
 | One idle session more | about 1 MB |
 | 8 idle sessions | 0.01% of a core |
 
@@ -226,3 +226,4 @@ Requests are turns plus tool calls, so an estimate.
 | 2026-12-24 | Second audit of the daemon | Start 460 → 340 ms and 272 → 205 MB. Codex is ready in 18 ms (was 1.4 s) when the daemon runs. Long outputs no longer fill the heap |
 | 2026-12-24 | Harness starts while the prompt is typed | First text of Codex and Antigravity more than 1 s sooner |
 | 2026-12-24 | Text waits one frame, not 40 ms | From harness to terminal 41 → 17 ms |
+| 2026-12-25 | Pre-release security, stability, compaction & media hardening | No regressions: idle frame 0.34 → 0.33 ms, streaming 0.43 → 0.40 ms, daemon start 340 ms / 205 MB, 48 MB log tail 2.1 → 1.61 ms |

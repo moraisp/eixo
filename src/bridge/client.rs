@@ -184,7 +184,9 @@ async fn acquire_spawn_lock(sock: &Path) -> Result<SpawnLockOutcome, String> {
         }
         if verify_socket_owner_path(sock).is_ok() {
             if let Ok(stream) = UnixStream::connect(sock).await {
-                return Ok(SpawnLockOutcome::SocketReady(stream));
+                if verify_stream_peer_uid(&stream).is_ok() {
+                    return Ok(SpawnLockOutcome::SocketReady(stream));
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -211,15 +213,35 @@ impl StartedDaemon {
 
     fn log_tail(&self) -> String {
         use std::io::{Read, Seek, SeekFrom};
+        const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
         let mut bytes = Vec::new();
         if let Ok(mut file) = fs::File::open(&self.log_path) {
-            let _ = file.seek(SeekFrom::Start(self.log_start));
-            let _ = file.read_to_end(&mut bytes);
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let start = self.log_start.max(len.saturating_sub(MAX_LOG_TAIL_BYTES));
+            let _ = file.seek(SeekFrom::Start(start));
+            let _ = file.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut bytes);
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         lines[lines.len().saturating_sub(15)..].join("\n")
     }
+}
+
+fn verify_stream_peer_uid(stream: &UnixStream) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let cred = stream
+            .peer_cred()
+            .map_err(|e| format!("read daemon socket peer credentials: {e}"))?;
+        let euid = unsafe { libc::geteuid() };
+        if cred.uid() != euid {
+            return Err(format!(
+                "Refusing daemon socket owned by peer uid {} (expected {euid})",
+                cred.uid()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn verify_socket_owner_path(socket_path: &Path) -> Result<(), String> {
@@ -341,7 +363,7 @@ impl BridgeClient {
     /// The daemon's events from now on, for one listener. None are dropped if it falls behind.
     pub fn events(&self) -> mpsc::UnboundedReceiver<BridgeEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.events_tx.lock().unwrap() = Some(tx);
+        *self.events_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         rx
     }
 
@@ -356,8 +378,11 @@ impl BridgeClient {
             return Ok(());
         }
         self.verify_socket_owner()?;
-        let stream = UnixStream::connect(&self.socket_path).await;
-        self.attach_stream(stream.map_err(|e| e.to_string())?).await;
+        let stream = UnixStream::connect(&self.socket_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        verify_stream_peer_uid(&stream)?;
+        self.attach_stream(stream).await;
         Ok(())
     }
 
@@ -369,6 +394,7 @@ impl BridgeClient {
 
         self.verify_socket_owner()?;
         if let Ok(stream) = UnixStream::connect(&self.socket_path).await {
+            verify_stream_peer_uid(&stream)?;
             self.attach_stream(stream).await;
             return Ok(());
         }
@@ -383,6 +409,7 @@ impl BridgeClient {
         self.verify_socket_owner()?;
         // Double-check after acquiring the lock so simultaneous panes share one daemon.
         if let Ok(stream) = UnixStream::connect(&self.socket_path).await {
+            verify_stream_peer_uid(&stream)?;
             self.attach_stream(stream).await;
             return Ok(());
         }
@@ -395,6 +422,7 @@ impl BridgeClient {
             let gone = daemon.is_gone();
             self.verify_socket_owner()?;
             if let Ok(stream) = UnixStream::connect(&self.socket_path).await {
+                verify_stream_peer_uid(&stream)?;
                 self.attach_stream(stream).await;
                 return Ok(());
             }
@@ -419,7 +447,7 @@ impl BridgeClient {
         let pending = self.pending.clone();
         let events_tx = self.events_tx.clone();
         let emit = move |event| {
-            if let Some(tx) = events_tx.lock().unwrap().as_ref() {
+            if let Some(tx) = events_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = tx.send(event);
             }
         };
@@ -490,18 +518,62 @@ impl BridgeClient {
         });
     }
 
+    /// Sends an RPC using an existing daemon connection only (never spawns a new daemon).
+    pub async fn call_if_connected(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, String> {
+        self.call_inner(method, params, false).await
+    }
+
     pub async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        self.call_inner(method, params, true).await
+    }
+
+    async fn call_inner(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        allow_spawn: bool,
+    ) -> Result<Value, String> {
+        struct SecretGuard {
+            sensitive: bool,
+            line: String,
+            params: Option<Value>,
+        }
+        impl Drop for SecretGuard {
+            fn drop(&mut self) {
+                if self.sensitive {
+                    wipe(std::mem::take(&mut self.line));
+                    if let Some(answer) = self.params.as_mut() {
+                        wipe_secret(answer);
+                    }
+                }
+            }
+        }
+
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut req = RpcRequest {
+        let sensitive = method == "request.respond";
+        let req = RpcRequest {
             id,
             method: method.to_string(),
             params,
         };
-        let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-        line.push('\n');
+        // Avoid `line.push('\n')` reallocation on sensitive buffers by writing `\n` separately.
+        let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        let guard = SecretGuard {
+            sensitive,
+            line,
+            params: req.params,
+        };
 
         if self.writer.lock().await.is_none() {
-            self.connect_or_spawn().await?;
+            if allow_spawn {
+                self.connect_or_spawn().await?;
+            } else {
+                self.connect().await?;
+            }
         }
         let (tx, rx) = oneshot::channel();
         let sent = {
@@ -509,15 +581,15 @@ impl BridgeClient {
             match wguard.as_mut() {
                 Some((gen, writer)) => {
                     self.pending.lock().await.insert(id, (*gen, tx));
-                    writer.write_all(line.as_bytes()).await
+                    match writer.write_all(guard.line.as_bytes()).await {
+                        Ok(()) => writer.write_all(b"\n").await,
+                        Err(e) => Err(e),
+                    }
                 }
                 None => Err(std::io::ErrorKind::NotConnected.into()),
             }
         };
-        if let Some(answer) = req.params.as_mut().filter(|_| method == "request.respond") {
-            wipe(line);
-            wipe_secret(answer);
-        }
+        drop(guard);
         if let Err(e) = sent {
             // The reader sees the connection end too. It fails the other calls and reports it.
             self.pending.lock().await.remove(&id);

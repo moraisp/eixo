@@ -67,9 +67,16 @@ export class PendingClientCalls {
   }
 
   /** Registers a call, hands its id to `send`, and waits for the answer. */
-  async call(send: (callId: string) => void, timeoutMs = CLIENT_TOOL_TIMEOUT_MS): Promise<ClientToolResult> {
+  async call(
+    send: (callId: string) => void,
+    timeoutMs = CLIENT_TOOL_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<ClientToolResult> {
+    if (signal?.aborted) return clientToolError("The tool call was cancelled.");
     const callId = `call-${NodeCrypto.randomUUID().slice(0, 12)}`;
     const { promise, resolve } = Promise.withResolvers<ClientToolResult>();
+    const onAbort = () => resolve(clientToolError("The tool call was cancelled."));
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(
       () => resolve(clientToolError("eixo did not answer this call in time.")),
       timeoutMs,
@@ -81,6 +88,7 @@ export class PendingClientCalls {
       return await promise;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       this.#waiting.delete(callId);
     }
   }

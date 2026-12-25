@@ -639,10 +639,14 @@ pub(super) fn try_handle_local_slash(
             }
         }
         "/fork" => {
+            if !can_leave_session(app) || !can_leave_team(app) {
+                return true;
+            }
             if app.session_state != SessionState::Live {
                 app.set_toast("Session not ready yet");
                 return true;
             }
+            leave_team(app);
             persist_session(app);
             let request = app.begin_session_request();
             let sid = app.session_id.clone();

@@ -7,6 +7,8 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import test from "node:test";
 
+import { callDaemon } from "../src/daemonCall.ts";
+
 const here = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const daemonScript = NodePath.resolve(here, "../src/daemon.ts");
 
@@ -268,6 +270,13 @@ test("a session whose tools were set by a client that left refuses calls instead
     const bad = await owner.call("session.setClientTools", { sessionId, clientTools: [{ name: "no spaces" }] });
     assert.match(bad.error?.message ?? "", /name/);
     assert.equal((await owner.call("client_tool.result", { sessionId, callId: "gone", text: "x" })).result?.ok, false);
+
+    // Forking a session that closes its source must preserve toolOwners for the forked session.
+    const forked = await owner.call("session.fork", { sessionId, closeSource: true });
+    const forkedSid = String(forked.result?.sessionId ?? "");
+    assert.ok(forkedSid && forkedSid !== sessionId);
+    const forkedCtx = await owner.call("session.inspectContext", { sessionId: forkedSid });
+    assert.deepEqual((forkedCtx.result?.mcpAdvertisedTools as Array<{ name: string }>).map((t) => t.name), ["delegate"]);
   });
 });
 
@@ -342,4 +351,38 @@ test("a daemon started from an agent's shell does not pass that agent's session 
     },
     { ...leaked, ...configured, PATH: `${bin}${NodePath.delimiter}${process.env.PATH}` },
   );
+});
+
+test("callDaemon verifies socket ownership/type, skips blank lines, catches bad JSON, and handles falsy results", async (t) => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo_dcall_"));
+  t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+
+  // Regular file and symlink to socket are both refused.
+  const regular = NodePath.join(dir, "not-a-sock");
+  NodeFS.writeFileSync(regular, "x");
+  await assert.rejects(callDaemon(regular, "ping", {}), /unsafe daemon socket/);
+
+  const sockPath = NodePath.join(dir, "srv.sock");
+  let nextReply = "";
+  const server = NodeNet.createServer((sock) => {
+    sock.once("data", () => {
+      sock.write(nextReply);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+  t.after(() => server.close());
+
+  const linkPath = NodePath.join(dir, "link.sock");
+  NodeFS.symlinkSync(sockPath, linkPath);
+  await assert.rejects(callDaemon(linkPath, "ping", {}), /unsafe daemon socket/);
+
+  // Leading blank lines + falsy valid result (`false` / `0` / `null`) succeed.
+  for (const val of [false, 0, "", null]) {
+    nextReply = `\n  \n${JSON.stringify({ id: 1, result: val })}\n`;
+    assert.equal(await callDaemon(sockPath, "test", {}), val);
+  }
+
+  // Malformed JSON rejects cleanly without throwing uncaught.
+  nextReply = "{not valid json\n";
+  await assert.rejects(callDaemon(sockPath, "test", {}), /Invalid JSON/);
 });

@@ -10,9 +10,9 @@ Three tools and a short role text are the whole interface. A session without a t
 
 ## Using it
 
-- `/team on`, `eixo --team`, or the Team tab of the picker (`Alt+M`, then `Tab`), which also sets the harness, model and
+- `/team` (opens the Team tab), `/team on`, `/team off`, `eixo --team`, or the Team tab of the picker (`Alt+M`, then `Tab`), which also sets the harness, model and
   effort of executors.
-- `/team steer|ask <executor> <text>`, `/team stop|close <executor>`, `/team stop|close all`.
+- `/team view <executor>`, `/team steer|ask <executor> <text>`, `/team stop|close <executor>`, `/team stop|close all`.
 - A click on an executor above the composer opens its conversation, and `Esc` returns. With `subagent_hook` it opens in a
   pane of your terminal multiplexer instead, which runs `eixo --view <session>`.
 - `Esc` stops only the orchestrator, and holds reports back until your next prompt.
@@ -76,7 +76,7 @@ executors are done (`team_wake`), or at once by a failure or a question.
 ```
 [exec-1 done · codex/gpt-6-luna:low · 1m12s · context 41%]
 <the last message of the executor>
-files: src/a.rs, src/b.rs
+edited: src/a.rs, src/b.rs
 commands: cargo test → 0
 ```
 

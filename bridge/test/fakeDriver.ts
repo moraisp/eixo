@@ -91,6 +91,7 @@ export class FakeHarness {
   /** What a stop waits for before it is done. */
   stopping: Promise<void> | undefined;
   threads = 0;
+  resumes = 0;
   /** What an adapter would read to configure the harness: the MCP endpoint, its token and the switches. */
   mcpSession: (sessionId: string) => Promise<any> = async () => undefined;
   /** The runtime policy the last thread was opened with. */
@@ -223,9 +224,12 @@ export class FakeHarness {
             };
           }),
         resumeThread: (input: any) =>
-          self.failResume
-            ? Effect.fail(new Error("no such conversation"))
-            : Effect.succeed({ ...input.providerThread, providerSessionId: open.providerSessionId }),
+          Effect.suspend(() => {
+            self.resumes += 1;
+            return self.failResume
+              ? Effect.fail(new Error("no such conversation"))
+              : Effect.succeed({ ...input.providerThread, providerSessionId: open.providerSessionId });
+          }),
         getModelContextWindow: () => self.contextWindow,
         startTurn,
         ...(self.canCompact ? { compactThread: startTurn } : {}),
@@ -285,6 +289,7 @@ export interface BridgeEvent {
   readonly event: string;
   readonly sessionId: string | null;
   readonly payload: any;
+  readonly targetClientId?: string;
 }
 
 /** A bridge over fake harnesses, in throwaway directories. */
@@ -313,7 +318,8 @@ export class BridgeFixture {
     this.bridge = new Bridge(
       paths,
       "/dev/null",
-      (event, sessionId, payload) => void this.events.push({ event, sessionId, payload }),
+      (event, sessionId, payload, targetClientId) =>
+        void this.events.push({ event, sessionId, payload, ...(targetClientId ? { targetClientId } : {}) }),
       harnesses.map((h) => h.driver()),
     );
   }

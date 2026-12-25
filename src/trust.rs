@@ -10,14 +10,21 @@ use crate::bridge::client::default_data_dir;
 use crate::state::{files::write_atomic, history};
 use crate::ui::text::show_hidden_chars;
 
-const CONFIG_FILES: [&str; 11] = [
+const CONFIG_FILES: [&str; 18] = [
     ".claude/settings.json",
     ".claude/settings.local.json",
+    ".claude/hooks.json",
     ".mcp.json",
     ".codex/config.toml",
     ".codex/hooks.json",
     ".cursor/hooks.json",
     ".cursor/mcp.json",
+    ".cursor/cli.json",
+    ".gemini/settings.json",
+    ".gemini/hooks.json",
+    ".gemini/mcp_config.json",
+    ".gemini-plugin/plugin.json",
+    ".antigravity-plugin/plugin.json",
     ".opencode",
     "opencode.json",
     "opencode.jsonc",
@@ -78,21 +85,38 @@ fn read_answer() -> String {
     answer
 }
 
-/// The top of the repository that `cwd` is in, or `cwd`, and the files up to there. What lies in the
-/// home folder is the user's own.
+/// The top of the repository that `cwd` is in (or ancestors up to `$HOME` outside a repo), and
+/// the agent config files found along the way. What lies in `$HOME` itself is the user's own.
 fn agent_config(cwd: &Path, home: Option<&Path>) -> (PathBuf, Vec<PathBuf>) {
-    let root = cwd
-        .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .unwrap_or(cwd);
-    let found = cwd
-        .ancestors()
-        .take_while(|dir| dir.starts_with(root))
-        .filter(|dir| Some(*dir) != home)
-        .flat_map(|dir| CONFIG_FILES.map(|name| dir.join(name)))
-        .filter(|file| file.exists())
-        .collect();
-    (root.to_path_buf(), found)
+    if let Some(repo) = cwd.ancestors().find(|dir| dir.join(".git").exists()) {
+        let found = cwd
+            .ancestors()
+            .take_while(|dir| dir.starts_with(repo))
+            .filter(|dir| Some(*dir) != home)
+            .flat_map(|dir| CONFIG_FILES.map(|name| dir.join(name)))
+            .filter(|file| file.exists())
+            .collect();
+        return (repo.to_path_buf(), found);
+    }
+    let mut found = Vec::new();
+    let mut highest_match: Option<&Path> = None;
+    for dir in cwd.ancestors() {
+        if Some(dir) == home || dir.parent().is_none() {
+            break;
+        }
+        let mut matched = false;
+        for name in CONFIG_FILES {
+            let file = dir.join(name);
+            if file.exists() {
+                found.push(file);
+                matched = true;
+            }
+        }
+        if matched {
+            highest_match = Some(dir);
+        }
+    }
+    (highest_match.unwrap_or(cwd).to_path_buf(), found)
 }
 
 /// The repository that `root` is a worktree of. Only if git's files there name this folder too, as
@@ -100,9 +124,20 @@ fn agent_config(cwd: &Path, home: Option<&Path>) -> (PathBuf, Vec<PathBuf>) {
 fn main_repository(root: &Path) -> Option<PathBuf> {
     let link = root.join(".git");
     let text = std::fs::read_to_string(&link).ok()?;
-    let git_dir = Path::new(text.strip_prefix("gitdir:")?.trim());
+    let raw_git_dir = Path::new(text.strip_prefix("gitdir:")?.trim());
+    let git_dir = if raw_git_dir.is_absolute() {
+        raw_git_dir.to_path_buf()
+    } else {
+        root.join(raw_git_dir)
+    };
     let back = std::fs::read_to_string(git_dir.join("gitdir")).ok()?;
-    if Path::new(back.trim()).canonicalize().ok()? != link.canonicalize().ok()? {
+    let raw_back = Path::new(back.trim());
+    let back_path = if raw_back.is_absolute() {
+        raw_back.to_path_buf()
+    } else {
+        git_dir.join(raw_back)
+    };
+    if back_path.canonicalize().ok()? != link.canonicalize().ok()? {
         return None;
     }
     let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
@@ -205,5 +240,26 @@ mod tests {
         assert!(trusted_in(&config, Path::new("/a/b")));
         assert!(!trusted_in(&config, Path::new("/b")));
         assert!(!trusted_in(&config, Path::new("/ab")));
+    }
+
+    #[test]
+    fn non_git_ancestors_and_gemini_configs_are_detected_up_to_home() {
+        let home = std::env::temp_dir().join(format!("eixo-trust-anc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let sub = home.join("untrusted/nested/sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(home.join("untrusted/.gemini")).unwrap();
+        fs::write(home.join("untrusted/.mcp.json"), "{}").unwrap();
+        fs::write(home.join("untrusted/.gemini/settings.json"), "{}").unwrap();
+        // Configs in `$HOME` itself belong to the user and are skipped.
+        fs::write(home.join(".mcp.json"), "{}").unwrap();
+
+        let (root, found) = agent_config(&sub, Some(&home));
+        assert_eq!(root, home.join("untrusted"));
+        assert!(found.contains(&home.join("untrusted/.mcp.json")));
+        assert!(found.contains(&home.join("untrusted/.gemini/settings.json")));
+        assert!(!found.contains(&home.join(".mcp.json")));
+
+        fs::remove_dir_all(&home).unwrap();
     }
 }

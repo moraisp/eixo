@@ -50,6 +50,8 @@ impl TerminalGuard {
 
 fn restore_terminal(kitty_kbd_pushed: bool, kitty_enabled: bool) {
     let mut out = io::stdout();
+    // Clear terminal status / progress / title (keep OSC 7577 intact for crash recovery).
+    let _ = out.write_all(b"\x1b]7501;state=clear\x1b\\\x1b]9;4;0\x07\x1b]0;\x07");
     if kitty_enabled {
         let _ = out.write_all(encode_kitty_delete_all_and_free().as_bytes());
         let _ = out.flush();

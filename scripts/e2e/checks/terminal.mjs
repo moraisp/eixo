@@ -203,10 +203,9 @@ export function terminalChecks(s) {
           if (conversing) await interrupted();
           const shown = lastAnswer;
           await terminal.enter("/reload");
-          await terminal.waitFor((text) => /eload/.test(text) || shown.test(text), 5_000, "the reload");
-          await sleep(2_000);
+          await terminal.waitFor((text) => /Hot-reloaded/.test(text), 15_000, "the hot-reload confirmation");
           await terminal.waitFor((text) => shown.test(text) && IDLE.test(text) && /Ask anything/.test(text), 20_000, "the conversation after the reload");
-          return "the conversation is still there";
+          return "hot-reloaded and kept the conversation";
         });
 
         await s.check("tui_quit", async () => {
@@ -226,7 +225,17 @@ export function terminalChecks(s) {
           await terminal.waitFor(/HERON88/, 10_000, "the conversation");
           await terminal.enter("/exit");
           await terminal.waitFor(/SHELL>\s*$/, 10_000, "the shell");
-          return "-c shows the conversation";
+          // Also verify the real `eixo --view <session>` binary opens and replays saved turns cleanly.
+          const indexPath = NodePath.join(root, "sessions", "index.json");
+          const saved = NodeFS.existsSync(indexPath) ? JSON.parse(NodeFS.readFileSync(indexPath, "utf8")) : [];
+          const sid = saved[0]?.session_id;
+          if (!sid) throw new Error("No saved session id in index.json for --view check");
+          await terminal.keys("clear", "Enter");
+          await terminal.enter([TUI_BIN, "--view", sid].join(" "));
+          await terminal.waitFor(/HERON88/, 10_000, "the saved conversation in --view");
+          await terminal.keys("q");
+          await terminal.waitFor(/SHELL>\s*$/, 10_000, "the shell after --view quit");
+          return "-c and --view show the conversation";
         });
 
         await s.check("cli_headless", async () => {

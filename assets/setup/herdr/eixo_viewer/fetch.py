@@ -114,6 +114,11 @@ def _run(*cmd, timeout: int = 30) -> subprocess.CompletedProcess:
     )
 
 
+def _safe_magick_path(path: Path) -> bool:
+    s = str(path)
+    return bool(s) and not s.startswith(("-", "@")) and not any(c in s for c in ":[]")
+
+
 def _probe_dims(path: Path) -> tuple:
     suf = path.suffix.lower()
     if suf == ".png":
@@ -124,12 +129,13 @@ def _probe_dims(path: Path) -> tuple:
                 return struct.unpack(">II", head[16:24])
         except OSError:
             pass
-    try:
-        out = _run("magick", "identify", "-format", "%w %h", f"{path}[0]", timeout=10).stdout.strip().split()
-        if len(out) >= 2:
-            return (int(out[0]), int(out[1]))
-    except Exception:
-        pass
+    if _safe_magick_path(path):
+        try:
+            out = _run("magick", "identify", "-format", "%w %h", f"{path}[0]", timeout=10).stdout.strip().split()
+            if len(out) >= 2:
+                return (int(out[0]), int(out[1]))
+        except Exception:
+            pass
     try:
         from PIL import Image
         with Image.open(path) as im:
@@ -223,8 +229,10 @@ def _display_asset(local_file: Path) -> Path:
     try:
         if local_file.suffix.lower() == ".svg":
             _run("rsvg-convert", "-o", str(tmp), str(local_file), timeout=20)
-        else:
+        elif _safe_magick_path(local_file):
             _run("magick", f"{local_file}[0]", "-auto-orient", "+repage", "png:" + str(tmp), timeout=30)
+        else:
+            return local_file
         os.replace(tmp, disp)
         return disp
     except Exception:
@@ -405,12 +413,13 @@ def _probe_pdf_pages(pdf_local: Path) -> int:
             return max(1, int(m.group(1)))
     except Exception:
         pass
-    try:
-        out = _run("magick", "identify", "-format", "%n\n", str(pdf_local), timeout=15).stdout.strip().splitlines()
-        if out:
-            return max(1, int(out[0]))
-    except Exception:
-        pass
+    if _safe_magick_path(pdf_local):
+        try:
+            out = _run("magick", "identify", "-format", "%n\n", str(pdf_local), timeout=15).stdout.strip().splitlines()
+            if out:
+                return max(1, int(out[0]))
+        except Exception:
+            pass
     return 1
 
 
@@ -471,10 +480,20 @@ if not browser or not src.is_file():
 sandbox = [] if os.geteuid() else ["--no-sandbox"]
 fd, out = tempfile.mkstemp(prefix="eixo-html-", suffix=".png")
 os.close(fd)
+profile = tempfile.mkdtemp(prefix="eixo-chrome-")
+os.chmod(profile, 0o700)
 try:
     for flag in ("--headless=new", "--headless"):
         subprocess.run(
-            [browser, flag, *sandbox, "--disable-gpu", "--hide-scrollbars", "--window-size=1440,900",
+            [browser, flag, *sandbox, "--disable-gpu", "--hide-scrollbars",
+             "--disable-extensions", "--no-first-run",
+             "--disable-background-networking", "--disable-component-update",
+             "--host-resolver-rules=MAP * ~NOTFOUND",
+             "--proxy-server=http://127.0.0.1:9",
+             "--proxy-bypass-list=<-loopback>",
+             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+             f"--user-data-dir={profile}",
+             "--window-size=1440,900",
              "--force-device-scale-factor=2", f"--screenshot={out}", src.as_uri()],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
         )
@@ -483,6 +502,7 @@ try:
     sys.stdout.write(base64.b64encode(pathlib.Path(out).read_bytes()).decode("ascii"))
 finally:
     os.unlink(out)
+    shutil.rmtree(profile, ignore_errors=True)
 """
 
 
@@ -675,8 +695,9 @@ def cmd_open_native(args) -> None:
     else:
         target = raw
     opener = "open" if sys.platform == "darwin" else "xdg-open"
+    cmd = [opener, target] if sys.platform == "darwin" else [opener, "--", target]
     subprocess.Popen(
-        [opener, target],
+        cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

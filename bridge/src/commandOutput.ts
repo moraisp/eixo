@@ -150,24 +150,34 @@ export class CommandOutput {
       sub.needsReplace = false;
       sub.pendingAppend = "";
       const out = running ? { text: terminalOutputResumeText(buf.screen), truncated: buf.screen.truncated } : formatTerminalOutput(buf.screen);
-      this.#push("command_output.frame", sub.sessionId, {
-        itemId: sub.itemId,
-        kind: "replace",
-        text: out.text,
-        truncated: out.truncated,
-        running,
-      });
+      this.#push(
+        "command_output.frame",
+        sub.sessionId,
+        {
+          itemId: sub.itemId,
+          kind: "replace",
+          text: out.text,
+          truncated: out.truncated,
+          running,
+        },
+        sub.clientId,
+      );
       return;
     }
     if (sub.pendingAppend.length === 0) return;
     const text = sub.pendingAppend;
     sub.pendingAppend = "";
-    this.#push("command_output.frame", sub.sessionId, {
-      itemId: sub.itemId,
-      kind: "append",
-      text,
-      truncated: buf.screen.truncated,
-      running: true,
-    });
+    this.#push(
+      "command_output.frame",
+      sub.sessionId,
+      {
+        itemId: sub.itemId,
+        kind: "append",
+        text,
+        truncated: buf.screen.truncated,
+        running: true,
+      },
+      sub.clientId,
+    );
   }
 }

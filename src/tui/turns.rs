@@ -156,8 +156,7 @@ pub(super) fn trigger_fork_at_target(
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
-    if app.is_running {
-        app.set_toast("Stop the active turn first (Esc) before forking");
+    if !can_leave_session(app) || !can_leave_team(app) {
         return;
     }
     if app.session_state != SessionState::Live {
@@ -167,6 +166,7 @@ pub(super) fn trigger_fork_at_target(
     if target.turn_idx >= app.turns.len() {
         return;
     }
+    leave_team(app);
     persist_session(app);
     let keep_visible = target.kept_turns().min(app.turns.len());
     let mut kept_all = if app.hidden_earlier_turns > 0 {
@@ -543,6 +543,14 @@ pub(super) fn trigger_compact(
         app.set_toast("Session not ready yet");
         return;
     }
+    if app.is_running {
+        app.set_toast("Wait for the active turn to finish before compacting");
+        return;
+    }
+    if app.activity == ActivityState::Compacting {
+        app.set_toast("Compaction already in progress");
+        return;
+    }
     app.activity = ActivityState::Compacting;
     app.activity_detail = Some("context".into());
     app.set_toast("Compacting thread…");
@@ -565,7 +573,11 @@ pub(super) fn trigger_compact(
             ),
             Err(e) => (false, format!("compact failed: {e}")),
         };
-        let _ = txc.send(InternalMsg::CompactAnswered { begun, message });
+        let _ = txc.send(InternalMsg::CompactAnswered {
+            session_id: sid,
+            begun,
+            message,
+        });
     });
 }
 

@@ -397,12 +397,19 @@ fn note_lines(req: &PendingRequest, width: usize, t: &Theme) -> Vec<Line<'static
         lines.extend(wrapped(text, style, width));
     }
     if let Some(reason) = &req.reason {
-        let mut reason = wrapped(&one_line(reason), Style::default().fg(t.yellow), width);
+        let mut reason = wrapped(
+            &show_hidden_chars(reason).replace('\n', " "),
+            Style::default().fg(t.yellow),
+            width,
+        );
         reason.truncate(MAX_NOTE_ROWS);
         lines.extend(reason);
     }
     if let Some(cwd) = &req.cwd {
-        let text = truncate_display(&format!(" in {}", one_line(cwd)), width);
+        let text = truncate_display(
+            &format!(" in {}", show_hidden_chars(cwd).replace('\n', " ")),
+            width,
+        );
         lines.push(Line::from(Span::styled(text, Style::default().fg(t.muted))));
     }
     lines
@@ -610,11 +617,13 @@ fn option_line(req: &PendingRequest, row: usize, width: usize, t: &Theme) -> Lin
         ));
     };
     let mark = if option.warning.is_some() { "⚠ " } else { "" };
-    let label = truncate_display(&format!("{mark}{}", one_line(&option.label)), space);
+    let clean_label = show_hidden_chars(&option.label).replace('\n', " ");
+    let label = truncate_display(&format!("{mark}{clean_label}"), space);
     let left = space.saturating_sub(label.width() + 1);
     let mut spans = vec![Span::styled(format!("{lead}{label} "), style)];
     if !option.description.is_empty() && left > 8 {
-        let description = truncate_display(&one_line(&option.description), left);
+        let clean_desc = show_hidden_chars(&option.description).replace('\n', " ");
+        let description = truncate_display(&clean_desc, left);
         spans.push(Span::styled(
             format!(" {description}"),
             Style::default().fg(t.muted),
@@ -637,11 +646,19 @@ fn detail_lines(req: &PendingRequest, width: usize, t: &Theme) -> Vec<Line<'stat
         let muted = Style::default().fg(t.muted);
         let on_row = option.label.width() + option.description.width() + 8;
         if !option.description.is_empty() && on_row > width {
-            lines.extend(wrapped(&one_line(&option.description), muted, width));
+            lines.extend(wrapped(
+                &show_hidden_chars(&option.description).replace('\n', " "),
+                muted,
+                width,
+            ));
         }
         if let Some(warning) = &option.warning {
             let style = Style::default().fg(t.yellow);
-            lines.extend(wrapped(&format!("⚠ {}", one_line(warning)), style, width));
+            lines.extend(wrapped(
+                &format!("⚠ {}", show_hidden_chars(warning).replace('\n', " ")),
+                style,
+                width,
+            ));
         }
         if let Some(preview) = &option.preview {
             let style = Style::default().fg(t.fg_soft);

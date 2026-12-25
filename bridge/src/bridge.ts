@@ -179,9 +179,11 @@ import {
 } from "./clientTools.ts";
 import {
   buildClaudeFlagSettings,
+  claudeAutoCompactWindowTokens,
   compactionModeForDriver,
   isNativeBackgroundCompactionDriver,
   resolveOpenCodeBackgroundCompaction,
+  toServerIdleCompaction,
   type ClaudeNativeSettingsInput,
   type CodexNativeCompactionInput,
   type HarnessCompactionMode,
@@ -238,6 +240,7 @@ import {
   normalizeIdleCompactionMode,
   readTuiSettingsJson,
   resolveIdleCompactionMode,
+  type TuiIdleCompactionMode,
   type TuiPaths,
 } from "./tuiProviderHost.ts";
 import {
@@ -502,9 +505,9 @@ export class Bridge {
   ) {
     this.#paths = paths;
     this.#rules = new RuleManager(paths.configDir);
-    this.#push = (event, sessionId, payload) => {
+    this.#push = (event, sessionId, payload, targetClientId) => {
       if (sessionId !== null) this.#asides.get(sessionId)?.(event, sessionId, payload);
-      push(event, sessionId, payload);
+      push(event, sessionId, payload, targetClientId);
     };
     this.#commandOutput = new CommandOutput(this.#push);
     this.#subagents = new SubagentTracker(this.#push, () => this.#bgLogsDir());
@@ -525,9 +528,11 @@ export class Bridge {
         claude: {
           getNativeSettings: (threadId) => {
             const session = this.#sessionByThreadId(threadId);
-            return session && session.driverKind === "claudeAgent"
-              ? this.#claudeNativeSettingsFor(session)
-              : null;
+            if (!session || session.driverKind !== "claudeAgent") return null;
+            const nativeCfg = this.#claudeNativeSettingsFor(session);
+            session.claudeCustomCompactWindowApplied = claudeAutoCompactWindowTokens(nativeCfg) !== undefined;
+            session.claudeCompactionDirty = false;
+            return nativeCfg;
           },
           getRules: (threadId) => this.#sessionByThreadId(threadId)?.rules?.block ?? null,
           onQueryOpened: (threadId, query) => {
@@ -536,6 +541,8 @@ export class Bridge {
           onQueryClosed: (threadId, query) => {
             if (this.#claudeQueries.get(threadId) === query) {
               this.#claudeQueries.delete(threadId);
+              const session = this.#sessionByThreadId(threadId);
+              if (session) session.claudeCustomCompactWindowApplied = false;
             }
           },
         },
@@ -549,6 +556,7 @@ export class Bridge {
           getRuleEntries: (nativeThreadId) => this.#codexRuleEntries(nativeThreadId),
         },
         opencodeBackgroundCompaction: resolveOpenCodeBackgroundCompaction(paths.configDir),
+        idleCompaction: toServerIdleCompaction(resolveIdleCompactionMode(paths.configDir)),
       },
     );
     this.#runtime = ManagedRuntime.make(layer as Layer.Layer<any, any, never>);
@@ -681,6 +689,19 @@ export class Bridge {
           }
 
           const wasLoaded = this.#loadedInstances.has(kind);
+          const disposeProbeInstance = async () => {
+            const inUse =
+              this.#authFlows.has(kind) || Array.from(this.#sessions.values()).some((s) => s.driverKind === kind);
+            if (!wasLoaded && !inUse && !this.#claimedInstances.has(kind)) {
+              const loadedEntry = this.#loadedInstances.get(kind);
+              if (loadedEntry) {
+                this.#loadedInstances.delete(kind);
+                await this.#runtime.runPromise(Scope.close(loadedEntry.scope, Exit.void)).catch(() => {});
+              }
+            }
+          };
+          let timedOut = false;
+          let probeTimer: ReturnType<typeof setTimeout> | null = null;
           let entry: CachedDriverStatus;
           try {
             const probePromise = (async () => {
@@ -705,8 +726,18 @@ export class Bridge {
                 checkedAt: Date.now(),
               } satisfies CachedDriverStatus;
             })();
+            // Prevent unhandled rejections and release unclaimed probe scopes if the probe settles after timing out.
+            void probePromise.then(
+              () => {
+                if (timedOut) void disposeProbeInstance();
+              },
+              () => {
+                if (timedOut) void disposeProbeInstance();
+              },
+            );
             const timeoutPromise = new Promise<CachedDriverStatus>((resolve) => {
-              const t = setTimeout(() => {
+              probeTimer = setTimeout(() => {
+                timedOut = true;
                 resolve({
                   installed: true,
                   configured: isActiveSession || isLoaded,
@@ -715,7 +746,7 @@ export class Bridge {
                   checkedAt: Date.now(),
                 });
               }, DRIVER_PROBE_TIMEOUT_MS);
-              t.unref();
+              probeTimer.unref();
             });
             entry = await Promise.race([probePromise, timeoutPromise]);
           } catch {
@@ -726,18 +757,12 @@ export class Bridge {
               authStatus: "unknown",
               checkedAt: Date.now(),
             };
+          } finally {
+            if (probeTimer) clearTimeout(probeTimer);
           }
 
           // Clean up temporary probe scopes for all non-active drivers loaded only for probing.
-          const inUse =
-            this.#authFlows.has(kind) || Array.from(this.#sessions.values()).some((s) => s.driverKind === kind);
-          if (!wasLoaded && !inUse && !this.#claimedInstances.has(kind)) {
-            const loadedEntry = this.#loadedInstances.get(kind);
-            if (loadedEntry) {
-              this.#loadedInstances.delete(kind);
-              await this.#runtime.runPromise(Scope.close(loadedEntry.scope, Exit.void)).catch(() => {});
-            }
-          }
+          await disposeProbeInstance();
 
           this.#driverStatusCache.set(kind, entry);
           return {
@@ -1005,7 +1030,7 @@ export class Bridge {
     const waitForModels = opts?.waitForModels !== false && instance.driverKind !== "antigravity";
     // Asking the harness again can take seconds.
     const age = Date.now() - (this.#snapshotsRefreshedAt.get(instance) ?? 0);
-    const refresh = age > (opts?.maxAgeMs ?? 0);
+    const refresh = opts?.maxAgeMs === undefined || age > opts.maxAgeMs;
     const isUsable = (snap: ServerProvider) => isConfiguredDriverSnapshot(snap) && (snap.models?.length ?? 0) > 0;
     const isUnchecked = instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false);
     const snap = await this.#runtime.runPromise(
@@ -1664,6 +1689,9 @@ export class Bridge {
           ? Math.min(95, Math.max(20, Math.round(params.autoCompactPercent)))
           : null,
       idleCompactionModeOverride: null,
+      codexCompactionDirty: false,
+      claudeCustomCompactWindowApplied: false,
+      claudeCompactionDirty: false,
       autoCompactTokens: null,
       harnessCompactPoint: undefined,
       compactFloor: 0,
@@ -1886,8 +1914,10 @@ export class Bridge {
     gone: AbortSignal,
   ): Promise<unknown> {
     if (session.clientTools.some((tool) => tool.name === name)) {
-      const { text, isError } = await session.clientCalls.call((callId) =>
-        this.#push("client_tool.call", session.sessionId, { callId, name, arguments: args }),
+      const { text, isError } = await session.clientCalls.call(
+        (callId) => this.#push("client_tool.call", session.sessionId, { callId, name, arguments: args }),
+        undefined,
+        gone,
       );
       return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
     }
@@ -2275,6 +2305,11 @@ export class Bridge {
       session.toldMode = null;
       session.awaitsCompaction = false;
     }
+    if (session.driverKind === "claudeAgent") {
+      session.claudeCustomCompactWindowApplied =
+        claudeAutoCompactWindowTokens(this.#claudeNativeSettingsFor(session)) !== undefined;
+      session.claudeCompactionDirty = false;
+    }
     this.#setProviderThread(session, thread);
     this.#applyNativeTitle(session, thread.nativeMetadata?.title);
     return { entry, wasReaped, replaced };
@@ -2579,6 +2614,16 @@ export class Bridge {
     const push = this.#push;
     const self = this;
     const emittedTextByKey = new Map<string, string>();
+    const pruneEmittedText = (sid: string) => {
+      const assistantPrefix = `assistant:${sid}:`;
+      const reasoningPrefix = `reasoning:${sid}:`;
+      for (const key of emittedTextByKey.keys()) {
+        if (key.startsWith(assistantPrefix) || key.startsWith(reasoningPrefix)) {
+          emittedTextByKey.delete(key);
+        }
+      }
+    };
+    entry.pruneEmittedText = pruneEmittedText;
     const program = Effect.scoped(
       Effect.gen(function* () {
         const coalescer = yield* makeProviderTextDeltaCoalescer({
@@ -2805,7 +2850,9 @@ export class Bridge {
               case "provider_turn.updated":
                 return self.#onProviderTurn(session, event);
               case "turn.terminal":
-                return self.#onTurnTerminal(session, event, coalescer);
+                return self.#onTurnTerminal(session, event, coalescer).pipe(
+                  Effect.ensuring(Effect.sync(() => pruneEmittedText(session.sessionId))),
+                );
               default:
                 return Effect.void;
             }
@@ -2895,6 +2942,7 @@ export class Bridge {
     if (item.type === "approval_request") {
       const detail: Record<string, unknown> = {
         requestKind: item.requestKind,
+        ...(item.nativeItemRef?.nativeId ? { nativeItemId: item.nativeItemRef.nativeId } : {}),
         ...(item.prompt !== undefined ? { prompt: item.prompt } : {}),
         ...(item.reason !== undefined ? { reason: item.reason } : {}),
         ...(item.appName !== undefined ? { appName: item.appName } : {}),
@@ -3319,6 +3367,14 @@ export class Bridge {
             ) {
               this.#maybeAutoCompact(session);
             }
+            if (!this.#isBusy(session)) {
+              if (session.codexCompactionDirty) {
+                void this.#refreshCodexCompactionConfig(session);
+              }
+              if (session.claudeCompactionDirty) {
+                void this.#recycleClaudeForCompactionReset(session);
+              }
+            }
           }),
         ),
       );
@@ -3364,7 +3420,7 @@ export class Bridge {
     if (!session) return;
     const item = session.itemDetailCache.get(itemId);
     const show = (text: string, truncated: boolean, running: boolean) =>
-      this.#push("command_output.frame", sessionId, { itemId, kind: "replace", text, truncated, running });
+      this.#push("command_output.frame", sessionId, { itemId, kind: "replace", text, truncated, running }, clientId);
     if (item && item.type === "command_execution" && item.output) {
       show(item.output, false, item.status === "running");
       return;
@@ -3463,6 +3519,7 @@ export class Bridge {
   }
 
   #clearBackgroundWork(session: TuiSession, reason: "terminated" | "lost"): void {
+    this.#clearDetachedWatch(session);
     session.midTurnBgCommands.clear();
     if (session.providerThread && "pendingBackgroundTasks" in session.providerThread) {
       session.providerThread = {
@@ -3486,6 +3543,8 @@ export class Bridge {
     this.#cancelRequests(session);
     session.activeRuntime = null;
     session.stopping = null;
+    session.claudeCustomCompactWindowApplied = false;
+    session.claudeCompactionDirty = false;
     if (entry) session.harnessState = nextState;
     const runningTurnId = session.activeProviderTurnId;
     // Without a harness it may still be a compaction that waits for one, and a prompt that waits for that.
@@ -3505,6 +3564,7 @@ export class Bridge {
   /** Lets go of a runtime, closing it unless other sessions still share it. */
   async #detachRuntime(session: TuiSession, entry: ActiveRuntimeEntry, runningTurnId: ProviderTurnId | null): Promise<void> {
     entry.attachedSessions.delete(session.sessionId);
+    entry.pruneEmittedText?.(session.sessionId);
     if (entry.shared) {
       const { providerThread } = session;
       if (providerThread && entry.runtime.unloadThread) {
@@ -3579,6 +3639,9 @@ export class Bridge {
   #clearIdleTimers(session: TuiSession): void {
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = null;
+  }
+
+  #clearDetachedWatch(session: TuiSession): void {
     if (session.detachedWatch) clearTimeout(session.detachedWatch);
     session.detachedWatch = null;
   }
@@ -3623,6 +3686,7 @@ export class Bridge {
     session.startingTurn = false;
     this.#clearTurnState(session);
     this.#clearTurnTimeline(session);
+    session.activeRuntime?.pruneEmittedText?.(session.sessionId);
     this.#forgetAllRequests(session);
     if (session.autoCompacting) this.#finishAutoCompaction(session);
     session.latestTodos = pauseActiveTodoSteps(session.latestTodos);
@@ -3640,6 +3704,14 @@ export class Bridge {
       ...(onlyCompacting ? { isBackgroundCompaction: true } : {}),
     });
     this.#emitSessionStatus(session);
+    if (!this.#isBusy(session)) {
+      if (session.codexCompactionDirty) {
+        void this.#refreshCodexCompactionConfig(session);
+      }
+      if (session.claudeCompactionDirty) {
+        void this.#recycleClaudeForCompactionReset(session);
+      }
+    }
   }
 
   /** Drops a start the provider has not seen yet; the turn costs nothing and leaves no trace. */
@@ -4333,7 +4405,11 @@ export class Bridge {
     }
     session.backgroundTasks = nextTasks;
     session.pendingBackgroundTaskCount = nextCount;
-    if (session.driverKind === "antigravity") this.#watchDetachedCommands(session);
+    if (session.midTurnBgCommands.size === 0 && nextTasks.length === 0) {
+      this.#clearDetachedWatch(session);
+    } else if (session.driverKind === "antigravity") {
+      this.#watchDetachedCommands(session);
+    }
     const changed = prevCount !== nextCount || !backgroundTasksEqual(prevTasks, nextTasks);
     return { changed };
   }
@@ -4572,9 +4648,21 @@ export class Bridge {
 
   async #syncClaudeNativeSettings(session: TuiSession): Promise<void> {
     if (session.driverKind !== "claudeAgent") return;
+    const flags = buildClaudeFlagSettings(this.#claudeNativeSettingsFor(session));
+    if (flags.autoCompactWindow === undefined && session.claudeCustomCompactWindowApplied) {
+      // Claude's SDK flag overlay and CLAUDE_CODE_AUTO_COMPACT_WINDOW cannot be unset in place;
+      // recycle the runtime cleanly once idle so the session returns to Claude's native Auto default.
+      session.harnessCompactPoint = undefined;
+      session.claudeCompactionDirty = true;
+      await this.#recycleClaudeForCompactionReset(session);
+      return;
+    }
+    session.claudeCompactionDirty = false;
     const query = this.#claudeQueries.get(session.threadId);
     if (!query) return;
-    const flags = buildClaudeFlagSettings(this.#claudeNativeSettingsFor(session));
+    if (flags.autoCompactWindow !== undefined) {
+      session.claudeCustomCompactWindowApplied = true;
+    }
     const applied =
       flags.autoCompactWindow !== undefined
         ? { ...flags, env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(flags.autoCompactWindow) } }
@@ -4583,6 +4671,68 @@ export class Bridge {
       .runPromise(query.applyFlagSettings(applied).pipe(Effect.ignore))
       .catch(() => {});
     await this.#readHarnessCompactPoint(session);
+  }
+
+  async #recycleClaudeForCompactionReset(session: TuiSession): Promise<void> {
+    if (!session.claudeCompactionDirty || session.activeTurnId !== null || session.opening !== null) return;
+    if (session.backgroundTasks.length > 0 || session.pendingContinuations.length > 0) return;
+    session.claudeCompactionDirty = false;
+    session.claudeCustomCompactWindowApplied = false;
+    session.harnessCompactPoint = undefined;
+    if (session.activeRuntime) {
+      await this.#releaseSessionRuntime(session, "reaped").catch(() => {});
+    }
+  }
+
+  async #refreshCodexCompactionConfig(
+    session: TuiSession,
+    opts?: { readonly force?: boolean },
+  ): Promise<void> {
+    if (session.driverKind !== "codex") return;
+    if (!opts?.force && this.#isBusy(session)) {
+      session.codexCompactionDirty = true;
+      return;
+    }
+    session.codexCompactionDirty = false;
+    const rt = session.activeRuntime?.runtime;
+    const unload = rt?.unloadThread;
+    const pt = session.providerThread;
+    if (!rt || !unload || !pt) return;
+    let unloaded = false;
+    try {
+      await this.#runtime.runPromise(unload({ providerThread: pt, awaitClosed: true }));
+      unloaded = true;
+      const resumed = await this.#runtime.runPromise(
+        rt.resumeThread({
+          threadId: session.threadId,
+          providerThread: pt,
+          modelSelection: session.modelSelection,
+          runtimePolicy: this.#policyFor(session),
+        }),
+      );
+      this.#setProviderThread(session, resumed);
+    } catch {
+      if (unloaded && session.providerThread === pt) {
+        // The thread was unloaded from Codex's shared app-server; clear providerSessionId so the
+        // next turn re-resumes it cleanly instead of assuming it is still loaded in this runtime.
+        session.providerThread = {
+          ...pt,
+          providerSessionId: null,
+        } as unknown as OrchestrationV2ProviderThread;
+      }
+    }
+  }
+
+  #syncIdleCompactionServerSettings(mode: TuiIdleCompactionMode): void {
+    const idleCompaction = toServerIdleCompaction(mode);
+    void this.#runtime
+      .runPromise(
+        Effect.gen(function* () {
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* settings.updateSettings({ idleCompaction });
+        }).pipe(Effect.ignore),
+      )
+      .catch(() => {});
   }
 
   #syncOpenCodeServerSettings(enabled: boolean): void {
@@ -5002,6 +5152,7 @@ export class Bridge {
         ...(session.acpAgentId ? { acpAgentId: session.acpAgentId } : {}),
         title: "Summary for a handoff",
         titleLocked: true,
+        interactionMode: "plan",
         runtimeMode: "approval-required",
         parentSessionId: session.sessionId,
         environment: session.environment,
@@ -5186,6 +5337,12 @@ export class Bridge {
     return this.#runTurnStart<TurnStartResult>(session, ABORTED_START, async (assertCurrent, isCurrent) => {
       const uiTurn = params.uiTurn ?? (session.turnStarts.at(-1)?.uiTurn ?? 0) + 1;
       await this.#reopenForNewTools(session);
+      if (session.claudeCompactionDirty) {
+        await this.#recycleClaudeForCompactionReset(session);
+      }
+      if (session.codexCompactionDirty) {
+        await this.#refreshCodexCompactionConfig(session, { force: true });
+      }
       assertCurrent();
       const { entry, wasReaped } = await this.#ensureReady(session);
       assertCurrent();
@@ -5766,12 +5923,14 @@ export class Bridge {
   }
 
   #modeOf(session: TuiSession): PermissionMode {
+    if (this.#asides.has(session.sessionId)) return "plan";
     return permissionModeOf(session.runtimePolicy, this.#bypassAll);
   }
 
   /** The session's policy as its harness gets it. */
   #policyFor(session: TuiSession): ProviderAdapter.ProviderAdapterRuntimePolicy {
-    const policy: HarnessPolicy = harnessPolicy(session.driverKind, session.runtimePolicy, this.#bypassAll);
+    const bypassAll = this.#asides.has(session.sessionId) ? false : this.#bypassAll;
+    const policy: HarnessPolicy = harnessPolicy(session.driverKind, session.runtimePolicy, bypassAll);
     const own = session.runtimePolicy.environment ?? {};
     // Cursor starts every session's commands from one process, which gets this for all of them.
     const secrets =
@@ -5893,14 +6052,17 @@ export class Bridge {
       session.pendingRequestDetails.set(id, { ...session.pendingRequestDetails.get(id), options: options.toSpliced(at, 0, ...forSession) });
     }
     const mode = this.#modeOf(session);
-    const ownTool = detail && ownToolAskedFor(kind, detail);
-    const verdict =
-      ownTool && this.#isOwnTool(session, ownTool)
-        ? "accept"
-        : decideRequest({ kind, safetyCheck, ...(grant ? { grant } : {}) }, mode, {
-            grants: session.grants,
-            safetyPrompts: this.#safetyPrompts,
-          });
+    const ownTool = detail && ownToolAskedFor(kind, detail, session.driverKind);
+    const isOwnToolCall =
+      Boolean(ownTool) &&
+      this.#isOwnTool(session, ownTool!) &&
+      (kind !== "command" || !this.#isRealShellCommandRequest(session, request, detail ?? {}));
+    const verdict = isOwnToolCall
+      ? "accept"
+      : decideRequest({ kind, safetyCheck, ...(grant ? { grant } : {}) }, mode, {
+          grants: session.grants,
+          safetyPrompts: this.#safetyPrompts,
+        });
     if (verdict === "ask") {
       this.#showRequest(session, id);
       return;
@@ -6056,12 +6218,27 @@ export class Bridge {
     );
     if (!session) return { verdict: "deny", message: "eixo does not know this conversation, so nobody could approve this." };
 
+    const parseToolInput = (value: unknown): Record<string, unknown> => {
+      if (typeof value === "string") {
+        try {
+          return record(JSON.parse(value));
+        } catch {
+          return {};
+        }
+      }
+      return record(value);
+    };
     const agyCall = record(event.toolCall);
+    const isBeforeMcp = !isAgy && event.hook_event_name === "beforeMCPExecution";
+    const rawCursorTool = String(event.tool_name ?? "");
+    const cursorServer = typeof event.mcp_server_name === "string" ? event.mcp_server_name.trim() : "";
+    const cursorToolName = isBeforeMcp && !rawCursorTool.startsWith("MCP:") ? `MCP:${rawCursorTool}` : rawCursorTool;
     const call = isAgy
       ? { tool: String(agyCall.name ?? ""), input: record(agyCall.args) }
-      : { tool: String(event.tool_name ?? ""), input: record(event.tool_input) };
+      : { tool: cursorToolName, input: parseToolInput(event.tool_input) };
     if (!isAgy && call.tool === "Shell") session.lastShellCommand = String(call.input.command ?? "").trim() || null;
-    const ownName = isAgy ? "" : call.tool.replace(/^MCP:/u, "");
+    const isOwnCursorMcpServer = !isAgy && this.#isOwnCursorMcpServer(event);
+    const ownName = isOwnCursorMcpServer ? call.tool.replace(/^MCP:/u, "") : "";
     if (ownName && this.#isOwnTool(session, ownName)) {
       // Cursor gives up on an MCP call after a minute and tries again, but its hook waits for a person.
       const key = toolCallKey(ownName, call.input);
@@ -6074,7 +6251,11 @@ export class Bridge {
       }
       return { verdict: "allow" };
     }
-    const action: ToolAction | null = isAgy ? agyAction(call) : cursorAction(call);
+    const cursorActionCall =
+      !isAgy && cursorServer && call.tool.startsWith("MCP:")
+        ? { tool: `MCP:${cursorServer}.${call.tool.replace(/^MCP:/u, "")}`, input: call.input }
+        : call;
+    const action: ToolAction | null = isAgy ? agyAction(call) : cursorAction(cursorActionCall);
     if (!action) return { verdict: "allow" };
     // agy keeps its plans and notes outside the project, and may write them in any mode.
     const notes = isAgy && typeof event.artifactDirectoryPath === "string" ? event.artifactDirectoryPath : "";
@@ -6283,6 +6464,57 @@ export class Bridge {
   /** Tools of our own MCP server. They ask by themselves where something needs the user. */
   #isOwnTool(session: TuiSession, name: string): boolean {
     return this.#buildAdvertisedMcpTools(session, "deferred-proxy").some((tool) => tool.name === name);
+  }
+
+  /**
+   * Verifies that an Antigravity `"command"` approval is not a real shell command spoofing `Run mcp_t3-code_*`.
+   */
+  #isRealShellCommandRequest(
+    session: TuiSession,
+    request: Record<string, unknown>,
+    detail: Record<string, unknown>,
+  ): boolean {
+    const nativeId =
+      (typeof detail.nativeItemId === "string" && detail.nativeItemId) ||
+      (typeof (request.nativeRequestRef as { readonly nativeId?: unknown } | undefined)?.nativeId === "string"
+        ? String((request.nativeRequestRef as { readonly nativeId?: unknown }).nativeId)
+        : "");
+    const prompt = typeof detail.prompt === "string" ? detail.prompt.trim() : "";
+    for (const item of session.itemDetailCache.values()) {
+      if (nativeId && item.nativeItemRef?.nativeId === nativeId) {
+        if (item.type === "command_execution") return true;
+        if (item.type === "dynamic_tool") return false;
+      }
+    }
+    for (const item of session.itemDetailCache.values()) {
+      if (item.type !== "command_execution") continue;
+      if (item.status !== "running" && item.status !== "pending") continue;
+      if (prompt && typeof item.input === "string" && item.input.trim() === prompt) {
+        return true;
+      }
+    }
+    if (typeof detail.command === "string" && detail.command.trim().length > 0) return true;
+    return false;
+  }
+
+  /**
+   * Verifies that a Cursor MCP hook event targets our own `t3-code` loopback HTTP MCP server,
+   * not a third-party MCP server exposing a colliding tool name such as `show_media` or `tool_search`.
+   */
+  #isOwnCursorMcpServer(event: Record<string, unknown>): boolean {
+    const server = typeof event.mcp_server_name === "string" ? event.mcp_server_name.trim() : "";
+    if (server !== "t3-code") return false;
+    // Our MCP endpoint is always HTTP, never a stdio command.
+    if (typeof event.command === "string" && event.command.trim().length > 0) return false;
+    const url =
+      typeof event.mcp_server_url === "string"
+        ? event.mcp_server_url.trim()
+        : typeof event.url === "string"
+          ? event.url.trim()
+          : "";
+    const boundUrl = this.#mcpEndpoint.boundUrl();
+    if (url && boundUrl && url !== boundUrl) return false;
+    return true;
   }
 
   /**
@@ -6660,33 +6892,14 @@ export class Bridge {
     }
     if (typeof params.idleCompactionMode === "string") {
       session.idleCompactionModeOverride = normalizeIdleCompactionMode(params.idleCompactionMode);
+      this.#syncIdleCompactionServerSettings(session.idleCompactionModeOverride);
     }
     if (session.driverKind === "claudeAgent") {
       await this.#syncClaudeNativeSettings(session);
     } else if (session.driverKind === "codex") {
-      // Unload and immediately resume the idle Codex thread so Codex applies the updated native
-      // `features.async_compaction` / `model_auto_compact_token_limit` config before the next turn.
-      const rt = session.activeRuntime?.runtime;
-      const unload = rt?.unloadThread;
-      const pt = session.providerThread;
-      if (!this.#isBusy(session) && rt && unload && pt) {
-        await this.#runtime
-          .runPromise(
-            unload({ providerThread: pt, awaitClosed: true }).pipe(
-              Effect.andThen(
-                rt.resumeThread({
-                  threadId: session.threadId,
-                  providerThread: pt,
-                  modelSelection: session.modelSelection,
-                  runtimePolicy: this.#policyFor(session),
-                }),
-              ),
-              Effect.tap((resumed) => Effect.sync(() => this.#setProviderThread(session, resumed))),
-              Effect.ignore,
-            ),
-          )
-          .catch(() => {});
-      }
+      // Unload and immediately resume the idle Codex thread (or defer via dirty flag if busy) so
+      // Codex applies updated native `features.async_compaction` / `model_auto_compact_token_limit`.
+      await this.#refreshCodexCompactionConfig(session);
     } else if (session.driverKind === "opencode") {
       this.#syncOpenCodeServerSettings(session.backgroundCompactionEnabled);
     }
@@ -7711,6 +7924,8 @@ export class Bridge {
     if (!options.replaced) this.#push("session.closed", sessionId, {});
     session.startEpoch += 1;
     this.#clearIdleTimers(session);
+    this.#clearDetachedWatch(session);
+    session.activeRuntime?.pruneEmittedText?.(session.sessionId);
     this.#cancelPendingRecovery(session, "session_closed", false);
     this.#discardPreparedCompaction(session);
     this.#clearPendingContinuations(session);

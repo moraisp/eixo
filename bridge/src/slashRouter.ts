@@ -81,10 +81,11 @@ export function harnessCommands(
  */
 export function harnessCommandText(text: string, listed: ReadonlyArray<HarnessCommand>): string | null {
   const trimmed = text.trim();
+  if (trimmed.includes("\n") || trimmed.includes("\r")) return null;
   const [, slashes, name] = /^(\/\/?)([^\s/]+)(?:\s|$)/u.exec(trimmed) ?? [];
   if (!slashes || !name) return null;
   const isListed = listed.some((command) => command.name.replace(/^\/+/, "").toLowerCase() === name.toLowerCase());
-  if (!isListed && (slashes === "/" || trimmed.includes("\n"))) return null;
+  if (!isListed && slashes === "/") return null;
   return trimmed.slice(slashes.length - 1);
 }
 

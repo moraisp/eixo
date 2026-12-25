@@ -13,12 +13,14 @@ What the user can change, how it is built, and why it is built that way. How to 
 | Plugins | `plugins/<name>.lua` or `plugins/<name>/init.lua`, options in `plugins` of `settings.json` | `src/plugins/` (Lua, no terminal code), `src/state/plugins.rs` (what they show, as plain data), `src/tui/plugins.rs` (runs them), `src/ui/overlays/plugin.rs` (their cards) |
 | Check and list all of it | `eixo customize` | `src/customize.rs` |
 
-All of it is under `~/.config/eixo/`, and all of it applies while eixo runs: a watcher on that
-folder (`src/state/watch.rs`) reloads what changed. `/settings` has a tab for each part.
+All of it is under `~/.config/eixo/`. Look and shortcut changes apply while eixo runs via a watcher on that
+folder (`src/state/watch.rs`). `/settings` has a tab for each part.
 
-A changed settings file does not change what agents may do (`Settings::with_permissions_of`): the
-permission settings and the secret hook apply after a restart. An agent can write that file, and must not
-be able to lift its own limits with it.
+A changed settings file does not change what agents may do or run (`Settings::with_permissions_of`):
+permission settings, hooks, worker capability flags, plugin enablement, and newly added or edited bar
+`run` commands apply only after a restart. New or edited Lua plugin files on disk also require a
+restart rather than running automatically. An agent can write to `~/.config/eixo/`, and must not be
+able to lift its own limits or execute arbitrary commands through live reload.
 
 ## The bar is data
 

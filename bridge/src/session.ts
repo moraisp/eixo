@@ -39,7 +39,12 @@ import type { TurnFoldReplyEntry } from "@t3tools/shared/turnFoldReplies";
 import { formatMessages } from "./handoff.ts";
 import type { SessionUsageTotals } from "./usage.ts";
 
-export type PushEvent = (event: string, sessionId: string | null, payload: unknown) => void;
+export type PushEvent = (
+  event: string,
+  sessionId: string | null,
+  payload: unknown,
+  targetClientId?: string,
+) => void;
 
 export interface ToolText {
   readonly text: string;
@@ -53,6 +58,8 @@ export interface ActiveRuntimeEntry {
   readonly runtime: ProviderAdapter.ProviderAdapterSessionRuntime;
   eventFiber: Fiber.Fiber<unknown, unknown> | null;
   readonly attachedSessions: Set<string>;
+  /** Removes any buffered streaming text deltas belonging to a session when its turn or session ends. */
+  pruneEmittedText?: (sessionId: string) => void;
   /** Sessions that wait for the process to let go of their thread. */
   unloading: number;
   releasing: boolean;
@@ -148,6 +155,12 @@ export interface TuiSession {
   autoCompactPercent: number | null;
   /** Session-level override for idle compaction mode (falls back to settings.json). */
   idleCompactionModeOverride: TuiIdleCompactionMode | null;
+  /** Codex compaction config changed while a turn was running; refresh when idle. */
+  codexCompactionDirty: boolean;
+  /** Whether a custom autoCompactWindow / CLAUDE_CODE_AUTO_COMPACT_WINDOW was applied to the live Claude process. */
+  claudeCustomCompactWindowApplied: boolean;
+  /** Claude autoCompactPercent was reset to Auto while busy; recycle runtime cleanly when idle. */
+  claudeCompactionDirty: boolean;
   /** Set by the E2E checks, which cannot afford to fill a real window: compact at this many tokens. */
   autoCompactTokens: number | null;
   /** Where the harness compacts by itself, stopping the turn for it, when it tells. */

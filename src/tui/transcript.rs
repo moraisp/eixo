@@ -462,7 +462,7 @@ pub(super) fn handle_export_command(arg: &str, app: &mut AppState) {
             }
         }
     }
-    match std::fs::write(&dest, md) {
+    match crate::state::files::write_atomic(&dest, md.as_bytes()) {
         Ok(()) => {
             let display = dest
                 .strip_prefix(&app.cwd)

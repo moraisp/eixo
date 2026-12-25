@@ -69,9 +69,10 @@ const MAX_SCRIPT_BYTES = 256 * 1024;
 const MAX_PREVIEW_CHARS = 16_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_ARGV_CHARS = 32_000;
+const MAX_SECRET_HOOK_BYTES = 64 * 1024;
 /** Variables that change what runs, rather than give it a secret. */
 const UNSAFE_ENV = /^(?:PATH|HOME|SHELL|IFS|ENV|BASH_ENV|PWD|LD_.*|DYLD_.*|NODE_OPTIONS|PYTHON(?:PATH|STARTUP|HOME)|PERL5?(?:LIB|OPT)|RUBY(?:LIB|OPT)|GIT_.*|SUDO_.*|SSH_.*|T3_.*|T3CODE_.*|EIXO_.*)$/u;
-const INTERPRETER = /^(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|node|perl|ruby|php|lua[\d.]*)$/u;
+const INTERPRETER = /^(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|node|perl|ruby|php|lua[\d.]*|bun|deno|tsx|uv|g?awk|mawk|pwsh|expect)$/u;
 
 /** The file that `name` runs, as the shell would find it. */
 export function findProgram(name: string, cwd: string, searchPath = process.env.PATH ?? ""): string | null {
@@ -113,17 +114,165 @@ export function readScript(path: string): ScriptPreview | null {
   }
 }
 
+interface ScriptInspection {
+  readonly script: ScriptPreview | null;
+  readonly isInterpreter: boolean;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+function unreadableScriptWarning(displayPath: string, resolvedPath: string): string | null {
+  const st = NodeFS.lstatSync(resolvedPath, { throwIfNoEntry: false });
+  if (!st) return null;
+  if (st.isSymbolicLink()) {
+    return `Script ${displayPath} is a symbolic link and could not be previewed.`;
+  }
+  if (st.isFile() && st.size > MAX_SCRIPT_BYTES) {
+    return `Script ${displayPath} is larger than 256 KB and could not be previewed.`;
+  }
+  return `Script ${displayPath} could not be previewed.`;
+}
+
+function unwrapEnv(program: string, argv: ReadonlyArray<string>, cwd: string): {
+  readonly program: string;
+  readonly argv: ReadonlyArray<string>;
+  readonly warnings: ReadonlyArray<string>;
+} {
+  if (NodePath.basename(program) !== "env") return { program, argv, warnings: [] };
+  const warnings: Array<string> = [];
+  let i = 1;
+  while (i < argv.length) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      i += 1;
+      break;
+    }
+    if (arg === "-S" || arg === "--split-string" || arg.startsWith("--split-string=")) {
+      warnings.push("env -S splits arguments into flags or code that could not be previewed.");
+      return { program, argv, warnings };
+    }
+    if (arg === "-u" || arg === "--unset" || arg === "-C" || arg === "--chdir") {
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(arg)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  const innerArgv = argv.slice(i);
+  if (innerArgv.length === 0) return { program, argv, warnings };
+  const resolved = findProgram(innerArgv[0]!, cwd) ?? innerArgv[0]!;
+  return { program: resolved, argv: innerArgv, warnings };
+}
+
+/** The script behind a command and any preview bypass warnings. */
+function inspectCommandScript(program: string, argv: ReadonlyArray<string>, cwd: string): ScriptInspection {
+  const unwrapped = unwrapEnv(program, argv, cwd);
+  const warnings: Array<string> = [...unwrapped.warnings];
+  const name = NodePath.basename(unwrapped.program);
+  if (INTERPRETER.test(name)) {
+    const isShell = /sh$/u.test(name);
+    const isPython = /^python/u.test(name);
+    const isAwk = /^(?:g?awk|mawk)$/u.test(name);
+    const isRunWrapper = /^(?:bun|deno|uv)$/u.test(name);
+    const codeFlag = isShell || isPython || /^(?:pwsh|expect)$/u.test(name)
+      ? /^(?:-[a-zA-Z]*c|-Command|--command)$/iu
+      : /^(?:-[a-zA-Z]*[eEp]|--eval(?:=.*)?|--print(?:=.*)?)$/u;
+    const takesValue = isShell
+      ? /^(?:-[co])$/u
+      : isPython
+        ? /^(?:-[cmWX])$/u
+        : /^(?:--(?:require|import|loader|experimental-loader|preload|conditions|eval|print|command|module|file|include|exec-path)|-[rmfIMWXOeEp])$/u;
+
+    const flagsBeforeScript: Array<string> = [];
+    let scriptArg: string | null = null;
+    let inlineCode = false;
+    let start = 1;
+    if (isRunWrapper && unwrapped.argv[1] === "run") {
+      start = 2;
+    }
+    for (let i = start; i < unwrapped.argv.length; i += 1) {
+      const arg = unwrapped.argv[i]!;
+      if (arg === "--") {
+        scriptArg = unwrapped.argv[i + 1] ?? null;
+        break;
+      }
+      if (arg.startsWith("-") && arg !== "-") {
+        flagsBeforeScript.push(arg);
+        if (codeFlag.test(arg)) {
+          inlineCode = true;
+        }
+        if ((isAwk || name === "expect") && (arg === "-f" || arg === "--file")) {
+          scriptArg = unwrapped.argv[i + 1] ?? null;
+          i += 1;
+          continue;
+        }
+        if ((isAwk || name === "expect") && arg.startsWith("-f") && arg.length > 2) {
+          scriptArg = arg.slice(2);
+          continue;
+        }
+        if (takesValue.test(arg)) {
+          i += 1;
+        }
+        continue;
+      }
+      if (isAwk) {
+        // Without -f, awk's first positional arg is inline code, not a script file.
+        inlineCode = !scriptArg;
+        break;
+      }
+      scriptArg = arg;
+      break;
+    }
+    if (flagsBeforeScript.length > 0) {
+      warnings.push(
+        `Interpreter flags (${flagsBeforeScript.join(" ")}) run before the script and may execute extra code. Read all arguments carefully.`,
+      );
+    }
+    if (!inlineCode && scriptArg) {
+      const resolvedScript = NodePath.resolve(cwd, scriptArg);
+      const preview = readScript(resolvedScript);
+      if (preview) {
+        return { script: preview, isInterpreter: true, warnings };
+      }
+      const unreadable = unreadableScriptWarning(scriptArg, resolvedScript);
+      if (unreadable) warnings.push(unreadable);
+    }
+    return { script: null, isInterpreter: true, warnings };
+  }
+  const script = readScript(unwrapped.program);
+  if (script?.text.startsWith("#!")) {
+    return { script, isInterpreter: false, warnings };
+  }
+  if (!script && unwrapped.argv[0]?.includes("/")) {
+    const st = NodeFS.lstatSync(unwrapped.program, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) {
+      warnings.push(`Script ${unwrapped.argv[0]} is a symbolic link and could not be previewed.`);
+    } else if (st?.isFile() && st.size > MAX_SCRIPT_BYTES) {
+      try {
+        const fd = NodeFS.openSync(unwrapped.program, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW);
+        try {
+          const head = Buffer.allocUnsafe(2);
+          if (NodeFS.readSync(fd, head, 0, 2, 0) === 2 && head.toString("ascii") === "#!") {
+            warnings.push(`Script ${unwrapped.argv[0]} is larger than 256 KB and could not be previewed.`);
+          }
+        } finally {
+          NodeFS.closeSync(fd);
+        }
+      } catch {}
+    }
+  }
+  return { script: null, isInterpreter: false, warnings };
+}
+
 /** The script behind a command: its program, or the first file it hands to an interpreter. */
 function scriptOf(program: string, argv: ReadonlyArray<string>, cwd: string): ScriptPreview | null {
-  const name = NodePath.basename(program);
-  if (INTERPRETER.test(name)) {
-    // With these the code is an argument, which the card shows in full.
-    const code = /sh$|^python/u.test(name) ? /^-[a-zA-Z]*c$/u : /^(?:-[a-zA-Z]*[eErp]|--eval.*|--print.*)$/u;
-    const file = argv.slice(1).find((arg) => !arg.startsWith("-"));
-    return file && !argv.some((arg) => code.test(arg)) ? readScript(NodePath.resolve(cwd, file)) : null;
-  }
-  const script = readScript(program);
-  return script?.text.startsWith("#!") ? script : null;
+  return inspectCommandScript(program, argv, cwd).script;
 }
 
 /** Checks what the agent asked for. Throws with a text that tells it what to change. */
@@ -212,11 +361,42 @@ function secretWarnings(command: SecretCommand): ReadonlyArray<string> {
   if (command.delivery === "sudo") warnings.push("Runs as root.");
   else warnings.push(`${NodePath.basename(command.program)} can read what you type, and so can anything it starts.`);
   if (command.delivery === "env") warnings.push("Your other programs can see its environment while it runs.");
-  if (INTERPRETER.test(NodePath.basename(command.program)) && !command.script) {
+  const inspected = inspectCommandScript(command.program, command.argv, command.cwd);
+  for (const w of inspected.warnings) warnings.push(w);
+  if (inspected.isInterpreter && !command.script) {
     warnings.push("Runs code from its arguments. Read them to the end.");
   }
   if (command.script?.truncated) warnings.push("The script is longer than what is shown.");
   return warnings;
+}
+
+/** Replaces `needle` inside `text` even when line breaks (`\n` / `\r\n`) wrap it across lines. */
+function replaceWrapped(text: string, needle: string, replacement: string): string {
+  if (!text.includes("\n") || needle.length < 40) return text;
+  const probeA = needle.slice(0, 16);
+  const probeB = needle.slice(16, 32);
+  if (!text.includes(probeA) && !text.includes(probeB)) return text;
+  const map: Array<number> = [];
+  let stripped = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x0a || ch === 0x0d) continue;
+    map.push(i);
+    stripped += text[i]!;
+  }
+  let out = "";
+  let origCursor = 0;
+  let searchFrom = 0;
+  for (;;) {
+    const idx = stripped.indexOf(needle, searchFrom);
+    if (idx === -1) break;
+    const origStart = map[idx]!;
+    const origEnd = map[idx + needle.length - 1]! + 1;
+    out += text.slice(origCursor, origStart) + replacement;
+    origCursor = origEnd;
+    searchFrom = idx + needle.length;
+  }
+  return origCursor === 0 ? text : out + text.slice(origCursor);
 }
 
 /** Blanks a secret out of `output`, also where it was encoded on the way. */
@@ -224,23 +404,53 @@ export function redactSecret(output: string, secret: Buffer): string {
   const plain = secret.toString("utf8");
   if (plain === "") return output;
   const forms = new Set([plain]);
+  const wrappedForms = new Set<string>();
   if (plain.length >= 4) {
-    forms.add(encodeURIComponent(plain));
+    const urlUpper = encodeURIComponent(plain);
+    const urlLower = urlUpper.replace(/%[0-9A-F]{2}/gu, (m) => m.toLowerCase());
+    forms.add(urlUpper);
+    forms.add(urlLower);
+    forms.add(urlUpper.replaceAll("%20", "+"));
+    forms.add(urlLower.replaceAll("%20", "+"));
     forms.add(JSON.stringify(plain).slice(1, -1));
-    forms.add(secret.toString("hex"));
+    const hex = secret.toString("hex");
+    forms.add(hex);
+    forms.add(hex.toUpperCase());
+    const fullB64 = secret.toString("base64");
+    const fullB64NoPad = fullB64.replace(/=+$/u, "");
+    for (const candidate of [fullB64, fullB64NoPad]) {
+      const urlSafe = candidate.replaceAll("+", "-").replaceAll("/", "_");
+      forms.add(candidate);
+      forms.add(urlSafe);
+      if (secret.length >= 57) {
+        wrappedForms.add(candidate);
+        wrappedForms.add(urlSafe);
+      }
+    }
     // Inside a longer text, base64 depends on where the secret starts. Its middle part does not vary.
     for (const offset of [0, 1, 2]) {
       const encoded = Buffer.concat([Buffer.alloc(offset), secret]).toString("base64").replace(/=+$/u, "");
       const steady = encoded.slice(offset === 0 ? 0 : offset + 1, (offset + secret.length) % 3 === 0 ? undefined : -1);
       if (steady.length >= 4) {
+        const urlSafe = steady.replaceAll("+", "-").replaceAll("/", "_");
         forms.add(steady);
-        forms.add(steady.replaceAll("+", "-").replaceAll("/", "_"));
+        forms.add(urlSafe);
+        if (secret.length >= 57) {
+          wrappedForms.add(steady);
+          wrappedForms.add(urlSafe);
+        }
       }
     }
   }
-  return [...forms]
+  let redacted = [...forms]
     .sort((a, b) => b.length - a.length)
     .reduce((text, form) => text.replaceAll(form, "[secret]"), output);
+  if (wrappedForms.size > 0 && redacted.includes("\n")) {
+    for (const form of [...wrappedForms].sort((a, b) => b.length - a.length)) {
+      redacted = replaceWrapped(redacted, form, "[secret]");
+    }
+  }
+  return redacted;
 }
 
 export interface SecretRunResult {
@@ -253,25 +463,31 @@ export interface SecretRunResult {
 
 /** One-time passwords for our own `sudo -A`, by ticket. */
 export class SecretTickets {
-  readonly #open = new Map<string, Buffer>();
+  readonly #tickets = new Map<string, { secret: Buffer | null }>();
   readonly #askedAgain = new Set<string>();
 
   issue(secret: Buffer): string {
     const ticket = NodeCrypto.randomBytes(24).toString("hex");
-    this.#open.set(ticket, secret);
+    this.#tickets.set(ticket, { secret });
     return ticket;
   }
 
   /** Each ticket works once, so sudo cannot try a wrong password again and again. */
   redeem(ticket: string): Buffer | null {
-    const secret = this.#open.get(ticket) ?? null;
-    if (!this.#open.delete(ticket)) this.#askedAgain.add(ticket);
+    const entry = this.#tickets.get(ticket);
+    if (!entry) return null;
+    if (entry.secret === null) {
+      this.#askedAgain.add(ticket);
+      return null;
+    }
+    const secret = entry.secret;
+    entry.secret = null;
     return secret;
   }
 
   /** Ends a ticket. True if sudo came back for another try, so the password was wrong. */
   revoke(ticket: string): boolean {
-    this.#open.delete(ticket);
+    this.#tickets.delete(ticket);
     return this.#askedAgain.delete(ticket);
   }
 }
@@ -324,30 +540,61 @@ function run(
   secret: Buffer,
   signal?: AbortSignal,
 ): Promise<SecretRunResult> {
+  if (signal?.aborted) {
+    return Promise.resolve({ output: "", exitCode: null, ending: "stopped" });
+  }
   return new Promise((resolve, reject) => {
     // Without a terminal no program can ask past us, and its own group lets us stop its children.
     const child = spawn(file, args, { cwd: command.cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
     const chunks: Array<Buffer> = [];
+    // Keep a bounded overlap past MAX_OUTPUT_BYTES so a secret straddling the 1 MB cut is redacted before trimming.
+    const overlap = Math.min(256 * 1024, Math.max(secret.length * 6 + 64, 256));
+    const maxKept = MAX_OUTPUT_BYTES + overlap;
     let size = 0;
+    let keptBytes = 0;
     let dropped = false;
     let ending: SecretRunResult["ending"] = "exited";
+    let settled = false;
+    let stopped = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let giveUpTimer: ReturnType<typeof setTimeout> | null = null;
+    let stdinPayload: Buffer | null = null;
+    const wipeStdin = () => {
+      if (!stdinPayload) return;
+      stdinPayload.fill(0);
+      stdinPayload = null;
+    };
     const collect = (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_OUTPUT_BYTES) dropped = true;
-      else chunks.push(chunk);
+      if (keptBytes >= maxKept) return;
+      const room = maxKept - keptBytes;
+      const slice = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      chunks.push(slice);
+      keptBytes += slice.length;
     };
     const stop = (why: SecretRunResult["ending"]) => {
+      if (settled || stopped) return;
+      stopped = true;
       ending = why;
       const kill = (name: NodeJS.Signals) => {
+        if (settled || !child.pid) return;
         try {
-          process.kill(-child.pid!, name);
+          process.kill(-child.pid, name);
         } catch {}
       };
       kill("SIGTERM");
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        if (settled) return;
         kill("SIGKILL");
-        setTimeout(giveUp, 1_000).unref();
-      }, 3_000).unref();
+        giveUpTimer = setTimeout(() => {
+          giveUpTimer = null;
+          giveUp();
+        }, 1_000);
+        giveUpTimer.unref();
+      }, 3_000);
+      killTimer.unref();
     };
     const timer = setTimeout(() => stop("timed out"), command.timeoutMs);
     const onAbort = () => stop("stopped");
@@ -355,20 +602,33 @@ function run(
     if (signal?.aborted) onAbort();
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
-    child.stdin.on("error", () => {});
-    child.stdin.end(command.delivery === "stdin" ? Buffer.concat([secret, Buffer.from("\n")]) : undefined);
-    let settled = false;
+    child.stdin.on("error", wipeStdin);
+    child.stdin.on("close", wipeStdin);
+    if (command.delivery === "stdin") {
+      stdinPayload = Buffer.concat([secret, Buffer.from("\n")]);
+      child.stdin.end(stdinPayload, wipeStdin);
+    } else {
+      child.stdin.end();
+    }
     const settle = (done: () => void) => {
       // The caller wipes the secret afterwards, so a later end could not be redacted any more.
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (giveUpTimer) clearTimeout(giveUpTimer);
+      killTimer = null;
+      giveUpTimer = null;
+      wipeStdin();
       signal?.removeEventListener("abort", onAbort);
       done();
     };
     const finish = (exitCode: number | null, note = "") =>
       settle(() => {
-        const output = redactSecret(Buffer.concat(chunks).toString("utf8"), secret);
+        let output = redactSecret(Buffer.concat(chunks).toString("utf8"), secret);
+        if (dropped) {
+          output = output.slice(0, Math.max(0, output.length - overlap));
+        }
         resolve({ output: `${output}${dropped ? "\n[output cut at 1 MB]" : ""}${note}`, exitCode, ending });
       });
     // We may not signal what sudo runs as root, nor find what left the group. The agent must not wait for it.
@@ -473,6 +733,7 @@ export function startPolkitAgent(
   ask: (prompt: { readonly label: string; readonly message: string; readonly again: boolean }) => Promise<Buffer | null>,
   signal: AbortSignal,
 ): Promise<void> {
+  if (signal.aborted) return Promise.reject(new Error("polkit authentication was cancelled."));
   if (NodeFS.statSync(`/proc/${pid}`).uid !== process.getuid?.()) throw new Error("That process is not yours.");
   const script = findProgram("script", "/", SYSTEM_PATH);
   const agent = findProgram("pkttyagent", "/", SYSTEM_PATH);
@@ -490,15 +751,31 @@ export function startPolkitAgent(
     let message = "";
     let ready = false;
     let asked = 0;
+    let closed = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
     // Ctrl+C makes the agent leave by itself, so polkit hears at once that nobody will answer.
     const stop = () => {
+      if (closed) return;
       child.stdin.end("\u0003");
-      setTimeout(() => child.kill("SIGKILL"), 1_000).unref();
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          if (!closed) child.kill("SIGKILL");
+        }, 1_000);
+        killTimer.unref();
+      }
     };
     signal.addEventListener("abort", stop, { once: true });
     child.stdin.on("error", () => {});
-    child.on("error", reject);
+    child.on("error", (err) => {
+      closed = true;
+      if (killTimer) clearTimeout(killTimer);
+      signal.removeEventListener("abort", stop);
+      reject(err);
+    });
     child.on("close", () => {
+      closed = true;
+      if (killTimer) clearTimeout(killTimer);
       signal.removeEventListener("abort", stop);
       reject(new Error("polkit did not accept eixo as the one to ask."));
     });
@@ -523,7 +800,26 @@ export function startPolkitAgent(
       seen = "";
       void ask({ label: prompt.replace(/: ?$/u, "").trim(), message, again: asked++ > 0 }).then((secret) => {
         if (!secret) return stop();
-        child.stdin.write(Buffer.concat([secret, Buffer.from("\n")]), () => secret.fill(0));
+        const payload = Buffer.concat([secret, Buffer.from("\n")]);
+        let wiped = false;
+        const wipe = () => {
+          if (wiped) return;
+          wiped = true;
+          payload.fill(0);
+          secret.fill(0);
+        };
+        if (closed || child.stdin.destroyed || !child.stdin.writable) {
+          wipe();
+          return stop();
+        }
+        child.stdin.once("error", wipe);
+        child.stdin.once("close", wipe);
+        try {
+          child.stdin.write(payload, wipe);
+        } catch {
+          wipe();
+          stop();
+        }
       }, stop);
     });
   });
@@ -535,29 +831,69 @@ export async function askSecretHook(
   request: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Buffer | "declined" | null> {
+  if (signal?.aborted) return null;
   return new Promise((resolve) => {
     const child = spawn("/bin/sh", ["-c", hook.command], { detached: true, stdio: ["pipe", "pipe", "ignore"] });
     const chunks: Array<Buffer> = [];
+    let totalBytes = 0;
+    let overflow = false;
+    let done = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
     const stop = () => {
+      if (done || !child.pid) return;
       try {
-        process.kill(-child.pid!, "SIGTERM");
+        process.kill(-child.pid, "SIGTERM");
       } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          if (done || !child.pid) return;
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {}
+        }, 1_000);
+        killTimer.unref();
+      }
     };
     const timer = setTimeout(stop, hook.timeoutMs);
+    timer.unref();
+    const finish = (result: Buffer | "declined" | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      killTimer = null;
+      signal?.removeEventListener("abort", stop);
+      for (const chunk of chunks) chunk.fill(0);
+      chunks.length = 0;
+      resolve(result);
+    };
     signal?.addEventListener("abort", stop, { once: true });
     child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify(request));
-    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.on("error", () => resolve(null));
+    child.stdout.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_SECRET_HOOK_BYTES) {
+        overflow = true;
+        chunk.fill(0);
+        stop();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on("error", () => finish(null));
     child.on("close", (code) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", stop);
       const output = Buffer.concat(chunks);
       for (const chunk of chunks) chunk.fill(0);
-      const secret = output.at(-1) === 0x0a ? output.subarray(0, -1) : output;
+      chunks.length = 0;
+      const slice = output.at(-1) === 0x0a ? output.subarray(0, -1) : output;
+      let result: Buffer | "declined" | null;
       // Dialogs such as zenity and kdialog leave with 1 when the user cancels.
-      if (code === 1) resolve("declined");
-      else resolve(code === 0 && secret.length > 0 ? secret : null);
+      if (overflow) result = null;
+      else if (code === 1) result = "declined";
+      else result = code === 0 && slice.length > 0 ? Buffer.from(slice) : null;
+      output.fill(0);
+      finish(result);
     });
   });
 }

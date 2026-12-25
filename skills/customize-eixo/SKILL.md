@@ -26,8 +26,13 @@ Everything is in files under `~/.config/eixo/` (macOS: `~/Library/Application Su
 4. Tell the user what changed, in one or two sentences. They already see it.
 
 Do not touch these unless the user asks for exactly that: `default_permission_mode`, `permission_bypass_all`,
-`bypass_safety_prompts`, `secret_hook`, `secret_hook_timeout_secs`. They decide what agents may do. Changed in the
-file, they only apply after eixo is restarted; the user can change them at once in `/settings`.
+`bypass_safety_prompts`, `mode_switch_debounce_ms`, `request_card_click_guard_ms`, `secret_hook`,
+`secret_hook_timeout_secs`, `open_hook`, `open_hook_timeout_ms`, `open_fallback`, `background_task_hook`,
+`background_task_hook_auto`, `subagent_hook`, `subagent_hook_auto`, `team_worker_tools`,
+`team_worker_skills`, `team_worker_mcp`, `auto_dedup_skills`, `plugins`, or `run` commands in `bar` /
+`composer_corner`. They decide what agents may do or run. Changed in the file (or new/edited `.lua`
+plugins on disk), they only apply after eixo is restarted; the user can toggle plugins and change
+settings at once in `/settings`.
 
 ## The bottom bar
 

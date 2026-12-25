@@ -132,7 +132,8 @@ pub struct HotReloadSnapshot {
     pub cwd: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    /// Legacy read-only field for snapshots written by older builds; never serialized to disk.
+    #[serde(default, skip_serializing)]
     pub osc7577_token: Option<String>,
     #[serde(default)]
     pub turns: Vec<TurnState>,
@@ -183,6 +184,8 @@ pub struct HotReloadSnapshot {
     #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default)]
+    pub token_details: crate::state::app::TokenUsageDetails,
+    #[serde(default)]
     pub auto_compact_threshold: Option<u64>,
     #[serde(default)]
     pub bg_compaction: crate::state::app::BackgroundCompactionState,
@@ -211,7 +214,7 @@ fn default_paste_id() -> u32 {
 }
 
 impl HotReloadSnapshot {
-    pub fn capture(app: &AppState, osc7577_token: Option<String>, reason: String) -> Self {
+    pub fn capture(app: &AppState, _osc7577_token: Option<String>, reason: String) -> Self {
         Self {
             version: SNAPSHOT_VERSION,
             session_id: app.session_id.clone(),
@@ -230,7 +233,7 @@ impl HotReloadSnapshot {
             acp_agent_id: app.acp_agent_id.clone(),
             cwd: app.cwd.clone(),
             title: app.title.clone(),
-            osc7577_token,
+            osc7577_token: None,
             turns: app.turns.clone(),
             hidden_earlier_turns: app.hidden_earlier_turns,
             todos: app.todos.clone(),
@@ -255,6 +258,7 @@ impl HotReloadSnapshot {
             queued_prompts: app.queued_prompts.clone(),
             used_tokens: app.used_tokens,
             context_window: app.context_window,
+            token_details: app.token_details.clone(),
             auto_compact_threshold: app.auto_compact_threshold,
             bg_compaction: app.bg_compaction,
             compaction_mode: app.compaction_mode.clone(),
@@ -307,7 +311,7 @@ impl HotReloadSnapshot {
         app.active_bg_hooks = self.active_bg_hooks.iter().cloned().collect();
         app.global_collapsed = self.global_collapsed;
         app.expanded_tools = self.expanded_tools.iter().cloned().collect();
-        app.focused_turn = self.focused_turn;
+        app.focused_turn = self.focused_turn.filter(|&i| i < app.turns.len());
         app.scroll_offset = self.scroll_offset;
         app.follow_tail = self.follow_tail;
         app.composer_text = self.composer_text.clone();
@@ -322,6 +326,7 @@ impl HotReloadSnapshot {
         app.queued_prompts = self.queued_prompts.clone();
         app.used_tokens = self.used_tokens;
         app.context_window = self.context_window;
+        app.token_details = self.token_details.clone();
         app.auto_compact_threshold = self.auto_compact_threshold;
         app.bg_compaction = self.bg_compaction;
         app.compaction_mode = self.compaction_mode.clone();
@@ -389,12 +394,40 @@ pub fn take_snapshot(path: &Path) -> Result<HotReloadSnapshot, SnapshotError> {
     })
 }
 
+/// Removes orphaned `hot-reload-*.json` / `.hot-reload-*.tmp` files left behind by crashed reloads.
+pub fn sweep_stale_snapshots() {
+    let dir = default_data_dir().join("tmp");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(3600))
+        .unwrap_or(UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_reload = (name.starts_with("hot-reload-") && name.ends_with(".json"))
+            || (name.starts_with(".hot-reload-") && name.ends_with(".tmp"));
+        if !is_reload {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|mtime| mtime < cutoff);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn exec_self(
     exe_path: &Path,
     snapshot_path: &Path,
     socket_arg: Option<&str>,
     no_hot_reload: bool,
+    osc7577_token: Option<&str>,
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
 
@@ -407,6 +440,9 @@ pub fn exec_self(
             cmd.arg("--no-hot-reload");
         }
         cmd.env(RELOAD_STATE_ENV, snapshot_path);
+        if let Some(token) = osc7577_token {
+            cmd.env("OSC7577_TOKEN", token);
+        }
         let err = cmd.exec();
         if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 9 {
             std::thread::sleep(Duration::from_millis(80));
@@ -708,13 +744,18 @@ mod tests {
         );
         let path = save_snapshot(&snap).expect("save snapshot");
         assert!(path.is_file());
+        let raw_on_disk = fs::read_to_string(&path).expect("read snapshot");
+        assert!(
+            !raw_on_disk.contains("secret-osc-token"),
+            "OSC7577_TOKEN must never be persisted to disk in hot-reload snapshots"
+        );
 
         let loaded = take_snapshot(&path).expect("take snapshot");
         assert!(
             !path.exists(),
             "snapshot file must be deleted immediately on take"
         );
-        assert_eq!(loaded.osc7577_token.as_deref(), Some("secret-osc-token"));
+        assert_eq!(loaded.osc7577_token, None);
         assert_eq!(loaded.reason, "binary updated");
 
         let mut restored = AppState::new("/tmp/proj".into(), "codex".into(), "codex".into());
