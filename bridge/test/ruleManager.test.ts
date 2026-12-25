@@ -10,12 +10,12 @@ import {
   type RuleSession,
   codexRuleEntries,
   parseRuleFile,
-  piRulesLaunch,
+  piRulesArgs,
   ruleChannel,
   rulesMaxBytes,
 } from "../src/ruleManager.ts";
 
-const BUILT_IN = ["show_media", "agent_spawning", "customize_eixo"];
+const BUILT_IN = ["show_media", "agent_spawning"];
 const LIMIT = 4_000;
 
 function setup(t: TestContext) {
@@ -34,7 +34,6 @@ const session = (over: Partial<RuleSession> = {}): RuleSession => ({
   driver: "claudeAgent",
   kind: "interactive",
   mediaEnabled: true,
-  customizeSkill: () => ({ path: "/opt/eixo/SKILL.md" }),
   ...over,
 });
 
@@ -119,7 +118,7 @@ test("each kind of session gets the rules made for it", (t) => {
   assert.deepEqual(got({ kind: "executors" }), ["both"]);
   assert.deepEqual(got({ kind: "print" }), ["print"]);
   assert.deepEqual(got({ driver: "codex", kind: "executors" }), ["both", "codex"]);
-  assert.deepEqual(got({ mediaEnabled: false, customizeSkill: () => ({ reason: "off" }) }), ["agent_spawning", "both"]);
+  assert.deepEqual(got({ mediaEnabled: false }), ["agent_spawning", "both"]);
   const { rules: listed } = rules.list(session({ kind: "executors" }), null);
   assert.deepEqual(
     listed.filter((r) => !r.builtIn).map((r) => [r.id, r.state]),
@@ -141,7 +140,7 @@ test("the block, in order, with the built-in texts of docs/rules.md", (t) => {
   const doc = NodeFS.readFileSync(NodePath.resolve(import.meta.dirname, "../../docs/rules.md"), "utf8");
   const quoted = doc.split("\n").filter((line) => line.startsWith("> ")).map((line) => line.slice(2));
   const texts = taken.applied.filter((r) => r.builtIn).flatMap((r) => r.text.split("\n"));
-  assert.deepEqual(texts.map((line) => line.replace("/opt/eixo/SKILL.md", "<path of the skill>")), quoted);
+  assert.deepEqual(texts, quoted);
 });
 
 test("without rules there is no block", (t) => {
@@ -186,7 +185,7 @@ test("on and off is in rules.json, and what else is there stays", (t) => {
   assert.deepEqual(saved(), { seen, off: ["broken", "mine", "show_media"] });
   assert.deepEqual([row("mine")!.enabled, row("mine")!.state, row("broken")!.state], [false, "off", "off"]);
   assert.deepEqual(rules.take(session()).skipped, [], "what the user switched off is not reported");
-  assert.deepEqual(ids(rules.take(session()).applied), ["agent_spawning", "customize_eixo"]);
+  assert.deepEqual(ids(rules.take(session()).applied), ["agent_spawning"]);
 
   write("show_media.md", "Mine instead.");
   const both = rules.list(session(), null).rules.filter((r) => r.id === "show_media");
@@ -286,13 +285,13 @@ test("entries for Codex: whole rules together, long ones cut at line breaks, all
 test("Pi gets the block as a file, also from a folder with spaces and quotes", (t) => {
   const { dir } = setup(t);
   const folder = NodePath.join(dir, 'a "b" $c');
-  const launch = piRulesLaunch(folder, "block");
-  const parsed = resolvePiLaunchArgs(launch.args);
+  const args = piRulesArgs(folder, "block");
+  const parsed = resolvePiLaunchArgs(args);
   assert.ok(parsed.ok);
   const [option, file, ...more] = parsed.args;
   assert.deepEqual([option, more], ["--append-system-prompt", []]);
   assert.equal(NodeFS.readFileSync(file!, "utf8"), "block");
   assert.equal(NodePath.dirname(file!), folder);
-  assert.equal(piRulesLaunch(folder, "block").args, launch.args);
-  assert.notEqual(piRulesLaunch(folder, "other").args, launch.args);
+  assert.equal(piRulesArgs(folder, "block"), args);
+  assert.notEqual(piRulesArgs(folder, "other"), args);
 });

@@ -126,7 +126,7 @@ export function runningChecks(s) {
       });
       await s.check("context_without_user", async () => {
         const { nativeThreadId } = await interrupted();
-        return checkBareContext(s, sessionId, nativeThreadId, text, ["agent_spawning", "customize_eixo"]);
+        return checkBareContext(s, sessionId, nativeThreadId, text, ["agent_spawning"]);
       });
     } finally {
       await s.closeSession(sessionId);

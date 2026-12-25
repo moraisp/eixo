@@ -158,7 +158,8 @@ What eixo adds to a context, measured in the first turn:
 
 | | Codex | Claude | Antigravity |
 | --- | ---: | ---: | ---: |
-| The three built-in rules, once per session | 414 | 615 | about 403 |
+| The two built-in rules, once per session | about 360 | 523 | about 350 |
+| The description of the skill `customize-eixo` | about 130 | 161 | about 130 |
 
 - They are in the system prompt or developer context, so they are cached and survive a compaction.
 - `show_media` has a description of 980 bytes and is offered only if the terminal shows images. `-p` gets none of this.
@@ -227,3 +228,4 @@ Requests are turns plus tool calls, so an estimate.
 | 2026-12-24 | Harness starts while the prompt is typed | First text of Codex and Antigravity more than 1 s sooner |
 | 2026-12-24 | Text waits one frame, not 40 ms | From harness to terminal 41 → 17 ms |
 | 2026-12-25 | Pre-release security, stability, compaction & media hardening | No regressions: idle frame 0.34 → 0.33 ms, streaming 0.43 → 0.40 ms, daemon start 340 ms / 205 MB, 48 MB log tail 2.1 → 1.61 ms |
+| 2026-12-25 | Harnesses get the skill `customize-eixo` themselves, in place of a rule that names it | About 70 tokens more per session (Claude: 161 for 92) |

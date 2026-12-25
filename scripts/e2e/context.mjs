@@ -3,9 +3,6 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { REPO_ROOT } from "./rpc.mjs";
-
-const CUSTOMIZE_SKILL_PATH = NodePath.join(REPO_ROOT, "skills", "customize-eixo", "SKILL.md");
 const OWN_TOOLS = ["show_media", "run_with_secret", "ask_user"];
 
 const FORBIDDEN_CONTEXT_MARKERS = [
@@ -102,13 +99,12 @@ export async function checkInteractiveContext(s, sessionId, nativeThreadId, text
   for (const tool of tools) if (tool.bytes >= 1500) throw new Error(`The schema of ${tool.name} has ${tool.bytes} B`);
   texts.forEach((text, i) => expectVerbatim(ctx, i, text));
 
-  const builtIn = ["show_media", "agent_spawning", "customize_eixo"];
+  const builtIn = ["show_media", "agent_spawning"];
   if (JSON.stringify(ctx.rules?.applied) !== JSON.stringify(builtIn) || ctx.rules.skipped.length > 0) {
     throw new Error(`Other rules than the built-in ones: ${JSON.stringify(ctx.rules)}`);
   }
   const { rules } = await s.client.call("rules.list", { sessionId });
   const ruleText = rules.filter((rule) => rule.inSession).map((rule) => rule.text).join("\n");
-  if (countOccurrences(ruleText, CUSTOMIZE_SKILL_PATH) !== 1) throw new Error(`The rules do not name ${CUSTOMIZE_SKILL_PATH} once`);
   noMarkers(ruleText, "The rules");
 
   const notes = [

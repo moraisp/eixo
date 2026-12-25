@@ -97,10 +97,6 @@ in front of the first prompt. A test compares these texts with `ruleManager.ts`.
 > Launch interactive teammates with `eixo [--cursor|--claude|--codex|--agy|--pi|--opencode] [-m <model>] [--low|--medium|--high|--xhigh|--max] "<brief>"` (never `-p`, which runs one-shot headless print mode).
 > This does not apply to subagents: start those with your own built-in subagent tool. If you have a `delegate` tool, use that instead of both.
 
-**`customize_eixo`**, if the skill is not switched off:
-
-> When the user wants to change eixo itself (bottom bar, colors, shortcuts, plugins, own commands), first read `<path of the skill>`.
-
 `agent_spawning` stays while a team is on, as the rules of a session do not change. Its text tells the agent to use
 `delegate` if there is one.
 

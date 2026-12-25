@@ -98,13 +98,28 @@ them too. A plugin gets them from `eixo.session()`.
 
 ## How the agent knows
 
-`skills/customize-eixo/SKILL.md` teaches it. Every harness looks for skills somewhere else, and we do
-not want to write into the user's skill folders, so the built-in rule `customize_eixo` names the file
-([rules.md](rules.md)). It costs about 60 tokens, and can be switched off in `/rules`. `/skills` lists it,
-and `/skill:customize-eixo` runs it.
+`skills/customize-eixo/SKILL.md` teaches it. A harness gets it like any other skill: it knows the
+description, and reads the rest when the user asks for something of the kind. Outside of eixo the skill
+would only be in the way ("change my status line" means something else there), so nothing is written
+into the user's own folders. Each harness gets it in a way of its own (`bridge/src/customizeSkill.ts`):
+
+| Harness | How it gets the skill |
+| --- | --- |
+| Claude Code | as a plugin of the session, `--plugin-dir` |
+| Codex | `skills/extraRoots/set`, for the app-server that all sessions share |
+| Antigravity | as a plugin in the profile that eixo keeps for it |
+| Pi | `--skill` |
+| OpenCode | `OPENCODE_CONFIG_DIR`, a config folder on top of the user's. It goes without if the user has set that variable |
+| Cursor | its SDK has no option and reads fixed folders only, so inside eixo's worker `~/.cursor/skills` lists as if the skill were in it. That holds while eixo is somewhere in the home folder: the SDK drops skills from elsewhere |
+
+OpenCode also has `skills.paths`, but what we pass there would replace the paths of the user.
+
+Where sessions get it one by one (Claude and Pi), `eixo -p` and executors go without, which saves them the
+description. `/skills` lists it and switches it off, for Antigravity and OpenCode from the next start of the
+daemon.
 
 `eixo customize check` tells the agent whether what it wrote is right, and shows the bar as text. It
 starts the plugins, but does not carry out the `Effect`s they want, and runs no commands of the bar.
-`eixo customize list` prints every item, color role and shortcut target from the tables in the code,
-so the skill does not have to repeat them and go stale. The examples in the skill are run by the tests in
+`eixo customize list` prints every item, color role, shortcut target and setting from the tables in the
+code, so the skill does not have to repeat them and go stale. The examples in the skill are run by the tests in
 `src/customize.rs`, which also fail if `plugins.md` leaves out a function or a field of the session.

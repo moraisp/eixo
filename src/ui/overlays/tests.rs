@@ -2717,11 +2717,10 @@ fn rules_app(rules: Vec<Value>) -> AppState {
 #[test]
 fn rules_say_where_to_put_the_first_file() {
     let built_in = json!({ "builtIn": true, "path": null });
-    let skill =
-        json!({ "builtIn": true, "path": null, "reason": "The skill is switched off here." });
+    let media = json!({ "builtIn": true, "path": null, "reason": "Media is switched off here." });
     let mut app = rules_app(vec![
-        rule("show_media", "on", built_in),
-        rule("customize_eixo", "unavailable", skill),
+        rule("agent_spawning", "on", built_in),
+        rule("show_media", "unavailable", media),
     ]);
     app.overlay_selected = 1;
     for (width, height) in [(160, 50), (40, 24)] {
@@ -2729,11 +2728,11 @@ fn rules_say_where_to_put_the_first_file() {
         for text in [
             "Antigravity · system prompt",
             "1.3 / 12.0 KB",
-            "☑  show_media",
+            "☑  agent_spawning",
             "built-in",
-            "customize_eixo",
+            "show_media",
             // In the row, or in the line below if the row has no room for it.
-            "The skill is switched off here ",
+            "Media is switched off here ",
             "/etc/eixo/rules",
         ] {
             assert!(screen.contains(text), "{text} at {width}:\n{screen}");

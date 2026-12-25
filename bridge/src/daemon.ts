@@ -1,6 +1,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -64,12 +65,14 @@ async function runFastPathIfRequested(): Promise<boolean> {
     return true;
   }
   if (command === "__cursor-sdk-worker") {
-    const [{ installCursorHook }, { secretEnvironment }] = await Promise.all([
+    const [{ installCursorHook }, { customizeSkillDir, installCursorSkill }, { secretEnvironment }] = await Promise.all([
       import("./permissionHook.ts"),
+      import("./customizeSkill.ts"),
       import("./secrets.ts"),
     ]);
     const paths = resolveTuiPaths();
     installCursorHook(paths.socketPath);
+    installCursorSkill(customizeSkillDir(paths, NodeOS.homedir()));
     Object.assign(process.env, secretEnvironment(paths.runtimeDir, process.env.PATH ?? ""));
     const [NodeServices, { runCursorSdkWorker }] = await Promise.all([
       import("@effect/platform-node/NodeServices"),

@@ -179,14 +179,15 @@ when the harness compacts it. `/compact` does it now.
 ## Make it yours
 
 `/settings` changes the bottom bar, colors, shortcuts, plugins and everything else. The same is in plain files in
-`~/.config/eixo/` (macOS: `~/Library/Application Support/eixo/`), and changes apply at once.
+`~/.config/eixo/` (macOS: `~/Library/Application Support/eixo/`), and most changes apply at once.
+Plugins, hooks and commands in the bar count from the next start, because agents can write these files, too.
 
 | Bar | Colors |
 | --- | --- |
 | ![The tab Bar of the settings, with the entries of the bottom bar](assets/screenshots/settings-bar.png) | ![The tab Colors of the settings, with a list of color roles](assets/screenshots/settings-colors.png) |
 
 You can also just ask an agent, such as "put a clock into the bar and use light colors". eixo brings a skill that tells it
-how, and `eixo customize check` finds mistakes. This is a changed bar with a light theme:
+how to change any setting, and `eixo customize check` finds mistakes. This is a changed bar with a light theme:
 
 ![A conversation in light colors, with another bar that ends in a clock](assets/screenshots/light.png)
 
@@ -221,7 +222,8 @@ cd bridge && npm run typecheck && npm test
 ```
 
 These tests call no model. The live suite does and costs tokens; [AGENTS.md](AGENTS.md) says how to run it. It also has the
-code map and the rules for changes, for people as much as for agents. Known gaps are in the [backlog](docs/backlog.md).
+code map and the rules for changes, for people as much as for agents. If a newer provider layer breaks something, the skill
+`update-upstream` in `.agents/skills/` tells an agent how to repair it. Known gaps are in the [backlog](docs/backlog.md).
 
 ## Credits
 

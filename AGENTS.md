@@ -12,6 +12,7 @@ How the parts fit together: `docs/architecture.md`.
 - `bridge/src/`: the daemon, a flat folder. Keep it flat: hot reload watches only its top level.
   - `daemon.ts`: socket, clients, reload. `bridge.ts`: sessions and the upstream drivers, the primary seam into `vendor/`. `session.ts`: what the bridge knows about one session. `hostLayer.ts`: the services that the upstream drivers expect.
   - `harnessConfig.ts`: turns unified settings into each harness's own configuration. `ruleManager.ts`: reads the rules and decides which ones a session gets. `handoff.ts`: fits a conversation into a harness that does not have it.
+  - `customizeSkill.ts`: the skill that comes with eixo, and how Antigravity, OpenCode and Cursor get it.
   - `permissionPolicy.ts`: decides every request. `permissionHook.ts`: the hook of Cursor and agy. `secrets.ts`: runs commands that need a password. `credentials.ts`: sign-ins taken over from other apps.
   - `clientTools.ts`: passes tool calls to the client that offered the tools. `leanHarness.ts`: starts Claude with fewer tools. Neither knows what a team is.
   - `mcpEndpoint.ts`: the MCP server that harnesses call. `subagentTracker.ts`, `commandOutput.ts`: what subagents do and commands print. `backgroundTasks.ts`: the list of `/bg`, `agyCommands.ts`: finds and ends the process of a command that Antigravity runs. `usage.ts`: costs and quotas.
@@ -51,7 +52,11 @@ How and why: `docs/customization.md`.
 - **The default is a customization too**: the bar is drawn only from `settings.bar` (`default_bar` in `src/state/bar.rs`). To show something new there, add an item to `BAR_ITEMS` and `Items::draw` (`src/ui/bar.rs`), and never draw past the entries.
 - **No colors outside of roles**: draw with the roles of `Theme`. A new role goes into `THEME_ROLES`, the struct, `role_access!`, `cache_key` and both ways to load a theme (`src/ui/theme.rs`).
 - **Quota code belongs into `plugins/usage.lua`**, nowhere else. If it lacks something, extend the plugin API for all plugins.
-- **Keep the skill in step**: `skills/customize-eixo/plugins.md` describes all of `src/plugins/api.rs` and `view.rs`, and `SKILL.md` the bar, colors and shortcuts. The tests in `src/customize.rs` run their examples. What `eixo customize list` prints comes from the tables in the code, so do not repeat it in the skill.
+- **Keep the skill in step**: `skills/customize-eixo/plugins.md` describes all of `src/plugins/api.rs` and `view.rs`, and `SKILL.md` the bar, colors, shortcuts and settings that are no plain values. The tests in `src/customize.rs` run their examples. What `eixo customize list` prints comes from the tables in the code, so do not repeat it in the skill.
+
+## Skills
+- `skills/` goes to users: harnesses get it in every session that eixo opens. How: `docs/customization.md`.
+- `.agents/skills/` is for work on eixo itself: `update-upstream` moves the provider layer to a newer version.
 
 ## Modals
 Look, building blocks and a recipe: `docs/modals.md`.

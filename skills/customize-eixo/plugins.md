@@ -2,8 +2,8 @@
 
 A plugin is `plugins/<name>.lua`, or `plugins/<name>/init.lua` if it has more files (`require("other")` then loads
 `plugins/<name>/other.lua`). A name has letters, digits, `-` and `_`. One named like a built-in plugin takes its
-place. Saving a `.lua` file starts all plugins anew, with fresh state. What has to last goes into a file of another kind,
-such as `eixo.dir .. "/<name>.json"`: writing that one does not start them again.
+place. A new or changed `.lua` file counts from the next start of eixo. What has to last longer goes into a file, such
+as `eixo.dir .. "/<name>.json"`.
 
 How it works:
 
@@ -16,7 +16,7 @@ How it works:
 - One call into a plugin may take 400 ms, and a plugin may use 64 MB. It may ask for 50 things a second (toasts,
   commands, calls); more are dropped. It may have 200 timers and 200 event handlers, so do not start any in the
   function of a card. An error is shown in a toast; the plugin goes on with the next call. One that takes too long
-  five times within 15 seconds loses its timers and events until a plugin file is saved.
+  five times within 15 seconds loses its timers and events until eixo is started anew.
 - The 400 ms are checked between steps of Lua. One slow step holds up eixo until it is done: a pattern with several
   `.-` or `?` on a long text, or reading a pipe with `io.open`. Leave such work to a command in `eixo.run`.
 
@@ -34,7 +34,7 @@ a plugin does something. A plugin can:
 - run commands of eixo and send prompts (`eixo.slash`), so it can also change the permission mode
 - answer the approvals that an agent waits for, and change its permissions (`eixo.call`)
 
-It starts as soon as its file is saved, in every open eixo and without a question. So whoever can write to the plugins
+It starts with eixo and without a question. So whoever can write to the plugins
 folder can run code as the user, an agent too. eixo never loads plugins from a project. Read a plugin from elsewhere
 before you put it there, and show it to the user.
 

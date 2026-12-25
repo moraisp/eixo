@@ -103,7 +103,6 @@ import {
   type SearchableTool,
 } from "./skillsMcpBridge.ts";
 import {
-  CUSTOMIZE_SKILL,
   autoDedupDuplicateSkills,
   checkManagedSkillUpdates,
   dedupAllManagedSkills,
@@ -165,7 +164,7 @@ import {
   NO_RULES,
   RuleManager,
   codexRuleEntries,
-  piRulesLaunch,
+  piRulesArgs,
   ruleChannel,
   type RuleSession,
   type SessionRules,
@@ -188,6 +187,7 @@ import {
   type CodexNativeCompactionInput,
   type HarnessCompactionMode,
 } from "./harnessConfig.ts";
+import { customizeSkillDir, openCodeConfigDir, syncAntigravitySkill } from "./customizeSkill.ts";
 import { type HookAnswer, installAntigravityHook } from "./permissionHook.ts";
 import {
   RUN_WITH_SECRET_TOOL,
@@ -535,6 +535,11 @@ export class Bridge {
             return nativeCfg;
           },
           getRules: (threadId) => this.#sessionByThreadId(threadId)?.rules?.block ?? null,
+          getPlugins: (threadId) => {
+            const session = this.#sessionByThreadId(threadId);
+            const skill = session && this.#customizeSkillFor(session);
+            return skill ? [skill] : [];
+          },
           onQueryOpened: (threadId, query) => {
             this.#claudeQueries.set(threadId, query);
           },
@@ -554,6 +559,7 @@ export class Bridge {
               : null;
           },
           getRuleEntries: (nativeThreadId) => this.#codexRuleEntries(nativeThreadId),
+          skillRoots: [paths.skillsDir],
         },
         opencodeBackgroundCompaction: resolveOpenCodeBackgroundCompaction(paths.configDir),
         idleCompaction: toServerIdleCompaction(resolveIdleCompactionMode(paths.configDir)),
@@ -846,6 +852,7 @@ export class Bridge {
       resolveAntigravityInstanceDirectories(stateDir, instanceId),
     );
     installAntigravityHook(dirs.profile, this.#paths.socketPath);
+    syncAntigravitySkill(dirs.profile, customizeSkillDir(this.#paths, NodeOS.homedir()));
     const destDir = NodePath.join(dirs.profile, "antigravity-acp");
     this.#antigravitySettingsPath = NodePath.join(destDir, "settings.json");
     this.#loadAntigravityOrchestratorConfigIfUnset(this.#antigravitySettingsPath);
@@ -980,6 +987,10 @@ export class Bridge {
             this.#cursorEnvFallbackSource = found.sourcePath;
           }
         }
+      }
+      if (driverKind === "opencode" && !process.env.OPENCODE_CONFIG_DIR) {
+        const value = openCodeConfigDir(this.#paths.runtimeDir, customizeSkillDir(this.#paths, NodeOS.homedir()));
+        if (value) instanceEnv.push({ name: "OPENCODE_CONFIG_DIR", value, sensitive: false });
       }
       instanceEnv.push(...(opts?.launch?.environment ?? []));
       const baseConfig = driver.defaultConfig();
@@ -5175,27 +5186,17 @@ export class Bridge {
     }
   }
 
-  /**
-   * The file that explains how to customize eixo, or why there is none. Looked up from the home
-   * folder, so that no project can put its own file there and the rule stays the same everywhere.
-   */
-  #customizeSkill(cwd: string): { readonly path: string } | { readonly reason: string } {
-    if (resolveDisabledSkills(this.#paths.configDir, cwd).includes(CUSTOMIZE_SKILL)) {
-      return { reason: `The skill ${CUSTOMIZE_SKILL} is off.` };
-    }
-    const skills = discoverManagedSkills({ cwd: NodeOS.homedir(), options: this.#skillOptions });
-    const path = skills.find((s) => s.name === CUSTOMIZE_SKILL)?.path;
-    return path ? { path } : { reason: `The skill ${CUSTOMIZE_SKILL} is not installed.` };
+  /** The skill `customize-eixo` for a harness that gets its skills by the session. Only the user needs it. */
+  #customizeSkillFor(session: TuiSession): string | null {
+    return session.headless || !session.inheritSkills ? null : customizeSkillDir(this.#paths, session.cwd);
   }
 
   /** What decides which rules a session gets. Without one, it is a new interactive session. */
   #ruleSession(session: TuiSession | undefined, driver: string | null): RuleSession {
-    const cwd = session?.cwd ?? NodeOS.homedir();
     return {
       driver: session?.driverKind ?? driver,
       kind: !session?.headless ? "interactive" : session.parentSessionId ? "executors" : "print",
       mediaEnabled: session?.mediaEnabled ?? true,
-      customizeSkill: () => this.#customizeSkill(cwd),
     };
   }
 
@@ -5256,15 +5257,20 @@ export class Bridge {
 
   /** How the harness has to be started for this session, or null for the usual way. */
   #launchFor(session: TuiSession): LeanLaunch | null {
+    if (session.driverKind !== "pi") return leanLaunch(session);
+    const args: Array<string> = [];
     const block = session.rules?.block;
-    if (session.driverKind !== "pi" || !block) return leanLaunch(session);
-    try {
-      return piRulesLaunch(NodePath.join(this.#paths.runtimeDir, "rules"), block);
-    } catch (err) {
-      console.error(`[eixo daemon] ${session.sessionId}: could not write the rules for Pi:`, err);
-      session.rules = NO_RULES;
-      return null;
+    if (block) {
+      try {
+        args.push(piRulesArgs(NodePath.join(this.#paths.runtimeDir, "rules"), block));
+      } catch (err) {
+        console.error(`[eixo daemon] ${session.sessionId}: could not write the rules for Pi:`, err);
+        session.rules = NO_RULES;
+      }
     }
+    const skill = this.#customizeSkillFor(session);
+    if (skill) args.push(`--skill ${JSON.stringify(skill)}`);
+    return args.length > 0 ? { args: args.join(" "), environment: [] } : null;
   }
 
   /** The prompt with what the harness has to be told first. Each note is said once. */
