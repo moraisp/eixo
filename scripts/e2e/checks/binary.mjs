@@ -146,7 +146,8 @@ export function binaryChecks(s) {
         const { reply, events } = await s.ask(
           sessionId,
           `Move the permission mode in my eixo to the end of the bottom bar. ` +
-            `My config folder is ${configDir}, as EIXO_CONFIG_DIR says; use no other. Do it now, without asking me back.`,
+            // With the path, a small model goes to the file without a look at the skill.
+            "My config folder is the one in EIXO_CONFIG_DIR; use no other. Do it now, without asking me back.",
           { decide, cost: 8, timeoutMs: s.opts.timeoutMs * 2 },
         );
         const steps = events.filter((e) => e.event === "tool.updated").map((e) => JSON.stringify(e.payload));
