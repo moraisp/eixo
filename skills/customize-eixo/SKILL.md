@@ -1,6 +1,6 @@
 ---
 name: customize-eixo
-description: Use, set up and customize eixo, the terminal UI this conversation runs in. For questions about eixo, and whenever the user wants to change its bottom bar or status line, colors, shortcuts, plugins, own /commands, or any setting (modes, models, compaction, teams, images); to write rules for agents; to switch on, off or clean up skills and MCP servers; to connect a terminal multiplexer (tmux, Zellij, Herdr) or other hooks; or to update eixo.
+description: How to customize, set up and use eixo, the terminal UI this conversation runs in. Read it before you change or explain anything about eixo - its bottom bar or status line (show, move or hide the model, mode, branch, context, cost, quota, a clock, the output of a command), colors, shortcuts, plugins, own /commands, any other setting, rules for agents, switching on, off or cleaning up skills and MCP servers, hooks and terminal multiplexers (tmux, Zellij, Herdr), or an update of eixo.
 ---
 
 # eixo

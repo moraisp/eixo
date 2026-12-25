@@ -120,7 +120,8 @@ export function binaryChecks(s) {
     });
   });
 
-  // The skill that comes with eixo. The harness has to take it up by itself.
+  // The skill that comes with eixo. The harness has to take it up by itself, so the wish is one that the
+  // settings file gives no hint for: a small model changes what it finds there without a look at the skill.
   s.lane(["customize_skill"], async (dir) => {
     await s.check("customize_skill", async () => {
       if (!NodeFS.existsSync(TUI_BIN)) skip("target/release/eixo is not built");
@@ -129,8 +130,7 @@ export function binaryChecks(s) {
       const realFile = NodePath.join(REAL_CONFIG_DIR, "settings.json");
       const read = (path) => (NodeFS.existsSync(path) ? NodeFS.readFileSync(path, "utf8") : null);
       const [settingsBefore, realBefore] = [read(settingsFile), read(realFile)];
-      const others = ["{harness} [{model}]", "{folder} {branch}", "{context}"];
-      const settings = { ...JSON.parse(settingsBefore), bar: others, composer_corner: "{mode}" };
+      const settings = { ...JSON.parse(settingsBefore), visible_work_items: 7 };
       NodeFS.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
 
       // It has to ask before it writes, so whatever names the user's real folder is refused. The
@@ -147,9 +147,8 @@ export function binaryChecks(s) {
       try {
         const { reply, events } = await s.ask(
           sessionId,
-          `Move the permission mode in my eixo to the end of the bottom bar. ` +
-            // With the path, a small model goes to the file without a look at the skill.
-            "My config folder is the one in EIXO_CONFIG_DIR; use no other. Do it now, without asking me back.",
+          "In my eixo, let Ctrl+P open the list of models, and take the keys away from the search in the conversation. " +
+            "EIXO_CONFIG_DIR is set, so my settings are not in the usual folder. Do it now, without asking me back.",
           { decide, cost: 8, timeoutMs: s.opts.timeoutMs * 2 },
         );
         const steps = events.filter((e) => e.event === "tool.updated").map((e) => JSON.stringify(e.payload));
@@ -158,23 +157,17 @@ export function binaryChecks(s) {
           throw new Error(`The skill was not read; ${reply.slice(-300)}`);
         }
         const said = `${refused.length > 0 ? `refused: ${refused.join(" | ").slice(0, 200)}; ` : ""}${reply.slice(-300)}`;
-        const { bar, composer_corner: corner } = JSON.parse(read(settingsFile));
-        const textOf = (entry) => (typeof entry === "string" ? entry : (entry?.text ?? ""));
-        if (corner === undefined || textOf(corner).trim() !== "") {
-          throw new Error(`composer_corner is ${JSON.stringify(corner)}, bar ${JSON.stringify(bar)}; ${said}`);
+        const { shortcuts, visible_work_items: kept } = JSON.parse(read(settingsFile));
+        const wanted = { model: "Ctrl+P", find: "" };
+        for (const [target, keys] of Object.entries(wanted)) {
+          if (shortcuts?.[target] !== keys) throw new Error(`shortcuts is ${JSON.stringify(shortcuts)}; ${said}`);
         }
-        const texts = (Array.isArray(bar) ? bar : []).map(textOf);
-        const withMode = texts.flatMap((text, i) => (/\{mode\b/.test(text) ? [i] : []));
-        if (withMode.length !== 1 || withMode[0] !== texts.length - 1) {
-          throw new Error(`The mode is not last in ${JSON.stringify(bar)}; ${said}`);
-        }
-        const lost = others.flatMap((text) => text.match(/\{\w+\}/g)).filter((item) => !texts.join(" ").includes(item));
-        if (lost.length > 0) throw new Error(`${lost.join(", ")} went missing from the bar: ${JSON.stringify(bar)}`);
+        if (kept !== settings.visible_work_items) throw new Error(`Another setting went missing; ${said}`);
         await execFileAsync(TUI_BIN, ["customize", "check"], {
           cwd: dir,
           env: { ...process.env, EIXO_CONFIG_DIR: configDir, EIXO_DATA_DIR: root },
         });
-        return `the bar ends with ${JSON.stringify(texts.at(-1))}`;
+        return `read the skill and set ${JSON.stringify(shortcuts)}`;
       } finally {
         await s.closeSession(sessionId);
         NodeFS.writeFileSync(settingsFile, settingsBefore);

@@ -115,6 +115,7 @@ into the user's own folders. Each harness gets it in a way of its own (`bridge/s
 | Cursor | its SDK has no option and reads fixed folders only, so inside eixo's worker `~/.cursor/skills` lists as if the skill were in it. That holds while eixo is somewhere in the home folder: the SDK drops skills from elsewhere |
 
 OpenCode also has `skills.paths`, but what we pass there would replace the paths of the user.
+Codex may show its model only the names of the skills, without descriptions (0.180 does), so the name has to say enough.
 
 Where sessions get it one by one (Claude and Pi), `eixo -p` and executors go without, which saves them the
 description. `/skills` lists it and switches it off, for Antigravity and OpenCode from the next start of the
