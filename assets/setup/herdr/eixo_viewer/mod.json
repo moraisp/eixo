@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "title": "Eixo Viewer",
+  "overlay": {
+    "kind": "dialog",
+    "width": 0.92,
+    "height": 0.92,
+    "frame": "none"
+  }
+}

@@ -1,0 +1,106 @@
+// Lets Claude's own safety checks, commands in Plan, native compaction/recovery settings and the
+// user's rules work directly on Claude's SDK query runner without modifying `vendor/t3code`.
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import * as ClaudeAdapterSupport from "../../vendor/t3code/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import {
+  mergeClaudeNativeSettings,
+  parseClaudeSettingsObject,
+  type ClaudeNativeSettingsInput,
+} from "./harnessConfig.ts";
+import { surfacedRemovalReason } from "./permissionPolicy.ts";
+
+type QueryOptions = ClaudeAdapterSupport.ClaudeAgentSdkQueryOpenInput["options"];
+type CanUseTool = NonNullable<QueryOptions["canUseTool"]>;
+type Settings = QueryOptions["settings"];
+
+/**
+ * The same settings, with Claude's own reviewer off in Plan. It is on by default, and then commands
+ * that change something run in Plan without the user being asked. Settings may be JSON or a file.
+ */
+export function askInPlan(settings: Settings): Exclude<Settings, string | undefined> {
+  return { ...parseClaudeSettingsObject(settings), useAutoModeDuringPlan: false };
+}
+
+/** The same callback, with nothing in the request that would make upstream answer in the user's place. */
+export function surfaceSafetyPrompts(canUseTool: CanUseTool): CanUseTool {
+  return (toolName, input, options) => {
+    const reason = surfacedRemovalReason(options.decisionReason);
+    // "Always" may allow this tool, but not move Claude to another mode behind the user's back.
+    const suggestions = options.suggestions?.filter((suggestion) => suggestion.type !== "setMode");
+    return canUseTool(toolName, input, {
+      ...options,
+      ...(suggestions ? { suggestions } : {}),
+      // A removal is worth a look every time, so it comes without "for this session".
+      ...(reason === null ? {} : { decisionReason: reason, suppressAlwaysAllowRule: true }),
+    });
+  };
+}
+
+/** The same system prompt with the session's rules at its end. */
+function appendRules(
+  systemPrompt: QueryOptions["systemPrompt"],
+  rules: string | null,
+): QueryOptions["systemPrompt"] {
+  if (!rules || typeof systemPrompt !== "object" || !("type" in systemPrompt) || systemPrompt.type !== "preset") {
+    return systemPrompt;
+  }
+  return { ...systemPrompt, append: [systemPrompt.append, rules].filter(Boolean).join("\n\n") };
+}
+
+export interface ClaudeQueryRunnerHooks {
+  readonly getRules?: (threadId: string) => string | null;
+  readonly getNativeSettings?: (threadId: string) => ClaudeNativeSettingsInput | null;
+  readonly onQueryOpened?: (
+    threadId: string,
+    query: ClaudeAdapterSupport.ClaudeAgentSdkQuerySession,
+  ) => void;
+  readonly onQueryClosed?: (
+    threadId: string,
+    query: ClaudeAdapterSupport.ClaudeAgentSdkQuerySession,
+  ) => void;
+}
+
+export function makeClaudeQueryRunnerLayer(hooks: ClaudeQueryRunnerHooks = {}) {
+  return Layer.effect(
+    ClaudeAdapterSupport.ClaudeAgentSdkQueryRunner,
+    Effect.map(ClaudeAdapterSupport.ClaudeAgentSdkQueryRunner, (runner) =>
+      ClaudeAdapterSupport.ClaudeAgentSdkQueryRunner.of({
+        ...runner,
+        open: (input) => {
+          const { canUseTool, settings } = input.options;
+          const rules = input.untracked ? null : hooks.getRules?.(input.threadId) ?? null;
+          const systemPrompt = appendRules(input.options.systemPrompt, rules);
+          const nativeCfg = input.untracked ? null : hooks.getNativeSettings?.(input.threadId) ?? null;
+          const mergedSettings = nativeCfg
+            ? mergeClaudeNativeSettings(askInPlan(settings), nativeCfg)
+            : askInPlan(settings);
+          return runner
+            .open({
+              ...input,
+              options: {
+                ...input.options,
+                settings: mergedSettings,
+                ...(systemPrompt === undefined ? {} : { systemPrompt }),
+                ...(canUseTool === undefined ? {} : { canUseTool: surfaceSafetyPrompts(canUseTool) }),
+              },
+            })
+            .pipe(
+              Effect.map((query) => {
+                if (input.untracked) return query;
+                const wrapped: ClaudeAdapterSupport.ClaudeAgentSdkQuerySession = {
+                  ...query,
+                  close: query.close.pipe(
+                    Effect.ensuring(Effect.sync(() => hooks.onQueryClosed?.(input.threadId, wrapped))),
+                  ),
+                };
+                hooks.onQueryOpened?.(input.threadId, wrapped);
+                return wrapped;
+              }),
+            );
+        },
+      }),
+    ),
+  ).pipe(Layer.provide(ClaudeAdapterSupport.layerQueryRunner));
+}

@@ -1,0 +1,888 @@
+//! Starting, steering, rewinding and resuming turns.
+
+use super::*;
+
+pub(super) fn parse_rewind_count(arg: &str) -> Result<usize, String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Ok(1);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err("Usage: /rewind [count] (e.g. /rewind or /rewind 2)".into()),
+    }
+}
+
+pub(super) async fn call_rewind_or_reseed(
+    client: &BridgeClient,
+    session_id: String,
+    turns: usize,
+    total_visible: usize,
+    remaining_turns: usize,
+    kept_summary: Option<String>,
+    supports_rewind: bool,
+    fallback_params: SessionCreateParams,
+) -> Result<Value, String> {
+    if supports_rewind {
+        let mut params = json!({
+            "sessionId": session_id,
+            "turns": turns,
+            "totalVisibleTurns": total_visible,
+        });
+        if let Some(ref summary) = kept_summary {
+            params["keptTranscriptSummary"] = Value::String(summary.clone());
+        }
+        match client.call("session.rewind", Some(params)).await {
+            Ok(v) => return Ok(v),
+            Err(e) if e.contains("Unknown RPC method") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let val = serde_json::to_value(fallback_params).map_err(|e| e.to_string())?;
+    let created = client.call("session.create", Some(val)).await?;
+    let native_id = created
+        .get("nativeThreadId")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "ok": true,
+        "rewound": turns,
+        "remainingTurns": remaining_turns,
+        "nativeThreadId": native_id,
+        "mode": "reseeded",
+        "reseeded": true,
+    }))
+}
+
+pub(super) fn trigger_rewind(
+    app: &mut AppState,
+    arg: &str,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if app.is_running {
+        app.set_toast("Stop the active turn first (Esc) before rewinding");
+        return;
+    }
+    if app.session_state != SessionState::Live {
+        app.set_toast("Session not ready yet");
+        return;
+    }
+    if app.turns.is_empty() {
+        app.set_toast("No turns to rewind");
+        return;
+    }
+    let requested = match parse_rewind_count(arg) {
+        Ok(n) => n,
+        Err(msg) => {
+            app.set_toast(msg);
+            return;
+        }
+    };
+    let count = requested.min(app.turns.len());
+    app.set_toast(format!(
+        "Rewinding {count} turn{}…",
+        if count == 1 { "" } else { "s" }
+    ));
+    rewind_turns(app, count, true, client, tx);
+}
+
+/// The session on screen, to be opened again with a new provider thread that starts from `handoff`.
+pub(super) fn reseed_params(app: &AppState, handoff: Option<String>) -> SessionCreateParams {
+    SessionCreateParams {
+        native_thread_id: None,
+        handoff_context: handoff,
+        ..params_without_handoff(app)
+    }
+}
+
+/// Drops the last `count` turns from the conversation.
+fn rewind_turns(
+    app: &mut AppState,
+    count: usize,
+    restore_prompt: bool,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let kept = app.turns.len().saturating_sub(count);
+    let mut kept_turns = load_all_session_turns(app);
+    kept_turns.truncate(app.hidden_earlier_turns + kept);
+    let output_chars = app.settings.handoff_output_chars;
+    let total_visible = app.hidden_earlier_turns + app.turns.len();
+    let remaining = app.hidden_earlier_turns + kept;
+    let supports_rewind = app.daemon_supports_rewind;
+    let mut fallback_params = reseed_params(app, None);
+    let request = app.begin_session_request();
+    let c = client.clone();
+    let sid = app.session_id.clone();
+    let txc = tx.clone();
+    tokio::spawn(async move {
+        let kept_summary = full_transcript_handoff(&c, &sid, kept_turns, output_chars).await;
+        fallback_params.handoff_context = kept_summary.clone();
+        let result = call_rewind_or_reseed(
+            &c,
+            sid,
+            count,
+            total_visible,
+            remaining,
+            kept_summary,
+            supports_rewind,
+            fallback_params,
+        )
+        .await;
+        let _ = txc.send(InternalMsg::RewindDone {
+            request,
+            turns: count,
+            restore_prompt,
+            result,
+        });
+    });
+}
+
+pub(super) fn open_message_actions(app: &mut AppState, turn_idx: usize, role: MessageRole) {
+    if turn_idx >= app.turns.len() {
+        return;
+    }
+    app.message_action_target = Some(MessageActionTarget { turn_idx, role });
+    app.overlay = Overlay::MessageActions;
+    app.overlay_query.clear();
+    app.overlay_selected = 0;
+    app.focused_turn = Some(turn_idx);
+}
+
+pub(super) fn trigger_fork_at_target(
+    app: &mut AppState,
+    target: MessageActionTarget,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if app.is_running {
+        app.set_toast("Stop the active turn first (Esc) before forking");
+        return;
+    }
+    if app.session_state != SessionState::Live {
+        app.set_toast("Session not ready yet");
+        return;
+    }
+    if target.turn_idx >= app.turns.len() {
+        return;
+    }
+    persist_session(app);
+    let keep_visible = target.kept_turns().min(app.turns.len());
+    let mut kept_all = if app.hidden_earlier_turns > 0 {
+        history::load_hidden_prefix(&app.session_id, app.hidden_earlier_turns)
+    } else {
+        Vec::new()
+    };
+    kept_all.extend_from_slice(&app.turns[..keep_visible]);
+    let output_chars = app.settings.handoff_output_chars;
+    let total_all = app.hidden_earlier_turns + app.turns.len();
+    let keep_all = app.hidden_earlier_turns + keep_visible;
+    let target_user_prompt = kept_all
+        .last()
+        .map(|t| t.user_prompt.clone())
+        .filter(|s| !s.trim().is_empty());
+    let (restore_prompt, restore_attachments) = if target.restores_prompt() {
+        app.turns
+            .get(target.turn_idx)
+            .map(|t| {
+                let prompt = t.user_prompt.trim().to_string();
+                let prompt = (!prompt.is_empty()).then_some(prompt);
+                (prompt, t.attachments.clone())
+            })
+            .unwrap_or((None, Vec::new()))
+    } else {
+        (None, Vec::new())
+    };
+    let abs_turn = app.hidden_earlier_turns + target.turn_idx + 1;
+    let label = format!("Forked from turn {abs_turn}");
+    let title = app.title.clone();
+    let use_bounded_reseed = !app.daemon_supports_bounded_fork && keep_all < total_all;
+    let mut fallback_params = SessionCreateParams {
+        session_id: None,
+        ..reseed_params(app, None)
+    };
+    let request = app.begin_session_request();
+    app.set_toast(format!("Forking from turn {abs_turn}…"));
+    let c = client.clone();
+    let sid = app.session_id.clone();
+    let txc = tx.clone();
+    tokio::spawn(async move {
+        let kept_summary = full_transcript_handoff(&c, &sid, kept_all.clone(), output_chars).await;
+        let res = if use_bounded_reseed {
+            fallback_params.handoff_context = kept_summary;
+            attach_or_create_session(&c, fallback_params).await
+        } else {
+            let mut params = json!({
+                "sessionId": sid,
+                "closeSource": true,
+                "keepTurns": keep_all,
+                "totalVisibleTurns": total_all,
+            });
+            if let Some(summary) = kept_summary {
+                params["keptTranscriptSummary"] = Value::String(summary);
+            }
+            if let Some(prompt) = target_user_prompt {
+                params["targetUserPrompt"] = Value::String(prompt);
+            }
+            c.call("session.fork", Some(params))
+                .await
+                .and_then(|v| serde_json::from_value::<SessionInfo>(v).map_err(|e| e.to_string()))
+        };
+        let _ = txc.send(InternalMsg::SessionSwitched {
+            request,
+            info: res,
+            label,
+            resume: Some(PendingResumeState::Loaded {
+                turns: kept_all,
+                hidden: 0,
+                title,
+                used_tokens: None,
+                context_window: None,
+                restore_prompt,
+                restore_attachments,
+            }),
+        });
+    });
+}
+
+pub(super) fn restore_turn_into_composer(
+    app: &mut AppState,
+    prompt: Option<String>,
+    attachments: Vec<Attachment>,
+) -> (bool, bool) {
+    let mut restored_prompt = false;
+    let mut restored_atts = false;
+    if app.composer_text.trim().is_empty() {
+        if let Some(prompt) = prompt.filter(|s| !s.trim().is_empty()) {
+            app.set_composer_text(&prompt);
+            restored_prompt = true;
+        }
+    }
+    if app.attachments.is_empty() && !attachments.is_empty() {
+        restore_attachments(app, attachments);
+        restored_atts = true;
+    }
+    (restored_prompt, restored_atts)
+}
+
+pub(super) fn composer_restore_toast_suffix(
+    restored_prompt: bool,
+    restored_atts: bool,
+) -> &'static str {
+    match (restored_prompt, restored_atts) {
+        (true, true) => " — message & attachments restored to composer",
+        (false, true) => " — attachments restored to composer",
+        (true, false) => " — prompt restored to composer",
+        (false, false) => "",
+    }
+}
+
+pub(super) fn apply_rewind_success(
+    app: &mut AppState,
+    turns: usize,
+    restore_prompt: bool,
+    native_thread_id: Option<Option<String>>,
+    reseeded: bool,
+    aborted_before_start: bool,
+) {
+    app.team.rewound |= !aborted_before_start && !app.team.workers.is_empty();
+    let actual = turns.min(app.turns.len());
+    let split_at = app.turns.len().saturating_sub(actual);
+    let dropped = app.turns.split_off(split_at);
+    let (restored_prompt, restored_atts) = if restore_prompt {
+        let (prompt, attachments) = dropped
+            .first()
+            .map(|t| {
+                let prompt = t.user_prompt.trim().to_string();
+                let prompt = (!prompt.is_empty()).then_some(prompt);
+                (prompt, t.attachments.clone())
+            })
+            .unwrap_or((None, Vec::new()));
+        restore_turn_into_composer(app, prompt, attachments)
+    } else {
+        (false, false)
+    };
+    if let Some(nt_opt) = native_thread_id {
+        app.native_thread_id = nt_opt;
+    }
+    if reseeded {
+        app.used_tokens = None;
+    }
+    // The turn they were for is gone from the conversation.
+    let unseen = std::mem::take(&mut app.team.given);
+    app.team.put_back(unseen);
+    app.expanded_tools.clear();
+    app.focused_turn = None;
+    app.message_action_target = None;
+    app.pending_quick_return = None;
+    app.prompt_suggestion = None;
+    app.clear_selection();
+    app.follow_tail = true;
+    app.scroll_offset = 0;
+    persist_session_even_if_empty(app);
+    let note = composer_restore_toast_suffix(restored_prompt, restored_atts);
+    if aborted_before_start {
+        app.set_toast(format!("Cancelled before sending{note}"));
+    } else {
+        let plural = if actual == 1 { "" } else { "s" };
+        app.set_toast(format!(
+            "Context cleaned (-{actual} turn{plural}, files kept){note}"
+        ));
+    }
+}
+
+pub(super) fn take_matching_quick_return(app: &mut AppState) -> Option<usize> {
+    let pqr = app.pending_quick_return.take()?;
+    if pqr.session_id != app.session_id {
+        return None;
+    }
+    app.turns.iter().rposition(|t| t.id == pqr.turn_id)
+}
+
+pub(super) fn arm_or_interrupt_active_turn(app: &mut AppState, client: &BridgeClient) {
+    let now = now_ms();
+    let already_quick_returning = app
+        .pending_quick_return
+        .as_ref()
+        .is_some_and(|p| p.session_id == app.session_id);
+    let quick_return = if already_quick_returning {
+        true
+    } else if app.can_quick_return_active_turn() {
+        if let Some(last_turn) = app.turns.last() {
+            app.pending_quick_return = Some(PendingQuickReturn {
+                session_id: app.session_id.clone(),
+                turn_id: last_turn.id.clone(),
+            });
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let force_window_ms = clamp_double_esc_force_ms(app.settings.double_esc_force_ms) as u128;
+    let force = if already_quick_returning {
+        true
+    } else if quick_return {
+        false
+    } else {
+        now.saturating_sub(app.last_esc_ms) < force_window_ms
+    };
+    app.last_esc_ms = now;
+    let c = client.clone();
+    let sid = app.session_id.clone();
+    tokio::spawn(async move {
+        let _ = c
+            .call(
+                "turn.interrupt",
+                Some(json!({ "sessionId": sid, "force": force })),
+            )
+            .await;
+    });
+    if quick_return {
+        app.set_toast(if force {
+            "Force stopping & returning message to composer…"
+        } else {
+            "Interrupting & returning message to composer… (Esc again to force stop)"
+        });
+    } else {
+        app.set_toast(if force {
+            "Force stopping..."
+        } else {
+            "Interrupting turn (Esc again to force stop)"
+        });
+    }
+}
+
+pub(super) fn trigger_return_to_target(
+    app: &mut AppState,
+    target: MessageActionTarget,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if app.is_running {
+        app.set_toast("Stop the active turn first (Esc) before returning to an earlier message");
+        return;
+    }
+    if app.session_state != SessionState::Live {
+        app.set_toast("Session not ready yet");
+        return;
+    }
+    if target.turn_idx >= app.turns.len() {
+        return;
+    }
+    let count = target.dropped_turns(app.turns.len());
+    if count == 0 {
+        app.set_toast("Already at the latest message — no later turns to clear");
+        return;
+    }
+    let abs_turn = app.hidden_earlier_turns + target.turn_idx + 1;
+    app.set_toast(format!("Cleaning context back to turn {abs_turn}…"));
+    rewind_turns(app, count, target.restores_prompt(), client, tx);
+}
+
+pub(super) fn trigger_continue_turn(
+    app: &mut AppState,
+    proto: &mut TerminalProto,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if app.is_running {
+        app.set_toast("A turn is already running");
+        return;
+    }
+    if app.session_state != SessionState::Live {
+        app.set_toast("Still connecting to bridge daemon...");
+        return;
+    }
+    if app.turns.is_empty() && app.native_thread_id.is_none() {
+        app.set_toast("Nothing to continue yet");
+        return;
+    }
+    app.pending_recovery = None;
+    app.pending_quick_return = None;
+    if let Some(turn) = app.turns.last_mut() {
+        turn.completed = false;
+        turn.status = "running".into();
+        turn.error = None;
+    } else {
+        let turn_id = format!("t-{}", app.turns.len() + app.hidden_earlier_turns + 1);
+        let mut turn = TurnState::new(turn_id, String::new());
+        turn.harness = Some(app.osc_app.clone());
+        app.turns.push(turn);
+        persist_session(app);
+        sync_herdr_resume(app, proto);
+    }
+    app.follow_tail = true;
+    app.is_running = true;
+    app.conn_status = "Running".into();
+    app.activity = ActivityState::Thinking;
+    app.activity_detail = Some("Continuing...".into());
+    app.turn_started_at = Some(std::time::Instant::now());
+    proto.report_status(
+        OscState::Working,
+        &app.osc_app,
+        None,
+        None,
+        Some(&app.title),
+        Some("Continuing..."),
+    );
+
+    let c = client.clone();
+    let sid = app.session_id.clone();
+    let txc = tx.clone();
+    tokio::spawn(async move {
+        let res = c
+            .call(
+                "turn.resume",
+                Some(json!({
+                    "sessionId": &sid,
+                    "reason": "manual",
+                })),
+            )
+            .await;
+        match res {
+            Ok(val) => {
+                let mode = val
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("native")
+                    .to_string();
+                let _ = txc.send(InternalMsg::TurnResumed { mode });
+            }
+            Err(error) => {
+                let _ = txc.send(InternalMsg::TurnError {
+                    session_id: sid,
+                    prompt: None,
+                    error,
+                });
+            }
+        }
+    });
+}
+
+pub(super) fn cancel_pending_recovery(app: &mut AppState, client: &BridgeClient) {
+    app.pending_recovery = None;
+    if !app.is_running
+        && app.activity == ActivityState::Waiting
+        && app.pending_background_tasks == 0
+    {
+        let last_failed = app
+            .turns
+            .last()
+            .is_some_and(|t| t.status == "failed" || t.error.is_some());
+        app.activity = if last_failed {
+            ActivityState::Error
+        } else {
+            ActivityState::Idle
+        };
+        app.activity_detail = None;
+    }
+    if !app.session_id.is_empty() {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let c = client.clone();
+            let sid = app.session_id.clone();
+            rt.spawn(async move {
+                let _ = c
+                    .call("turn.cancelRecovery", Some(json!({ "sessionId": sid })))
+                    .await;
+            });
+        }
+    }
+    app.set_toast("Cancelled auto-resume — use /continue to resume manually");
+}
+
+pub(super) fn trigger_compact(
+    app: &mut AppState,
+    instructions: &str,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if app.session_state != SessionState::Live {
+        app.set_toast("Session not ready yet");
+        return;
+    }
+    app.activity = ActivityState::Compacting;
+    app.activity_detail = Some("context".into());
+    app.set_toast("Compacting thread…");
+    let c = client.clone();
+    let sid = app.session_id.clone();
+    let instr = instructions.to_string();
+    let txc = tx.clone();
+    tokio::spawn(async move {
+        let mut params = json!({ "sessionId": sid });
+        if !instr.is_empty() {
+            params["instructions"] = Value::String(instr);
+        }
+        let (begun, message) = match c.call("session.compact", Some(params)).await {
+            Ok(v) => (
+                v["ok"] == true && v["appliedPrepared"] != true,
+                v["message"]
+                    .as_str()
+                    .unwrap_or("Compaction updated.")
+                    .into(),
+            ),
+            Err(e) => (false, format!("compact failed: {e}")),
+        };
+        let _ = txc.send(InternalMsg::CompactAnswered { begun, message });
+    });
+}
+
+/// Stops waiting for a compaction that the bridge will not report the end of.
+pub(super) fn end_compaction(app: &mut AppState) {
+    if !app.is_running && app.activity == ActivityState::Compacting {
+        app.activity = ActivityState::Idle;
+        app.activity_detail = None;
+    }
+}
+
+/// Keeps a prompt until the session can take it, and tries again if it could not be opened.
+pub(super) fn queue_until_ready(
+    prompt: QueuedPrompt,
+    app: &mut AppState,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    app.queued_prompts.push(prompt);
+    app.set_toast("Queued — sends when the session is ready");
+    if app.session_state == SessionState::Failed {
+        spawn_bridge_reconnect(app, client, tx);
+    }
+}
+
+/// Sends the first queued prompt now: into the running turn, or as the next one.
+pub(super) fn send_first_queued(
+    app: &mut AppState,
+    proto: &mut TerminalProto,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    // The bridge takes no prompt while it compacts.
+    let compacting = !app.is_running && app.activity == ActivityState::Compacting;
+    if app.queued_prompts.is_empty() || compacting {
+        return;
+    }
+    let next = app.queued_prompts.remove(0);
+    if app.is_running {
+        steer_queued_prompt(next, app, client, tx);
+    } else {
+        dispatch_turn_with_attachments(next.text, next.attachments, app, proto, client, tx);
+    }
+}
+
+/// Sends queued prompts while nothing stands in the way. A queued command may leave the session
+/// idle, so this goes on until a turn starts, a command needs the user, or the queue is empty.
+pub(super) fn send_queued(
+    app: &mut AppState,
+    proto: &mut TerminalProto,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let overlay = app.overlay.clone();
+    while app.session_state == SessionState::Live
+        && !app.is_running
+        && !app.should_quit
+        && app.activity != ActivityState::Compacting
+        && app.overlay == overlay
+        && !app.queued_prompts.is_empty()
+    {
+        let next = app.queued_prompts.remove(0);
+        dispatch_turn_with_attachments(next.text, next.attachments, app, proto, client, tx);
+    }
+}
+
+/// Ends the turn on screen when the bridge will not report its end.
+pub(super) fn fail_active_turn(app: &mut AppState, error: &str) {
+    app.is_running = false;
+    app.pause_active_todos();
+    app.active_steers.clear();
+    app.pending_requests.clear();
+    app.pending_background_tasks = 0;
+    app.active_turn_status_msg = None;
+    if let Some(started) = app.turn_started_at.take() {
+        app.last_turn_duration = Some(started.elapsed());
+    }
+    app.activity = ActivityState::Error;
+    app.activity_detail = None;
+    if let Some(turn) = app.turns.last_mut().filter(|t| !t.completed) {
+        turn.fail(error);
+    }
+    persist_session(app);
+}
+
+pub(super) fn dispatch_turn(
+    text: String,
+    app: &mut AppState,
+    proto: &mut TerminalProto,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let trimmed = text.trim();
+    if is_local_slash(trimmed, &app.plugins) {
+        dispatch_turn_with_attachments(text, Vec::new(), app, proto, client, tx);
+        return;
+    }
+    let atts = std::mem::take(&mut app.attachments);
+    dispatch_turn_with_attachments(text, atts, app, proto, client, tx);
+}
+
+pub(super) fn restore_attachments(app: &mut AppState, attachments: Vec<Attachment>) {
+    if !attachments.is_empty() {
+        app.attachments.extend(attachments);
+    }
+}
+
+pub(super) fn dispatch_turn_with_attachments(
+    text: String,
+    attachments: Vec<Attachment>,
+    app: &mut AppState,
+    proto: &mut TerminalProto,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() && attachments.is_empty() {
+        return;
+    }
+    if app.role == PaneRole::Main && try_handle_local_slash(&trimmed, app, proto, client, tx) {
+        restore_attachments(app, attachments);
+        return;
+    }
+    if app.session_state != SessionState::Live {
+        queue_until_ready(QueuedPrompt::new(trimmed, attachments), app, client, tx);
+        return;
+    }
+    start_turn(trimmed, attachments, app, proto, client, tx);
+}
+
+/// Starts a turn with a prompt, and with what executors have reported since the last one. Without
+/// a prompt, their reports are all of it.
+pub(super) fn start_turn(
+    trimmed: String,
+    attachments: Vec<Attachment>,
+    app: &mut AppState,
+    proto: &mut TerminalProto,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let team_reports = reports_for_turn(app, &trimmed);
+    if app.title == "eixo" && !(trimmed.is_empty() && attachments.is_empty()) {
+        let short: String = if !trimmed.is_empty() {
+            trimmed
+                .lines()
+                .next()
+                .unwrap_or(&trimmed)
+                .chars()
+                .take(48)
+                .collect()
+        } else if let Some(first) = attachments.first() {
+            first.name.chars().take(48).collect()
+        } else {
+            "Attachment".into()
+        };
+        app.title = short.clone();
+        proto.set_title(&short);
+    }
+    if !trimmed.is_empty() && app.role == PaneRole::Main {
+        app.prompt_history.push(trimmed.clone());
+    }
+    app.prompt_suggestion = None;
+    app.clear_completed_todos_if_all_done();
+    for sa in &app.subagents {
+        if !sa.in_bar() {
+            proto.report_subagent(&sa.id, OscState::Clear, &app.osc_app, None, None);
+        }
+    }
+    if app.closed_bg_snapshot.is_some()
+        || app.active_open_subagent().is_some_and(|s| !s.is_active())
+    {
+        app.close_bg_terminal();
+    }
+    let turn_id = format!("t-{}", app.turns.len() + app.hidden_earlier_turns + 1);
+    let mut turn = TurnState::new(turn_id, trimmed.clone());
+    turn.harness = Some(app.osc_app.clone());
+    turn.attachments = attachments.clone();
+    let sent_text = with_reports(&team_reports, &trimmed);
+    turn.team_reports = team_reports;
+    app.turns.push(turn);
+    persist_session(app);
+    sync_herdr_resume(app, proto);
+    app.follow_tail = true;
+    app.status_drawer_scroll = 0;
+    app.status_drawer_follow_tail = true;
+    app.is_running = true;
+    app.pending_quick_return = None;
+    app.pending_recovery = None;
+    app.conn_status = "Running".into();
+    app.activity = ActivityState::Thinking;
+    app.activity_detail = None;
+    app.turn_started_at = Some(std::time::Instant::now());
+    proto.report_status(
+        OscState::Working,
+        &app.osc_app,
+        None,
+        None,
+        Some(&app.title),
+        Some("Thinking..."),
+    );
+
+    let c = client.clone();
+    let sid = app.session_id.clone();
+    let att_json: Vec<Value> = attachments
+        .iter()
+        .map(|a| a.to_chat_attachment_json())
+        .collect();
+    let params = json!({
+        "sessionId": &sid,
+        "text": sent_text,
+        "attachments": att_json,
+        // Lets a rewind find the provider's turns for this one.
+        "uiTurn": app.turns.len() + app.hidden_earlier_turns,
+    });
+    let txc = tx.clone();
+    apply_mode_choice(app, client, tx);
+    let mode_sent = app.mode_sent.take();
+    tokio::spawn(async move {
+        if let Some(sent) = mode_sent {
+            // The turn is to run in the mode that the bar shows.
+            let _ = sent.await;
+        }
+        if let Err(error) = c.call("turn.start", Some(params)).await {
+            let _ = txc.send(InternalMsg::TurnError {
+                session_id: sid,
+                prompt: Some(QueuedPrompt::new(trimmed, attachments)),
+                error,
+            });
+        }
+    });
+}
+
+const STEER_RETRIES: usize = 20;
+const STEER_RETRY: Duration = Duration::from_millis(250);
+
+pub(super) fn steer_queued_prompt(
+    prompt: QueuedPrompt,
+    app: &mut AppState,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if app.role == PaneRole::Main && is_local_slash(prompt.text.trim(), &app.plugins) {
+        app.queued_prompts.insert(0, prompt);
+        app.set_toast("Commands run when the turn finishes");
+        return;
+    }
+    let trimmed = prompt.text.trim().to_string();
+    if trimmed.is_empty() && prompt.attachments.is_empty() {
+        return;
+    }
+    if !trimmed.is_empty() && app.role == PaneRole::Main {
+        app.prompt_history.push(trimmed.clone());
+    }
+    app.steer_seq = app.steer_seq.wrapping_add(1);
+    let message_id = format!(
+        "steer:{}:{}:{}",
+        std::process::id(),
+        now_ms(),
+        app.steer_seq
+    );
+    if let Some(turn) = app.turns.last_mut() {
+        turn.record_steer(
+            message_id.clone(),
+            trimmed.clone(),
+            prompt.attachments.clone(),
+            "sending",
+        );
+    }
+    app.active_steers.push((message_id.clone(), prompt.clone()));
+    app.follow_tail = true;
+
+    let c = client.clone();
+    let sid = app.session_id.clone();
+    let sid_ok = sid.clone();
+    let sid_err = sid.clone();
+    let msg_id_rpc = message_id.clone();
+    let msg_id_ok = message_id.clone();
+    let msg_id_err = message_id;
+    let txc = tx.clone();
+    let att_json: Vec<Value> = prompt
+        .attachments
+        .iter()
+        .map(|a| a.to_chat_attachment_json())
+        .collect();
+    let params = json!({
+        "sessionId": sid,
+        "messageId": msg_id_rpc,
+        "text": trimmed,
+        "attachments": att_json
+    });
+    tokio::spawn(async move {
+        let mut answer = c.call("turn.steer", Some(params.clone())).await;
+        // The provider needs a moment until it can take a message for a new turn.
+        for _ in 0..STEER_RETRIES {
+            if !answer.as_ref().is_err_and(|e| e.contains("still starting")) {
+                break;
+            }
+            tokio::time::sleep(STEER_RETRY).await;
+            answer = c.call("turn.steer", Some(params.clone())).await;
+        }
+        match answer {
+            Ok(res) => {
+                let seq = res.get("seq").and_then(|v| v.as_u64());
+                let _ = txc.send(InternalMsg::SteerSent {
+                    session_id: sid_ok,
+                    message_id: msg_id_ok,
+                    seq,
+                });
+            }
+            Err(e) => {
+                let _ = txc.send(InternalMsg::SteerFailed {
+                    session_id: sid_err,
+                    message_id: msg_id_err,
+                    prompt,
+                    error: e,
+                });
+            }
+        }
+    });
+}

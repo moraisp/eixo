@@ -1,0 +1,1107 @@
+#!/usr/bin/env python3
+"""Local Herdr (herdr-core / herdr-app) hook for eixo.
+
+Subcommands:
+  subagent <started|open|ended>
+      Spawns a readonly child terminal nested under HC_TERMINAL_ID and places
+      it as a pane to the right of the parent (stacking additional subagents
+      downward on the right column). Kills & closes it on ended.
+
+  bg <started|open|ended>
+      Spawns a readonly child terminal nested under HC_TERMINAL_ID WITHOUT a
+      split pane (hidden modal). Clicking/opening calls `terminal.peek` to show
+      it over the tab. Kills & removes it on ended.
+
+  open
+      Opens images, videos, before/after compares, PDFs, HTML, Markdown, code,
+      and files in Herdr's `eixo_viewer` modal (local via `herdr-app do mod.open`
+      or local/SSH via `hc label <tid> eixo.open=...`) and waits for an ACK
+      (`eixo.ack=<seq>`). Exits 1 when unavailable or unsupported so eixo
+      automatically falls back to its built-in TUI modal.
+
+  watch-subagent <log_file> <title> <driver>
+      Readonly live ANSI renderer for structured subagent logs.
+
+  watch-bg <log_file> <label> <command>
+      Readonly live log tailer for background processes.
+"""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "eixo"
+STATE_PATH = CACHE_DIR / "herdr-hook-state.json"
+LOCK_PATH = CACHE_DIR / "herdr-hook.lock"
+LOG_PATH = CACHE_DIR / "herdr-hook.log"
+MAX_LOG_BYTES = 256 * 1024
+SCRIPT_PATH = str(Path(__file__).resolve())
+VIEWER_MOD = "eixo_viewer"
+OPEN_LABEL = "eixo.open"
+ACK_LABEL = "eixo.ack"
+
+
+def find_bin(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for cand in (
+        f"/usr/bin/{name}",
+        f"/usr/local/bin/{name}",
+        f"/usr/sbin/{name}",
+        f"/opt/homebrew/bin/{name}",
+        str(Path.home() / ".local" / "bin" / name),
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return name
+
+
+HC = find_bin("hc")
+HERDR_APP = find_bin("herdr-app")
+
+
+def log_debug(msg: str) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > MAX_LOG_BYTES:
+            LOG_PATH.write_text("", encoding="utf-8")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        ms = int((time.time() % 1.0) * 1000)
+        line = f"[{ts}.{ms:03d}] pid={os.getpid()} {msg}\n"
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8", errors="replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+ITALIC = "\x1b[3m"
+RED = "\x1b[31m"
+GREEN = "\x1b[32m"
+YELLOW = "\x1b[33m"
+MAGENTA = "\x1b[35m"
+CYAN = "\x1b[36m"
+WHITE = "\x1b[97m"
+
+
+@contextmanager
+def state_lock() -> Iterator[dict[str, dict[str, Any]]]:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_PATH, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            state: dict[str, dict[str, Any]] = {}
+            if STATE_PATH.exists():
+                try:
+                    raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        state = raw
+                except (OSError, json.JSONDecodeError):
+                    state = {}
+            yield state
+            tmp = STATE_PATH.with_name(f"{STATE_PATH.name}.tmp-{os.getpid()}")
+            tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, STATE_PATH)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def make_hc_name(prefix: str, label: str, seed: str) -> str:
+    digest = hashlib.sha1(seed.encode("utf-8", errors="replace")).hexdigest()[:6]
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    prefix_clean = re.sub(r"[^a-z0-9]+", "-", prefix.lower()).strip("-") or "eixo"
+    # hc --name allows 1-32 chars of [a-z0-9-_]
+    max_slug = max(0, 32 - len(prefix_clean) - 1 - len(digest) - 1)
+    if slug and max_slug > 0:
+        body = f"{prefix_clean}-{slug[:max_slug].rstrip('-')}"
+    else:
+        body = prefix_clean
+    name = f"{body}-{digest}"
+    return name[:32].rstrip("-")
+
+
+def run_json(cmd: list[str], timeout: float = 5.0) -> tuple[int, Any, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, None, str(exc)
+    data = None
+    out = proc.stdout.strip()
+    if out:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            data = None
+    return proc.returncode, data, proc.stderr.strip()
+
+
+def is_live_hc(tid: str) -> bool:
+    if not tid:
+        return False
+    code, data, _ = run_json([HC, "get", "--json", tid])
+    return code == 0 and isinstance(data, dict) and data.get("state") == "live"
+
+
+def kill_hc(tid: str) -> None:
+    if not tid:
+        return
+    try:
+        subprocess.run(
+            [HC, "kill", tid],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def make_external_hc_name(item_id: str, parent_tid: str) -> str:
+    clean = item_id.strip()
+    if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", clean) and not is_live_hc(clean):
+        return clean
+    return make_hc_name("sa", clean or "agent", f"{parent_tid}:{clean}")
+
+
+def external_subagent_argv(parent_tid: str, session_id: str, item_id: str, command: str) -> list[str]:
+    """Runs the command of an external subagent, and tells eixo how it ended."""
+    wrapper = (
+        '_eixo_ended=0; '
+        '_eixo_end() { '
+        '[ "$_eixo_ended" = 1 ] && return; _eixo_ended=1; '
+        'st="$1"; '
+        '[ -n "${EIXO_TEAM_LEAD_SESSION:-}" ] && [ -n "${EIXO_SUBAGENT_ID:-}" ] || return 0; '
+        '_eixo_bin=$(command -v eixo 2>/dev/null || true); '
+        '[ -z "$_eixo_bin" ] && [ -x "$HOME/.local/bin/eixo" ] && _eixo_bin="$HOME/.local/bin/eixo"; '
+        '[ -n "$_eixo_bin" ] && "$_eixo_bin" subagent end --session "$EIXO_TEAM_LEAD_SESSION" --id "$EIXO_SUBAGENT_ID" --status "$st" >/dev/null 2>&1 || true; '
+        '}; '
+        'trap \'_eixo_end cancelled; exit 130\' INT TERM HUP; '
+        'sh -lc "$1"; rc=$?; '
+        'if [ "$rc" -eq 0 ]; then _eixo_end completed; else _eixo_end failed; fi; '
+        'exit "$rc"'
+    )
+    env_args = [
+        f"EIXO_TEAM_LEAD_TID={parent_tid}",
+        f"EIXO_TEAM_LEAD_SESSION={session_id}",
+        f"EIXO_SUBAGENT_ID={item_id}",
+    ]
+    eixo_sock = os.environ.get("EIXO_SOCKET", "").strip()
+    if eixo_sock:
+        env_args.append(f"EIXO_SOCKET={eixo_sock}")
+    return ["env", *env_args, "sh", "-lc", wrapper, "_", command]
+
+
+def viewer_argv(*args: str) -> list[str]:
+    """Runs one of this script's own viewers."""
+    return [sys.executable, SCRIPT_PATH, *args]
+
+
+def spawn_child(parent_tid: str, name: str, cwd: str, argv: list[str], notify: bool = False) -> str:
+    """Runs a command in a terminal under the parent, and returns the terminal's address."""
+    cmd = [HC, "run", "--bg", "--json", "--parent", parent_tid]
+    if not notify:
+        cmd.append("--no-notify")
+    cmd.extend(["--rm", "--name", name])
+    if cwd and os.path.isdir(cwd):
+        cmd.extend(["--cwd", cwd])
+    cmd.extend(["--", *argv])
+
+    code, data, err = run_json(cmd, timeout=10.0)
+    if code != 0 or not isinstance(data, dict):
+        raise RuntimeError(err or f"hc run failed (exit {code})")
+    address = data.get("address")
+    if not isinstance(address, str) or not address.strip():
+        raise RuntimeError(f"hc run returned no address: {data}")
+    return address.strip()
+
+
+def end_child(tid: str, ls_before: dict[str, Any] | None) -> None:
+    """Kills a terminal, and closes its pane if that stays."""
+    old_pane = find_terminal_location(ls_before, tid)[2]
+    log_debug(f"ended killing tid={tid} old_pane={old_pane}")
+    if is_live_hc(tid):
+        kill_hc(tid)
+    gone, lingering_pane = wait_for_terminal_gone(tid, timeout=1.0)
+    pane = lingering_pane or old_pane
+    if not gone and pane:
+        retry_herdr_do(["pane.close", "--pane", pane], retries=3, delay=0.05)
+
+
+def herdr_app_ls() -> dict[str, Any] | None:
+    code, data, _ = run_json([HERDR_APP, "ls"])
+    if code == 0 and isinstance(data, dict):
+        return data
+    return None
+
+
+def herdr_app_status() -> dict[str, Any] | None:
+    code, data, _ = run_json([HERDR_APP, "status"])
+    if code == 0 and isinstance(data, dict):
+        return data
+    return None
+
+
+def has_connected_remote_machines() -> bool:
+    code, data, _ = run_json([HC, "machine", "ls", "--json"], timeout=1.5)
+    if code != 0 or not isinstance(data, dict):
+        return False
+    for m in data.get("machines") or []:
+        if isinstance(m, dict) and m.get("state") == "connected" and not m.get("temporary"):
+            return True
+    return False
+
+
+def find_terminal_location(
+    ls_data: dict[str, Any] | None, target_tid: str
+) -> tuple[str | None, str | None, str | None]:
+    if not ls_data or not target_tid:
+        return None, None, None
+    for space in ls_data.get("spaces") or []:
+        space_id = space.get("id")
+        for tab in space.get("tabs") or []:
+            tab_id = tab.get("id")
+            for term in tab.get("terminals") or []:
+                if term.get("terminal") == target_tid:
+                    return space_id, tab_id, term.get("pane")
+    return None, None, None
+
+
+def is_local_terminal_focused(status: dict[str, Any] | None, tid: str) -> bool:
+    if not isinstance(status, dict) or not tid:
+        return False
+    if status.get("agent") == tid:
+        return True
+    focused_pane = status.get("focused_pane")
+    if isinstance(focused_pane, str) and focused_pane:
+        ls_data = herdr_app_ls()
+        _, _, pane_id = find_terminal_location(ls_data, tid)
+        return pane_id == focused_pane
+    return False
+
+
+def is_subagent_visible(
+    ls_data: dict[str, Any] | None, parent_tid: str, child_tid: str
+) -> bool:
+    if not ls_data or not child_tid:
+        return False
+    for space in ls_data.get("spaces") or []:
+        for tab in space.get("tabs") or []:
+            for term in tab.get("terminals") or []:
+                if term.get("terminal") == child_tid:
+                    return True
+                if term.get("terminal") == parent_tid:
+                    sub_agents = term.get("sub_agents") or []
+                    if child_tid in sub_agents:
+                        return True
+    return False
+
+
+def wait_for_subagent_in_herdr(
+    parent_tid: str, child_tid: str, timeout: float = 2.0
+) -> dict[str, Any] | None:
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    ls_data: dict[str, Any] | None = None
+    while True:
+        ls_data = herdr_app_ls()
+        if is_subagent_visible(ls_data, parent_tid, child_tid):
+            log_debug(
+                f"wait_for_subagent_in_herdr tid={child_tid} visible after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return ls_data
+        if time.monotonic() >= deadline:
+            log_debug(
+                f"wait_for_subagent_in_herdr tid={child_tid} TIMEOUT after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return ls_data
+        time.sleep(0.04)
+
+
+def wait_for_pane_materialized(
+    target_tid: str, timeout: float = 2.0
+) -> tuple[str | None, str | None, str | None]:
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    while True:
+        ls_data = herdr_app_ls()
+        loc = find_terminal_location(ls_data, target_tid)
+        if loc[2]:
+            log_debug(
+                f"wait_for_pane_materialized tid={target_tid} pane={loc[2]} after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return loc
+        if time.monotonic() >= deadline:
+            log_debug(
+                f"wait_for_pane_materialized tid={target_tid} TIMEOUT after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return loc
+        time.sleep(0.04)
+
+
+def wait_for_terminal_gone(target_tid: str, timeout: float = 1.0) -> tuple[bool, str | None]:
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    last_pane: str | None = None
+    while True:
+        live = is_live_hc(target_tid)
+        ls_data = herdr_app_ls()
+        _, _, pane_id = find_terminal_location(ls_data, target_tid)
+        last_pane = pane_id
+        if not live and not pane_id:
+            log_debug(
+                f"wait_for_terminal_gone tid={target_tid} gone after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return True, None
+        if time.monotonic() >= deadline:
+            log_debug(
+                f"wait_for_terminal_gone tid={target_tid} still live={live} pane={pane_id} after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return False, last_pane
+        time.sleep(0.04)
+
+
+def retry_herdr_do(args: list[str], retries: int = 10, delay: float = 0.08) -> bool:
+    last_err = ""
+    for attempt in range(retries):
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                [HERDR_APP, "do", *args],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            raw_out = proc.stdout.strip()
+            raw_err = proc.stderr.strip()
+            code = proc.returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            raw_out = ""
+            raw_err = str(exc)
+            code = 1
+        data = None
+        if raw_out:
+            try:
+                data = json.loads(raw_out)
+            except json.JSONDecodeError:
+                data = None
+        ms = (time.monotonic() - t0) * 1000.0
+        log_debug(
+            f"herdr-app do {' '.join(args)} attempt={attempt+1}/{retries} rc={code} {ms:.0f}ms out={raw_out!r} err={raw_err!r}"
+        )
+        if code == 0 and not (isinstance(data, dict) and data.get("error")):
+            return True
+        if isinstance(data, dict) and data.get("error"):
+            last_err = str(data.get("error"))
+        else:
+            last_err = raw_err or f"exit {code}"
+        if attempt + 1 < retries:
+            time.sleep(delay)
+    if last_err:
+        print(f"herdr-hook: herdr-app do {' '.join(args)} failed: {last_err}", file=sys.stderr)
+    return False
+
+
+def place_subagent_pane(
+    state: dict[str, dict[str, Any]],
+    parent_tid: str,
+    tid: str,
+    restore_focus: bool,
+) -> None:
+    ls_data = wait_for_subagent_in_herdr(parent_tid, tid, timeout=2.0)
+    _, parent_tab, parent_pane = find_terminal_location(ls_data, parent_tid)
+    if not parent_tab or not parent_pane:
+        log_debug(f"place_subagent_pane abort parent_tid={parent_tid} tab={parent_tab} pane={parent_pane}")
+        return
+
+    sibling_pane: str | None = None
+    sibling_tid: str | None = None
+    for k, entry in state.items():
+        if k == "_meta" or not isinstance(entry, dict):
+            continue
+        if entry.get("parent") != parent_tid or entry.get("mode") != "subagent":
+            continue
+        other_tid = entry.get("tid")
+        if not isinstance(other_tid, str) or other_tid == tid:
+            continue
+        _, other_tab, other_pane = find_terminal_location(ls_data, other_tid)
+        if other_tab == parent_tab and other_pane:
+            sibling_tid = other_tid
+            sibling_pane = other_pane
+
+    if sibling_pane:
+        log_debug(
+            f"place_subagent_pane tid={tid} stacking down from sibling_tid={sibling_tid} sibling_pane={sibling_pane}"
+        )
+        retry_herdr_do(["pane.focus", "--pane", sibling_pane], retries=3, delay=0.05)
+        ok = retry_herdr_do(["terminal.keep", "--terminal", tid, "--place", "down"])
+    else:
+        log_debug(
+            f"place_subagent_pane tid={tid} placing right of parent_tid={parent_tid} parent_pane={parent_pane}"
+        )
+        retry_herdr_do(["pane.focus", "--pane", parent_pane], retries=3, delay=0.05)
+        ok = retry_herdr_do(["terminal.keep", "--terminal", tid, "--place", "right"])
+
+    if ok:
+        wait_for_pane_materialized(tid, timeout=2.0)
+        if restore_focus:
+            retry_herdr_do(["pane.focus", "--pane", parent_pane], retries=3, delay=0.05)
+
+
+def current_hook_seq() -> int:
+    raw = os.environ.get("EIXO_HOOK_SEQ", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return 0
+
+
+def _ended_seq_map(state: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    meta = state.get("_meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        state["_meta"] = meta
+    ended = meta.get("ended_seq")
+    if not isinstance(ended, dict):
+        ended = {}
+        meta["ended_seq"] = ended
+    return ended
+
+
+def prune_ended_seq(state: dict[str, dict[str, Any]], max_age_secs: float = 300.0) -> None:
+    meta = state.get("_meta")
+    if not isinstance(meta, dict):
+        return
+    ended = meta.get("ended_seq")
+    if not isinstance(ended, dict):
+        return
+    now = time.time()
+    stale = [
+        k
+        for k, v in ended.items()
+        if not isinstance(v, dict) or (now - float(v.get("ts", 0.0))) > max_age_secs
+    ]
+    for k in stale:
+        ended.pop(k, None)
+    if not ended:
+        meta.pop("ended_seq", None)
+    if not meta:
+        state.pop("_meta", None)
+
+
+def record_ended_seq(state: dict[str, dict[str, Any]], key: str, seq: int) -> None:
+    prune_ended_seq(state)
+    if seq <= 0:
+        return
+    ended = _ended_seq_map(state)
+    prev = ended.get(key)
+    prev_seq = int(prev.get("seq", 0)) if isinstance(prev, dict) else 0
+    if seq >= prev_seq:
+        ended[key] = {"seq": seq, "ts": time.time()}
+
+
+def is_stale_start_seq(state: dict[str, dict[str, Any]], key: str, seq: int) -> bool:
+    if seq <= 0:
+        return False
+    meta = state.get("_meta")
+    if not isinstance(meta, dict):
+        return False
+    ended = meta.get("ended_seq")
+    if not isinstance(ended, dict):
+        return False
+    rec = ended.get(key)
+    if not isinstance(rec, dict):
+        return False
+    return seq <= int(rec.get("seq", 0))
+
+
+def prune_dead_state_entries(
+    state: dict[str, dict[str, Any]], ls_data: dict[str, Any] | None
+) -> None:
+    prune_ended_seq(state)
+    if not ls_data:
+        return
+    live_tids: set[str] = set()
+    for space in ls_data.get("spaces") or []:
+        for tab in space.get("tabs") or []:
+            for term in tab.get("terminals") or []:
+                t = term.get("terminal")
+                if isinstance(t, str) and t:
+                    live_tids.add(t)
+                for sa in term.get("sub_agents") or []:
+                    if isinstance(sa, str) and sa:
+                        live_tids.add(sa)
+    if not live_tids:
+        return
+    dead_keys: list[str] = []
+    for k, entry in state.items():
+        if k == "_meta" or not isinstance(entry, dict):
+            continue
+        parent = entry.get("parent")
+        tid = entry.get("tid")
+        if (
+            isinstance(parent, str)
+            and parent not in live_tids
+            and isinstance(tid, str)
+            and tid not in live_tids
+        ):
+            dead_keys.append(k)
+    for k in dead_keys:
+        state.pop(k, None)
+
+
+def handle_subagent(action: str) -> int:
+    parent_tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not parent_tid:
+        if action == "open":
+            print("herdr-hook: HC_TERMINAL_ID is unset (not running inside herdr-core)", file=sys.stderr)
+            return 1
+        return 0
+
+    item_id = os.environ.get("EIXO_SUBAGENT_ID", "").strip() or os.environ.get("EIXO_BG_TASK_ID", "").strip()
+    if not item_id:
+        return 0
+    log_file = os.environ.get("EIXO_SUBAGENT_LOG_FILE", "") or os.environ.get("EIXO_BG_LOG_FILE", "")
+    title = os.environ.get("EIXO_SUBAGENT_TITLE", "") or os.environ.get("EIXO_BG_LABEL", "") or "subagent"
+    driver = os.environ.get("EIXO_BG_DRIVER", "") or "eixo"
+    cwd = os.environ.get("EIXO_BG_CWD", "")
+    session_id = os.environ.get("EIXO_BG_SESSION_ID", "").strip()
+    is_external = os.environ.get("EIXO_SUBAGENT_EXTERNAL", "").strip() == "1"
+    ext_command = os.environ.get("EIXO_SUBAGENT_COMMAND", "").strip()
+    # An executor of an eixo team: the command only shows it, so closing the pane ends nothing.
+    is_viewer = os.environ.get("EIXO_SUBAGENT_VIEWER", "").strip() == "1"
+    key = f"{parent_tid}:subagent:{item_id}"
+    failure = f"unknown subagent action: {action}"
+
+    seq = current_hook_seq()
+    log_debug(f"subagent action={action} seq={seq} parent={parent_tid} item_id={item_id} title={title!r}")
+    with state_lock() as state:
+        existing = state.get(key)
+        existing_tid = existing.get("tid", "") if isinstance(existing, dict) else ""
+
+        def spawn() -> str:
+            if is_external and ext_command and not is_viewer:
+                name = make_external_hc_name(item_id, parent_tid)
+                argv = external_subagent_argv(parent_tid, session_id, item_id, ext_command)
+                tid = spawn_child(parent_tid, name, cwd, argv, notify=True)
+            else:
+                name = make_hc_name("sa", title, f"{parent_tid}:{item_id}")
+                if is_viewer and ext_command:
+                    argv = ["sh", "-c", ext_command]
+                else:
+                    argv = viewer_argv("watch-subagent", log_file, title, driver)
+                tid = spawn_child(parent_tid, name, cwd, argv)
+            log_debug(f"subagent {action} spawned tid={tid} name={name} external={is_external}")
+            state[key] = {
+                "tid": tid,
+                "parent": parent_tid,
+                "mode": "subagent",
+                "name": name,
+                "log_file": log_file,
+            }
+            return tid
+
+        if action == "ended":
+            state.pop(key, None)
+            record_ended_seq(state, key, seq)
+            ls_before = herdr_app_ls()
+            prune_dead_state_entries(state, ls_before)
+            if existing_tid:
+                _, parent_tab, parent_pane = find_terminal_location(ls_before, parent_tid)
+                status = herdr_app_status()
+                active_tab = status.get("tab") if status else None
+                end_child(existing_tid, ls_before)
+                if parent_pane and parent_tab and active_tab == parent_tab:
+                    retry_herdr_do(["pane.focus", "--pane", parent_pane], retries=3, delay=0.05)
+            return 0
+
+        if action == "started":
+            if is_stale_start_seq(state, key, seq):
+                log_debug(f"subagent started skipped (stale seq={seq}) key={key}")
+                return 0
+            if existing_tid and is_live_hc(existing_tid):
+                log_debug(f"subagent started skipped (already live) tid={existing_tid}")
+                return 0
+            tid = spawn()
+            status = herdr_app_status()
+            parent_tab = find_terminal_location(herdr_app_ls(), parent_tid)[1]
+            active_tab = status.get("tab") if status else None
+            if active_tab and parent_tab and active_tab == parent_tab:
+                place_subagent_pane(state, parent_tid, tid, restore_focus=True)
+            else:
+                log_debug(
+                    f"subagent started NOT placing pane because active_tab={active_tab} != parent_tab={parent_tab}"
+                )
+            return 0
+
+        if action == "open":
+            tid = existing_tid if existing_tid and is_live_hc(existing_tid) else spawn()
+            pane_id = find_terminal_location(herdr_app_ls(), tid)[2]
+            if not pane_id:
+                place_subagent_pane(state, parent_tid, tid, restore_focus=False)
+                pane_id = find_terminal_location(herdr_app_ls(), tid)[2]
+            if not pane_id:
+                failure = "Herdr did not open a pane for it"
+            elif retry_herdr_do(["pane.focus", "--pane", pane_id], retries=3, delay=0.05):
+                return 0
+            else:
+                return 1
+
+    print(f"herdr-hook: {failure}", file=sys.stderr)
+    return 1
+
+
+def handle_bg(action: str) -> int:
+    if os.environ.get("EIXO_BG_KIND", "").strip() == "subagent":
+        return 0
+
+    parent_tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not parent_tid:
+        if action == "open":
+            print("herdr-hook: HC_TERMINAL_ID is unset (not running inside herdr-core)", file=sys.stderr)
+            return 1
+        return 0
+
+    task_id = os.environ.get("EIXO_BG_TASK_ID", "").strip()
+    if not task_id:
+        return 0
+    log_file = os.environ.get("EIXO_BG_LOG_FILE", "")
+    label = os.environ.get("EIXO_BG_LABEL", "") or "background task"
+    command = os.environ.get("EIXO_BG_COMMAND", "")
+    cwd = os.environ.get("EIXO_BG_CWD", "")
+    key = f"{parent_tid}:bg:{task_id}"
+
+    seq = current_hook_seq()
+    log_debug(f"bg action={action} seq={seq} parent={parent_tid} task_id={task_id} label={label!r}")
+    with state_lock() as state:
+        existing = state.get(key)
+        existing_tid = existing.get("tid", "") if isinstance(existing, dict) else ""
+
+        # Hidden until it is opened, so there is no `terminal.keep` or `terminal.peek` here.
+        def spawn() -> str:
+            name = make_hc_name("bg", label, f"{parent_tid}:{task_id}")
+            tid = spawn_child(parent_tid, name, cwd, viewer_argv("watch-bg", log_file, label, command))
+            log_debug(f"bg {action} spawned tid={tid} name={name}")
+            state[key] = {
+                "tid": tid,
+                "parent": parent_tid,
+                "mode": "bg",
+                "name": name,
+                "log_file": log_file,
+            }
+            return tid
+
+        if action == "ended":
+            state.pop(key, None)
+            record_ended_seq(state, key, seq)
+            ls_before = herdr_app_ls()
+            prune_dead_state_entries(state, ls_before)
+            if existing_tid:
+                end_child(existing_tid, ls_before)
+            return 0
+
+        if action == "started":
+            if is_stale_start_seq(state, key, seq):
+                log_debug(f"bg started skipped (stale seq={seq}) key={key}")
+                return 0
+            if existing_tid and is_live_hc(existing_tid):
+                log_debug(f"bg started skipped (already live) tid={existing_tid}")
+                return 0
+            spawn()
+            return 0
+
+        if action == "open":
+            tid = existing_tid
+            if not (tid and is_live_hc(tid)):
+                tid = spawn()
+                wait_for_subagent_in_herdr(parent_tid, tid, timeout=1.5)
+            return 0 if retry_herdr_do(["terminal.peek", "--terminal", tid]) else 1
+
+    print(f"herdr-hook: unknown bg action: {action}", file=sys.stderr)
+    return 1
+
+
+def emit_osc7501(state: str, app: str = "", title: str = "") -> None:
+    if state == "clear":
+        sys.stdout.write("\x1b]7501;state=clear\x1b\\")
+        sys.stdout.flush()
+        return
+    parts = [f"state={state}"]
+    if app:
+        clean_app = re.sub(r"[^a-zA-Z0-9._-]", "", app)
+        if clean_app:
+            parts.append(f"app={clean_app}")
+    if title:
+        clean_title = " ".join(title.splitlines()).strip()[:120]
+        if clean_title:
+            b64 = base64.b64encode(clean_title.encode("utf-8")).decode("ascii")
+            parts.append(f"title={b64}")
+    sys.stdout.write(f"\x1b]7501;{':'.join(parts)}\x1b\\")
+    sys.stdout.flush()
+
+
+@contextmanager
+def readonly_tty() -> Iterator[bool]:
+    if not sys.stdin.isatty():
+        yield False
+        return
+    fd = sys.stdin.fileno()
+    old = None
+    try:
+        old = termios.tcgetattr(fd)
+        new = termios.tcgetattr(fd)
+        new[3] = new[3] & ~(termios.ECHO | termios.ICANON)
+        new[6][termios.VMIN] = 0
+        new[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSADRAIN, new)
+        yield True
+    except termios.error:
+        yield False
+    finally:
+        if old is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            except termios.error:
+                pass
+
+
+def quit_pressed(has_tty: bool) -> bool:
+    if not has_tty:
+        return False
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], 0)
+        if not ready:
+            return False
+        data = os.read(sys.stdin.fileno(), 64)
+        return b"q" in data or b"Q" in data
+    except OSError:
+        return False
+
+
+def style_inline_markdown(text: str) -> str:
+    text = re.sub(r"`([^`]+)`", lambda m: f"{CYAN}{m.group(1)}{RESET}", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", lambda m: f"{BOLD}{WHITE}{m.group(1)}{RESET}", text)
+    return text
+
+
+def format_subagent_ansi(raw: str, title: str) -> str:
+    lines_out: list[str] = []
+    if not raw.strip():
+        lines_out.append(f"{BOLD}{MAGENTA}● {title}{RESET}")
+        lines_out.append(f"{DIM}{ITALIC}  waiting for subagent output… (read-only · press q to close){RESET}")
+        return "\n".join(lines_out) + "\n"
+
+    for line in raw.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("=== Subagent:") or stripped.startswith("● "):
+            lines_out.append(f"{BOLD}{MAGENTA}{line}{RESET}")
+        elif stripped.startswith("> ") or stripped.startswith("› "):
+            lines_out.append(f"{DIM}{ITALIC}{line}{RESET}")
+        elif stripped.startswith("├─ ") or stripped.startswith("└─ "):
+            prefix = line[:3]
+            rest = line[3:]
+            if rest.startswith("◇ "):
+                lines_out.append(f"{DIM}{prefix}{ITALIC}{rest}{RESET}")
+            elif rest.startswith("✗ "):
+                lines_out.append(f"{DIM}{prefix}{RESET}{BOLD}{RED}{rest}{RESET}")
+            elif rest.startswith("⠋ "):
+                lines_out.append(f"{DIM}{prefix}{RESET}{BOLD}{CYAN}{rest}{RESET}")
+            elif rest.startswith("✓ "):
+                lines_out.append(f"{DIM}{prefix}{RESET}{GREEN}{rest}{RESET}")
+            else:
+                lines_out.append(f"{DIM}{prefix}{RESET}{rest}")
+        elif stripped.startswith("│"):
+            lines_out.append(f"{DIM}{line}{RESET}")
+        elif stripped.startswith("◇ "):
+            lines_out.append(f"{DIM}{ITALIC}{line}{RESET}")
+        elif stripped.startswith("✗ "):
+            lines_out.append(f"{BOLD}{RED}{line}{RESET}")
+        elif stripped.startswith("⠋ "):
+            lines_out.append(f"{BOLD}{CYAN}{line}{RESET}")
+        elif stripped.startswith("✓ "):
+            lines_out.append(f"{GREEN}{line}{RESET}")
+        elif re.match(r"^#{1,6}\s+", stripped):
+            lines_out.append(f"{BOLD}{WHITE}{line}{RESET}")
+        elif re.match(r"^[-*]\s+", stripped):
+            indent = line[: len(line) - len(stripped)]
+            body = stripped[2:]
+            lines_out.append(f"{indent}{CYAN}•{RESET} {style_inline_markdown(body)}")
+        else:
+            lines_out.append(style_inline_markdown(line))
+
+    return "\n".join(lines_out) + "\n"
+
+
+def plain(text: str) -> str:
+    """Without what would control the terminal, as an agent wrote this."""
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+
+
+@contextmanager
+def until_quit() -> Iterator[Callable[[], bool]]:
+    """Yields a function that says whether to stop: by a signal, or because the user pressed q."""
+    stop = False
+
+    def on_sig(_sig: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+    try:
+        with readonly_tty() as has_tty:
+            yield lambda: stop or quit_pressed(has_tty)
+    finally:
+        emit_osc7501("clear")
+
+
+def watch_subagent(log_file: str = "", title: str = "subagent", driver: str = "eixo") -> int:
+    title = plain(title)
+    emit_osc7501("working", driver, title)
+    last_content: str | None = None
+    with until_quit() as is_over:
+        while not is_over():
+            try:
+                raw = Path(log_file).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                raw = last_content or ""
+            if raw != last_content:
+                last_content = raw
+                sys.stdout.write("\x1b[H\x1b[2J" + format_subagent_ansi(plain(raw), title))
+                sys.stdout.flush()
+            time.sleep(0.15)
+    return 0
+
+
+def format_bg_header(label: str, command: str) -> str:
+    parts = [f"{BOLD}{CYAN}⌘ {label}{RESET} {DIM}(read-only · press q to close){RESET}"]
+    if command.strip():
+        parts.append(f"{YELLOW}${RESET} {DIM}{command.strip()}{RESET}")
+    parts.append(f"{DIM}{'─' * 60}{RESET}")
+    return "\n".join(parts) + "\n"
+
+
+def watch_bg(log_file: str = "", label: str = "background task", command: str = "") -> int:
+    label, command = plain(label), plain(command)
+    emit_osc7501("working", "eixo", label)
+    header = ("\x1b[H\x1b[2J" + format_bg_header(label, command)).encode("utf-8", "replace")
+    out = sys.stdout.buffer
+    out.write(header)
+    out.flush()
+    offset = 0
+    with until_quit() as is_over:
+        while not is_over():
+            try:
+                if os.path.getsize(log_file) < offset:
+                    offset = 0
+                    out.write(header)
+                with open(log_file, "rb") as fh:
+                    fh.seek(offset)
+                    # As bytes, as a character may only be half written yet.
+                    while chunk := fh.read(1 << 20):
+                        offset += len(chunk)
+                        out.write(chunk)
+                out.flush()
+            except OSError:
+                pass
+            time.sleep(0.12)
+    return 0
+
+
+def handle_open() -> int:
+    tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not tid:
+        return 1
+
+    kind = os.environ.get("EIXO_OPEN_KIND", "").strip().lower()
+    path = os.environ.get("EIXO_OPEN_PATH", "").strip() or os.environ.get("EIXO_OPEN_TARGET", "").strip()
+    title = os.environ.get("EIXO_OPEN_TITLE", "").strip()
+    line_raw = os.environ.get("EIXO_OPEN_LINE", "").strip()
+    before = os.environ.get("EIXO_OPEN_BEFORE", "").strip()
+    after = os.environ.get("EIXO_OPEN_AFTER", "").strip()
+    compare_mode = os.environ.get("EIXO_OPEN_COMPARE_MODE", "").strip().lower()
+
+    supported_file_kinds = {"image", "video", "pdf", "html", "markdown", "text", "binary"}
+    has_compare = bool(before and after and os.path.isfile(before) and os.path.isfile(after))
+    if has_compare:
+        req_kind = "compare"
+    elif kind in supported_file_kinds and path and os.path.isfile(path):
+        req_kind = kind
+    else:
+        log_debug(f"open declined kind={kind!r} path={path!r} (fallback to TUI modal)")
+        return 1
+
+    seq = time.time_ns() // 1_000_000
+    payload: dict[str, Any] = {
+        "seq": seq,
+        "kind": req_kind,
+        "path": path,
+    }
+    if title:
+        payload["title"] = title
+    if line_raw.isdigit() and int(line_raw) > 0:
+        payload["line"] = int(line_raw)
+    if has_compare:
+        payload["before"] = before
+        payload["after"] = after
+        payload["mode"] = compare_mode if compare_mode in ("side", "before", "after") else "side"
+
+    raw_json = json.dumps(payload, separators=(",", ":"))
+    log_debug(f"open dispatch tid={tid} seq={seq} kind={req_kind} path={path!r}")
+
+    status_before = herdr_app_status()
+    local_focused = is_local_terminal_focused(status_before, tid)
+    had_local_overlay = bool(
+        status_before
+        and isinstance(status_before.get("overlays"), list)
+        and VIEWER_MOD in status_before.get("overlays", [])
+    )
+
+    try:
+        proc = subprocess.run(
+            [HC, "label", tid, f"{OPEN_LABEL}={raw_json}"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log_debug(f"open hc label error: {exc}")
+        return 1
+    if proc.returncode != 0:
+        log_debug(f"open hc label rc={proc.returncode} err={proc.stderr.strip()!r}")
+        return 1
+
+    # Give any active layout watcher (local or remote over SSH) a brief window to open & ACK first
+    # so we never race with `mod.open`'s toggle behavior. If none ACKs and local herdr-app is
+    # focused on this terminal, open `eixo_viewer` directly via `mod.open` (works on any layout,
+    # including the shipped default `main` layout).
+    local_trigger_delay: float | None = None
+    if local_focused:
+        local_trigger_delay = 0.18 if has_connected_remote_machines() else 0.09
+
+    t0 = time.monotonic()
+    deadline = t0 + 0.75
+    triggered_local_open = False
+    checked_local_fallback = False
+    while True:
+        code, data, _ = run_json([HC, "get", "--json", tid], timeout=1.0)
+        if code == 0 and isinstance(data, dict):
+            labels = data.get("labels") or {}
+            if str(labels.get(ACK_LABEL, "")) == str(seq):
+                log_debug(f"open acked seq={seq} in {(time.monotonic() - t0) * 1000:.0f}ms")
+                return 0
+
+        elapsed = time.monotonic() - t0
+        if (
+            local_trigger_delay is not None
+            and not triggered_local_open
+            and elapsed >= local_trigger_delay
+        ):
+            triggered_local_open = True
+            st = herdr_app_status()
+            overlays = (
+                st.get("overlays")
+                if isinstance(st, dict) and isinstance(st.get("overlays"), list)
+                else []
+            )
+            if is_local_terminal_focused(st, tid):
+                if VIEWER_MOD not in overlays:
+                    retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03)
+                elif had_local_overlay:
+                    # Modal was already open and did not reload in-place: close then reopen.
+                    if retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03):
+                        retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03)
+
+        if not checked_local_fallback and elapsed >= 0.35 and not had_local_overlay:
+            checked_local_fallback = True
+            st = herdr_app_status()
+            if (
+                st
+                and is_local_terminal_focused(st, tid)
+                and isinstance(st.get("overlays"), list)
+                and VIEWER_MOD in st.get("overlays", [])
+            ):
+                log_debug(f"open confirmed via local overlay seq={seq} in {elapsed * 1000:.0f}ms")
+                return 0
+
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.03)
+
+    # No active Herdr client handled the request (e.g. mobile or plain SSH):
+    # clear stale open label so it doesn't fire unexpectedly later, then fall back to eixo modal.
+    try:
+        subprocess.run(
+            [HC, "label", tid, f"{OPEN_LABEL}="],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    log_debug(f"open timeout seq={seq} after {(time.monotonic() - t0) * 1000:.0f}ms (fallback to TUI modal)")
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    sub = argv[1]
+    if sub == "open":
+        return handle_open()
+    if sub == "subagent":
+        if len(argv) < 3:
+            print("usage: herdr-hook.py subagent <started|open|ended>", file=sys.stderr)
+            return 2
+        return handle_subagent(argv[2])
+    if sub == "bg":
+        if len(argv) < 3:
+            print("usage: herdr-hook.py bg <started|open|ended>", file=sys.stderr)
+            return 2
+        return handle_bg(argv[2])
+    if sub == "watch-subagent":
+        return watch_subagent(*argv[2:5])
+    if sub == "watch-bg":
+        return watch_bg(*argv[2:5])
+    print(f"herdr-hook: unknown subcommand: {sub}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv))
+    except (OSError, RuntimeError) as exc:
+        # eixo shows the first line.
+        raise SystemExit(f"herdr-hook: {exc}")

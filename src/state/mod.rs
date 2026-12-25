@@ -1,0 +1,9 @@
+pub mod app;
+pub mod bar;
+pub mod files;
+pub mod history;
+pub mod permission;
+pub mod plugins;
+pub mod requests;
+pub mod settings;
+pub mod watch;

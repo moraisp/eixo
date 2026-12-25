@@ -1,0 +1,1027 @@
+// Turn lifecycle of the bridge against a fake harness: starting, stopping, losing and rewinding turns.
+import assert from "node:assert/strict";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import test, { type TestContext } from "node:test";
+
+import * as Effect from "effect/Effect";
+
+import { BridgeFixture, FakeHarness, until } from "./fakeDriver.ts";
+import { MAX_ITEM_CHARS } from "../src/itemDetails.ts";
+
+async function setup(t: TestContext, configure: (h: FakeHarness) => void = () => {}, session = {}) {
+  const harness = new FakeHarness();
+  configure(harness);
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const { sessionId } = await fx.bridge.createSession({ driver: "fake", cwd: "/tmp", headless: true, ...session });
+  return { harness, fx, bridge: fx.bridge, sessionId };
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 40));
+const NEARLY_FULL = { usedTokens: 90_000, maxTokens: 100_000, updatedAt: "2026-01-01T00:00:00.000Z" };
+
+for (const force of [false, true]) {
+  test(`stopping while the harness opens never runs the prompt (force: ${force})`, async (t) => {
+    const { harness, fx, bridge, sessionId } = await setup(t, (h) => {
+      h.openStarted = Promise.withResolvers<void>();
+      h.openGate = Promise.withResolvers<void>();
+    });
+    const start = bridge.startTurn({ sessionId, text: "rm -rf build" });
+    await harness.openStarted!.promise;
+    const stop = bridge.interruptTurn({ sessionId, force });
+    harness.openGate!.resolve();
+    harness.openGate = null;
+    harness.openStarted = null;
+    await stop;
+    assert.equal((await start).interrupted, true);
+    assert.deepEqual(harness.prompts, []);
+    assert.deepEqual(fx.of("turn.completed").map((p) => p.status), ["interrupted"], "reported exactly once");
+
+    await bridge.startTurn({ sessionId, text: "next" });
+    assert.deepEqual(harness.prompts, ["next"]);
+  });
+}
+
+test("long outputs do not fill the memory, and the latest ones can be read", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "build" });
+  const { runtime } = harness;
+  const threadId = runtime.active!.input.threadId;
+  const output = "x".repeat(MAX_ITEM_CHARS / 4);
+  for (let i = 0; i < 6; i++) {
+    const turnItem = { id: `cmd-${i}`, threadId, type: "command_execution", status: "completed", input: "make", output };
+    await runtime.emit({ type: "turn_item.updated", threadId, turnItem });
+  }
+  await runtime.finish("completed");
+  await until("the end of the turn", () => fx.of("turn.completed").length === 1);
+  assert.equal((bridge.getItemDetail(sessionId, "cmd-5").item as { output?: string }).output, output);
+  bridge.getItemDetail(sessionId, "cmd-3");
+  assert.throws(() => bridge.getItemDetail(sessionId, "cmd-1"));
+});
+
+test("a harness is asked what it offers once, and again only behind the user's back", async (t) => {
+  const { harness, bridge } = await setup(t, (h) => (h.firstCheckMs = 30));
+  assert.equal(harness.snapshots, 0, "loading it has asked already");
+  harness.snapshotMs = 100;
+  const open = (extra = {}) => bridge.createSession({ driver: "fake", cwd: "/tmp", headless: true, ...extra });
+  const startedAt = Date.now();
+  await open({ parentSessionId: "lead" });
+  assert.equal(harness.snapshots, 0, "an executor takes what is known");
+  await open();
+  assert.ok(Date.now() - startedAt < 90, "nor does the next session wait");
+  await until("the check in the background", () => harness.snapshots === 1);
+});
+
+test("a harness that was started for a prompt is the one that gets it", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await Promise.all([bridge.warmSession({ sessionId }), bridge.warmSession({ sessionId })]);
+  await bridge.warmSession({ sessionId });
+  assert.equal(((await bridge.attachSession(sessionId)).session as any).harnessState, "warm");
+  await fx.turn(harness, sessionId, "u1");
+  assert.deepEqual([harness.runtimes.length, harness.threads], [1, 1]);
+  assert.deepEqual(harness.prompts, ["u1"]);
+});
+
+test("a forced stop that comes after the end of the turn does not end another one", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await fx.turn(harness, sessionId, "u1");
+  const stop = bridge.interruptTurn({ sessionId, force: true });
+  await bridge.startTurn({ sessionId, text: "u2" });
+  assert.equal((await stop).interrupted, false);
+  assert.deepEqual(fx.of("turn.completed").map((p) => p.status), ["completed"]);
+  assert.deepEqual(harness.prompts, ["u1", "u2"]);
+});
+
+test("closing a session while its harness opens leaves nothing running", async (t) => {
+  const { harness, bridge, sessionId } = await setup(t, (h) => {
+    h.openStarted = Promise.withResolvers<void>();
+    h.openGate = Promise.withResolvers<void>();
+  });
+  const start = bridge.startTurn({ sessionId, text: "work" });
+  await harness.openStarted!.promise;
+  const close = bridge.closeSession(sessionId);
+  harness.openGate!.resolve();
+  await close;
+  await start;
+  await until("the harness to close", () => harness.closed === harness.runtimes.length);
+  assert.equal(harness.runtimes.length, 1);
+  assert.deepEqual(harness.prompts, []);
+});
+
+test("callers that need the harness at the same time share one", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, (h) => (h.canCompact = true));
+  await fx.turn(harness, sessionId, "u1");
+  await bridge.interruptTurn({ sessionId, force: true });
+  harness.openStarted = Promise.withResolvers<void>();
+  harness.openGate = Promise.withResolvers<void>();
+  const compact = bridge.compactSession({ sessionId });
+  await harness.openStarted.promise;
+  // A second caller that also invokes #ensureReady (rewind/fork/compact) waits on the same open,
+  // while startTurn is refused because compaction is already busy.
+  const startErr = assert.rejects(bridge.startTurn({ sessionId, text: "u2" }), /already running/);
+  harness.openGate.resolve();
+  await startErr;
+  assert.equal((await compact).ok, true);
+  assert.equal(harness.runtimes.length, 2, "one before the stop, one after");
+});
+
+test("a second prompt is refused while a turn runs, and the running turn is unharmed", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  await assert.rejects(bridge.startTurn({ sessionId, text: "u2" }), /already running/);
+  await until("the provider turn", () => harness.runtime.active !== null);
+  await settle();
+  await bridge.interruptTurn({ sessionId });
+  assert.equal(harness.interrupts, 1, "the running turn can still be stopped");
+  await harness.runtime.finish("interrupted");
+  await until("turn.completed", () => fx.of("turn.completed").length === 1);
+});
+
+test("a prompt right after a stop waits until the harness is done with the stop", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  await until("the provider turn", () => harness.runtime.active !== null);
+  await settle();
+  const gate = Promise.withResolvers<void>();
+  harness.stopping = gate.promise;
+  const stop = bridge.interruptTurn({ sessionId });
+  await harness.runtime.finish("interrupted");
+  await until("turn.completed", () => fx.of("turn.completed").length === 1);
+  const next = bridge.startTurn({ sessionId, text: "u2" });
+  await settle();
+  assert.deepEqual(harness.prompts, ["u1"]);
+  gate.resolve();
+  await stop;
+  await next;
+  assert.deepEqual(harness.prompts, ["u1", "u2"]);
+});
+
+test("force-stopping background compaction does not hold up the next prompt", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, (h) => (h.canCompact = true));
+  await fx.turn(harness, sessionId, "u1");
+  await bridge.compactSession({ sessionId, backgroundAuto: true });
+  await bridge.interruptTurn({ sessionId, force: true });
+  await bridge.startTurn({ sessionId, text: "u2" });
+  assert.equal(harness.prompts.at(-1), "u2");
+});
+
+test("a prompt sent during background compaction waits for it, and Esc withdraws only the prompt", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, (h) => (h.canCompact = true));
+  await fx.turn(harness, sessionId, "u1");
+  await bridge.compactSession({ sessionId, backgroundAuto: true });
+  const withdrawn = bridge.startTurn({ sessionId, text: "withdrawn" });
+  await settle();
+  await bridge.interruptTurn({ sessionId });
+  const waiting = bridge.startTurn({ sessionId, text: "waiting" });
+  await settle();
+  assert.deepEqual(harness.prompts, ["u1", "/compact"]);
+  await harness.runtime.finish();
+  assert.equal((await withdrawn).interrupted, true);
+  await waiting;
+  assert.deepEqual(harness.prompts, ["u1", "/compact", "waiting"]);
+});
+
+test("joining a session tells whether a turn runs and which approvals it waits for", async (t) => {
+  const { harness, bridge, sessionId } = await setup(t);
+  const join = async () => (await bridge.attachSession(sessionId)).session as any;
+  assert.equal((await join()).isRunning, false);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  await until("the provider turn", () => harness.runtime.active !== null);
+  await settle();
+  const request = { id: "r1", providerTurnId: harness.runtime.active!.id, kind: "command", status: "pending" };
+  await harness.runtime.emit({ type: "runtime_request.updated", runtimeRequest: request });
+  await settle();
+  const joined = await join();
+  assert.equal(joined.isRunning, true);
+  assert.deepEqual(joined.pendingRequests, [request]);
+  await harness.runtime.emit({ type: "runtime_request.updated", runtimeRequest: { ...request, status: "resolved" } });
+  await harness.runtime.finish();
+  await settle();
+  const after = await join();
+  assert.deepEqual([after.isRunning, after.pendingRequests], [false, []]);
+});
+
+test("a shared process closes only once every session has left it", async (t) => {
+  const harness = new FakeHarness("codex");
+  harness.shared = true;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const open = async () => {
+    const { sessionId } = await fx.bridge.createSession({ driver: "codex", cwd: "/tmp" });
+    await fx.turn(harness, sessionId, "u1");
+    return sessionId;
+  };
+  const [first, second] = [await open(), await open()];
+  assert.equal(harness.runtimes.length, 1);
+  const closing = [fx.bridge.closeSession(first), fx.bridge.closeSession(second)];
+  await until("both leave", () => harness.unloads.length === 2);
+  harness.unloads[0]!();
+  await settle();
+  assert.equal(harness.closed, 0, "the second one still needs an answer");
+  harness.unloads[1]!();
+  await Promise.all(closing);
+  assert.equal(harness.closed, 1);
+});
+
+test("closing a session stops its turn in a process that others share", async (t) => {
+  const harness = new FakeHarness("codex");
+  harness.shared = true;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const open = async () => (await fx.bridge.createSession({ driver: "codex", cwd: "/tmp" })).sessionId;
+  const [first, second] = [await open(), await open()];
+  await fx.turn(harness, first, "u1");
+  await fx.bridge.startTurn({ sessionId: second, text: "a long build" });
+  await settle();
+  const closing = fx.bridge.closeSession(second);
+  await until("it to leave", () => harness.unloads.length === 1);
+  assert.equal(harness.interrupts, 1);
+  harness.unloads[0]!();
+  await closing;
+  harness.unloads.push = (done) => (done!(), 0);
+});
+
+test("a question the agent does not wait for is answered with a message", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  await until("the provider turn", () => harness.runtime.active !== null);
+  await settle();
+  const ask = async (id: string) => {
+    const request = {
+      id,
+      providerTurnId: harness.runtime.active!.id,
+      kind: "user_input",
+      status: "pending",
+      responseCapability: { type: "message" },
+    };
+    const questions = [{ id: "0", question: "Which color?", options: [{ label: "Red" }, { label: "Blue" }] }];
+    const { threadId } = harness.runtime.active!.input;
+    const turnItem = { id: `item-${id}`, threadId, type: "user_input_request", status: "waiting", requestId: id, questions };
+    await harness.runtime.emit({ type: "turn_item.updated", turnItem });
+    await harness.runtime.emit({ type: "runtime_request.updated", runtimeRequest: request });
+    await settle();
+  };
+  await ask("r1");
+  const answered = await bridge.respondToRequest({ sessionId, requestId: "r1", answers: { "0": "Blue" } });
+  assert.deepEqual(answered, { ok: true });
+  assert.deepEqual(harness.steers, ["Which color?\nBlue"]);
+  assert.equal(fx.of("runtime_request.updated").at(-1).request.status, "resolved");
+
+  await ask("r2");
+  await harness.runtime.finish();
+  await settle();
+  const late = await bridge.respondToRequest({ sessionId, requestId: "r2", answers: { "0": "Red" } });
+  assert.deepEqual(late, { ok: true, prompt: "Which color?\nRed" });
+  assert.equal(harness.steers.length, 1);
+});
+
+test("a crashed harness fails the turn and the next prompt opens a new one", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, {
+    recoveryConfig: { autoResumeOnError: false },
+  });
+  await bridge.startTurn({ sessionId, text: "u1" });
+  await harness.runtime.crash("app-server exited");
+  await until("turn.completed", () => fx.of("turn.completed").length === 1);
+  const [done] = fx.of("turn.completed");
+  assert.equal(done.status, "failed");
+  assert.match(done.failure.message, /app-server exited/);
+  assert.equal(bridge.hasActiveWork, false);
+  // The failure is told at once; the next prompt waits for the dead harness to be closed.
+  await bridge.startTurn({ sessionId, text: "u2" });
+  assert.equal(harness.closed, 1);
+  assert.equal(harness.runtimes.length, 2);
+});
+
+test("signing out ends the running turn", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  await bridge.authLogout({ driver: "fake" });
+  assert.deepEqual(fx.of("turn.completed").map((p) => p.status), ["interrupted"]);
+  assert.equal(bridge.hasActiveWork, false);
+  assert.equal(harness.closed, 1);
+});
+
+test("a conversation that cannot be reopened continues from its transcript, never silently empty", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await fx.turn(harness, sessionId, "the word is OSPREY");
+  await bridge.interruptTurn({ sessionId, force: true });
+  harness.failResume = true;
+  await bridge.startTurn({ sessionId, text: "which word?" });
+  assert.match(harness.prompts.at(-1)!, /OSPREY[\s\S]*which word\?/);
+
+  // A session resumed from disk has no transcript here: say so instead of forgetting everything.
+  const resumed = await bridge.createSession({ driver: "fake", cwd: "/tmp", nativeThreadId: "gone", headless: true });
+  await assert.rejects(bridge.startTurn({ sessionId: resumed.sessionId, text: "hi" }), /Could not reopen/);
+  const withContext = await bridge.createSession({
+    driver: "fake",
+    cwd: "/tmp",
+    nativeThreadId: "gone",
+    handoffContext: "it was HERON",
+    headless: true,
+  });
+  await bridge.startTurn({ sessionId: withContext.sessionId, text: "hi" });
+  assert.match(harness.prompts.at(-1)!, /HERON/);
+});
+
+const TURNS = Array.from({ length: 40 }, (_, i) => `## Turn ${i + 1}\n\nUser: ask ${i + 1}\n\nAssistant: ${"y".repeat(300)}\n\n`);
+
+/** Two harnesses, and a session that was just switched to the second with a conversation of 40 turns. */
+async function switched(t: TestContext, contextWindow?: number) {
+  const to = new FakeHarness("fakeb");
+  to.contextWindow = contextWindow;
+  const fx = new BridgeFixture(new FakeHarness("fake"), to);
+  t.after(() => fx.dispose());
+  const { sessionId } = await fx.bridge.createSession({ driver: "fake", cwd: "/tmp", headless: true });
+  await fx.bridge.switchHarness({ sessionId, driver: "fakeb", transcriptSummary: TURNS.join("") });
+  /** The harness answers the prompt it got last. */
+  const answer = async (text: string) => {
+    const { input } = to.runtime.active!;
+    const item = { id: `a-${to.prompts.length}`, type: "assistant_message", threadId: input.threadId, status: "completed", text };
+    await to.runtime.emit({ type: "turn_item.updated", threadId: input.threadId, turnItem: item });
+    await to.runtime.finish();
+  };
+  return { to, fx, bridge: fx.bridge, sessionId, answer };
+}
+
+test("switching harness hands over the whole conversation", async (t) => {
+  const { to, fx, bridge, sessionId } = await switched(t);
+  await fx.turn(to, sessionId, "go on");
+  for (let n = 1; n <= 40; n++) assert.ok(to.prompts[0]!.includes(`ask ${n}\n`), `turn ${n}`);
+  assert.match(to.prompts[0]!, /go on$/);
+  await fx.turn(to, sessionId, "and on");
+  assert.equal(to.prompts[1], "and on", "it is said once");
+
+  // The harness loses the conversation later: what was handed over is still known.
+  await bridge.interruptTurn({ sessionId, force: true });
+  to.failResume = true;
+  await bridge.startTurn({ sessionId, text: "still there?" });
+  assert.match(to.prompts.at(-1)!, /ask 1\n[\s\S]*ask 40\n[\s\S]*and on[\s\S]*still there\?$/);
+});
+
+test("a conversation too long for the new harness is compacted before the prompt", async (t) => {
+  const { to, fx, bridge, sessionId, answer } = await switched(t, 8_000);
+  const start = bridge.startTurn({ sessionId, text: "go on" });
+  for (let parts = 0; ; ) {
+    await until("a prompt", () => to.prompts.length > parts);
+    if (to.prompts.at(-1)!.endsWith("go on")) break;
+    assert.match(to.prompts.at(-1)!, /Reply with the summary only/);
+    await answer(`SUMMARY ${++parts}`);
+  }
+  await start;
+  const prompt = to.prompts.at(-1)!;
+  assert.match(prompt, /SUMMARY \d[\s\S]*ask 40\n[\s\S]*go on$/);
+  assert.ok(!prompt.includes("ask 1\n"), "the oldest turns are in the summary");
+  assert.match(fx.of("tool.updated").at(-1).summary.label, /summarized/, "the user is told");
+  await to.runtimes[0]!.finish();
+  await until("the turn to end", () => fx.events.some((e) => e.event === "turn.completed" && e.sessionId === sessionId));
+  assert.equal(to.closed, to.runtimes.length - 1, "only the conversation itself stays open");
+});
+
+test("a compaction that fails or is stopped loses nothing", async (t) => {
+  const { to, bridge, sessionId } = await switched(t, 8_000);
+  const failed = assert.rejects(bridge.startTurn({ sessionId, text: "one" }), /could not be compacted/);
+  await until("the summary to start", () => to.prompts.length === 1);
+  await to.runtime.finish("failed");
+  await failed;
+
+  const stopped = bridge.startTurn({ sessionId, text: "two" });
+  await until("the summary to start again", () => to.prompts.length === 2);
+  await bridge.interruptTurn({ sessionId });
+  assert.equal((await stopped).interrupted, true);
+  await until("the summary to be given up", () => to.closed === to.runtimes.length - 1);
+  assert.ok(to.prompts.every((p) => p.includes("ask 1\n")), "both tries had the first turn");
+});
+
+test("switching harness keeps its context until a prompt really delivers it", async (t) => {
+  const from = new FakeHarness("fake");
+  const to = new FakeHarness("fakeb");
+  const fx = new BridgeFixture(from, to);
+  t.after(() => fx.dispose());
+  const { sessionId } = await fx.bridge.createSession({ driver: "fake", cwd: "/tmp", headless: true });
+  await fx.turn(from, sessionId, "the word is OSPREY");
+  await fx.bridge.switchHarness({ sessionId, driver: "fakeb" });
+
+  to.openStarted = Promise.withResolvers<void>();
+  to.openGate = Promise.withResolvers<void>();
+  const stopped = fx.bridge.startTurn({ sessionId, text: "first" });
+  await to.openStarted.promise;
+  await fx.bridge.interruptTurn({ sessionId });
+  to.openGate.resolve();
+  to.openGate = null;
+  to.openStarted = null;
+  await stopped;
+  to.failStart = true;
+  await assert.rejects(fx.bridge.startTurn({ sessionId, text: "second" }), /overloaded/);
+  to.failStart = false;
+  await fx.bridge.startTurn({ sessionId, text: "third" });
+  assert.match(to.prompts.at(-1)!, /OSPREY[\s\S]*third/);
+  await to.runtime.finish();
+  await until("the turn to end", () => !fx.bridge.hasActiveWork);
+  await fx.bridge.startTurn({ sessionId, text: "fourth" });
+  assert.equal(to.prompts.at(-1), "fourth", "delivered once");
+});
+
+const wakeUp = (sessionId: string, extra = {}) => ({
+  threadId: `thread:${sessionId}`,
+  providerThreadId: "pt-1",
+  driver: "fake",
+  detail: "bg task done",
+  delivery: "message_text",
+  ...extra,
+});
+
+test("rewind and fork cut at the turn the user sees, whatever ran in between", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await fx.turn(harness, sessionId, "u1", { uiTurn: 1 }); // turn-1
+  await harness.offerContinuation(wakeUp(sessionId)); // turn-2, still UI turn 1
+  await until("the continuation", () => harness.prompts.length === 2);
+  await harness.runtime.finish();
+  await until("the continuation to end", () => !bridge.hasActiveWork);
+  await fx.turn(harness, sessionId, "u2", { uiTurn: 2 }); // turn-3
+  harness.failStart = true;
+  await assert.rejects(bridge.startTurn({ sessionId, text: "u3", uiTurn: 3 }));
+  harness.failStart = false;
+
+  const fork = (keepTurns: number) => bridge.forkSession({ sessionId, keepTurns, totalVisibleTurns: 3, closeSource: false });
+  await fork(3);
+  await fork(2);
+  await fork(1);
+  assert.deepEqual(harness.forks, ["head", "head", "turn-2"], "u3 never ran, so keeping 2 is the head");
+
+  const dropFailed = await bridge.rewindSession({ sessionId, turns: 1, totalVisibleTurns: 3 });
+  assert.equal(dropFailed.mode, "native");
+  assert.deepEqual(harness.rollbacks, [], "nothing to roll back");
+  await bridge.rewindSession({ sessionId, turns: 1, totalVisibleTurns: 2 });
+  assert.deepEqual(harness.rollbacks, ["turn-2"], "the continuation belongs to u1");
+  await bridge.rewindSession({ sessionId, turns: 1, totalVisibleTurns: 1 });
+  assert.deepEqual(harness.rollbacks, ["turn-2", "thread_start"]);
+});
+
+test("rewinding past what this daemon saw restarts the harness from the kept transcript", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, { nativeThreadId: "from-disk" });
+  await fx.turn(harness, sessionId, "u6", { uiTurn: 6 });
+  const res = await bridge.rewindSession({
+    sessionId,
+    turns: 3,
+    totalVisibleTurns: 6,
+    keptTranscriptSummary: "we talked about HERON",
+  });
+  assert.equal(res.mode, "reseeded");
+  assert.equal(res.remainingTurns, 3);
+  assert.equal(harness.closed, 1, "the old harness still knows the whole conversation");
+  await bridge.startTurn({ sessionId, text: "go on", uiTurn: 4 });
+  assert.match(harness.prompts.at(-1)!, /HERON[\s\S]*go on/);
+});
+
+test("a background wake-up survives compaction, whichever comes first", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, (h) => (h.canCompact = true), { autoCompactPercent: 50 });
+  // Queued while compaction runs.
+  await fx.turn(harness, sessionId, "u1");
+  await bridge.compactSession({ sessionId, backgroundAuto: true });
+  await harness.offerContinuation(wakeUp(sessionId));
+  await settle();
+  await harness.runtime.finish();
+  await until("the wake-up", () => harness.prompts.at(-1) === "bg task done");
+  await harness.runtime.finish();
+  await until("the wake-up to end", () => !bridge.hasActiveWork);
+
+  // Queued during a turn whose end also triggers compaction, with a latch that can be claimed once.
+  let claims = 0;
+  await bridge.startTurn({ sessionId, text: "u2" });
+  await harness.offerContinuation(
+    wakeUp(sessionId, {
+      dispatchIfCurrent: (effect: any) => {
+        claims += 1;
+        return Effect.asSome(effect);
+      },
+    }),
+  );
+  await settle();
+  await harness.runtime.finish("completed", { tokenUsage: NEARLY_FULL });
+  await until("the second wake-up", () => harness.prompts.at(-1) === "bg task done");
+  assert.equal(claims, 1);
+  await harness.runtime.finish("completed", { tokenUsage: NEARLY_FULL });
+  await until("compaction after the wake-up", () => harness.prompts.at(-1) === "/compact");
+});
+
+test("forking and switching keep the MCP servers chosen in this session", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  NodeFS.writeFileSync(
+    NodePath.join(fx.root, "config", "mcp.json"),
+    JSON.stringify({ mcpServers: { docs: { command: "docs-mcp", enabled: false } } }),
+  );
+  await fx.turn(harness, sessionId, "u1");
+  await bridge.toggleMcp({ sessionId, name: "docs", enabled: true });
+  const docsEnabled = async (id: string) =>
+    (await bridge.listMcp({ sessionId: id })).servers.find((s) => s.name === "docs")?.enabled;
+  assert.equal(await docsEnabled(sessionId), true);
+  const forked = await bridge.forkSession({ sessionId, closeSource: false });
+  assert.equal(await docsEnabled(forked.sessionId), true);
+  const switched = await bridge.switchHarness({ sessionId, driver: "fake" });
+  assert.equal(await docsEnabled(switched.sessionId), true);
+});
+
+test("a harness gets the MCP servers that are switched on while it runs", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  NodeFS.writeFileSync(
+    NodePath.join(fx.root, "config", "mcp.json"),
+    JSON.stringify({ mcpServers: { docs: { command: "docs-mcp", enabled: false } } }),
+  );
+  await fx.turn(harness, sessionId, "u1");
+  await bridge.toggleMcp({ sessionId, name: "docs", enabled: false });
+  await fx.turn(harness, sessionId, "u2");
+  assert.equal(harness.runtimes.length, 1, "nothing changed");
+  await bridge.toggleMcp({ sessionId, name: "docs", enabled: true });
+  await fx.turn(harness, sessionId, "u3");
+  assert.equal(harness.runtimes.length, 2, "it reads its servers when it opens the conversation");
+});
+
+test("closing a session cannot take down a newer one with the same id", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, (h) => (h.closeMs = 60));
+  await fx.turn(harness, sessionId, "u1");
+  const closing = bridge.closeSession(sessionId);
+  await bridge.createSession({ sessionId, driver: "fake", cwd: "/tmp", headless: true });
+  await bridge.startTurn({ sessionId, text: "still here" });
+  bridge.subscribeCommand("client-new", sessionId, "cmd-new");
+  const statusBefore = fx.of("session.status").length;
+  await closing;
+  // The old close must not overwrite the replacement session's status with "cold" or drop its subscribers.
+  const lateStatuses = fx.of("session.status").slice(statusBefore);
+  assert.ok(!lateStatuses.some((s) => s.harnessState === "cold"), `unexpected cold status: ${JSON.stringify(lateStatuses)}`);
+  await harness.runtime.emit({ type: "command_output.delta", threadId: `thread:${sessionId}`, itemId: "cmd-new", chunk: "alive\n" });
+  await until("command output on replacement session", () =>
+    fx.of("command_output.frame").some((f) => String(f.text).includes("alive")),
+  );
+  assert.equal(harness.prompts.at(-1), "still here");
+});
+
+test("a chatty subagent keeps a bounded transcript, and its own log file is left alone", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  await harness.runtime.emit({
+    type: "subagent.updated",
+    threadId: `thread:${sessionId}`,
+    subagent: { id: "sa-1", threadId: `thread:${sessionId}`, childThreadId: "child-1", title: "scan", status: "running" },
+  });
+  for (let i = 0; i < 260; i += 1) {
+    await harness.runtime.emit({ type: "command_output.delta", threadId: "child-1", itemId: `c${i}`, chunk: `out ${i}\n` });
+  }
+  const snap = () => bridge.listExternalSubagents({ sessionId }).subagents[0];
+  await until("the last command", () => JSON.stringify(snap()?.entries ?? []).includes("out 259"));
+  // Wait for the persisted subagent log (which writes all retained entries, not the 80-entry snapshot slice)
+  // to verify the 200-entry retention cap actually evicted early entries.
+  const logPath = snap()?.logPath;
+  assert.ok(logPath, "expected managed subagent log file");
+  await until("flushed subagent transcript", () => {
+    try {
+      return NodeFS.readFileSync(logPath, "utf8").includes("out 259");
+    } catch {
+      return false;
+    }
+  });
+  const transcript = NodeFS.readFileSync(logPath, "utf8");
+  assert.ok(!transcript.includes("out 0\n"), "earliest entries should be evicted past the 200-entry cap");
+  assert.ok(transcript.includes("out 259"), "latest entry must be retained");
+
+  const log = NodePath.join(fx.root, "theirs.log");
+  NodeFS.writeFileSync(log, "keep me");
+  bridge.upsertExternalSubagent({ sessionId, subagentId: "ext", logPath: log });
+  await bridge.closeSession(sessionId);
+  assert.equal(NodeFS.readFileSync(log, "utf8"), "keep me");
+});
+
+test("child subagent provider turns and terminal events never end the parent turn or shift rewind", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1", uiTurn: 1 });
+  await until("root provider turn", () => harness.runtime.active !== null);
+  await settle();
+  // Emit child subagent provider turn + terminal event with a different providerThreadId.
+  await harness.runtime.emit({
+    type: "provider_turn.updated",
+    providerTurn: {
+      id: "child-turn-1",
+      providerThreadId: "pt-child-99",
+      status: "completed",
+      tokenUsage: { usedTokens: 999_999, maxTokens: 1_000_000, updatedAt: "2026-01-01T00:00:00.000Z" },
+    },
+  });
+  await harness.runtime.emit({
+    type: "turn.terminal",
+    providerThreadId: "pt-child-99",
+    providerTurnId: "child-turn-1",
+    status: "completed",
+    failure: null,
+  });
+  await settle();
+  // Parent turn must still be running and unaffected.
+  assert.equal(fx.of("turn.completed").length, 0);
+  const attached = (await bridge.attachSession(sessionId)).session as any;
+  assert.equal(attached.isRunning, true);
+  assert.notEqual(attached.usage?.tokenUsage?.usedTokens, 999_999);
+
+  await harness.runtime.finish();
+  await until("parent turn.completed", () => fx.of("turn.completed").length === 1);
+  await fx.turn(harness, sessionId, "u2", { uiTurn: 2 });
+  await bridge.rewindSession({ sessionId, turns: 1, totalVisibleTurns: 2 });
+  assert.deepEqual(harness.rollbacks, ["turn-1"], "child turn must not shift parent providerTurns");
+});
+
+test("a crashed harness clears pending background tasks so hasActiveWork returns to false", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, {
+    recoveryConfig: { autoResumeOnError: false },
+  });
+  await bridge.startTurn({ sessionId, text: "start server" });
+  await harness.runtime.emit({
+    type: "provider_thread.updated",
+    threadId: `thread:${sessionId}`,
+    providerThread: {
+      id: "pt-1",
+      appThreadId: `thread:${sessionId}`,
+      providerSessionId: "psess:fake",
+      nativeThreadRef: { nativeId: "native-1" },
+      status: "running",
+      pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command", label: "dev server", awaited: true }],
+    },
+  });
+  await until("background task tracked", () => {
+    const s = fx.of("background_tasks.updated").at(-1);
+    return Boolean(s && s.tasks.length === 1);
+  });
+  await harness.runtime.crash("harness crashed");
+  await until("turn failed", () => fx.of("turn.completed").length === 1);
+  assert.equal(bridge.hasActiveWork, false, "background tasks from a dead harness must not pin hasActiveWork");
+  const latestBg = fx.of("background_tasks.updated").at(-1);
+  assert.deepEqual(latestBg?.tasks, []);
+});
+
+test("withdrawing a prompt waiting on auto-compaction does not spawn a harness once compaction ends", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t, (h) => (h.canCompact = true));
+  await fx.turn(harness, sessionId, "u1");
+  await bridge.compactSession({ sessionId, backgroundAuto: true });
+  const withdrawn = bridge.startTurn({ sessionId, text: "do not run" });
+  await settle();
+  await bridge.interruptTurn({ sessionId, force: true });
+  assert.equal((await withdrawn).interrupted, true);
+  assert.equal(harness.runtimes.length, 1, "withdrawn start must not open a new runtime after force stop");
+  assert.deepEqual(harness.prompts, ["u1", "/compact"]);
+});
+
+test("session.attach reports isRunning true while a turn is still opening its harness", async (t) => {
+  const { harness, bridge, sessionId } = await setup(t, (h) => {
+    h.openStarted = Promise.withResolvers<void>();
+    h.openGate = Promise.withResolvers<void>();
+  });
+  const start = bridge.startTurn({ sessionId, text: "opening" });
+  await harness.openStarted!.promise;
+  const attached = (await bridge.attachSession(sessionId)).session as any;
+  assert.equal(attached.isRunning, true);
+  harness.openGate!.resolve();
+  await start;
+});
+
+test("subscribing twice to a command's output does not duplicate it", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "u1" });
+  const output = (chunk: string) =>
+    harness.runtime.emit({ type: "command_output.delta", threadId: `thread:${sessionId}`, itemId: "c1", chunk });
+  await output("one\n");
+  await settle();
+  bridge.subscribeCommand("client", sessionId, "c1");
+  await output("two\n");
+  await settle();
+  bridge.subscribeCommand("client", sessionId, "c1");
+  await output("three\n");
+  await new Promise((r) => setTimeout(r, 300));
+  let text = "";
+  for (const frame of fx.of("command_output.frame")) {
+    text = frame.kind === "replace" ? frame.text : text + frame.text;
+  }
+  assert.equal(text, "one\ntwo\nthree\n");
+});
+
+test("a command of the harness goes out as it is, and what we have to say waits for the next prompt", async (t) => {
+  const listsContext = (h: FakeHarness) => void (h.commands = [{ name: "context" }]);
+  const { harness, fx, sessionId } = await setup(t, listsContext, { headless: false });
+  await fx.turn(harness, sessionId, "//context");
+  await fx.turn(harness, sessionId, "/context all");
+  assert.deepEqual(harness.prompts, ["/context", "/context all"]);
+  assert.deepEqual(harness.modeNotes, [null, null]);
+  assert.equal(fx.of("turn.started")[0].text, "//context", "the user sees what they typed");
+
+  await fx.turn(harness, sessionId, "hello");
+  assert.equal(harness.prompts.at(-1), "hello");
+  assert.notEqual(harness.modeNotes.at(-1), null);
+});
+
+test("a command of the harness does not go into a running turn", async (t) => {
+  const { harness, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "work" });
+  await settle();
+  await assert.rejects(bridge.steerTurn({ sessionId, text: "//context" }), /when the turn finishes/);
+  assert.deepEqual(harness.steers, []);
+});
+
+const usage = (usedTokens: number, maxTokens = 1_000_000) => ({ usedTokens, maxTokens, updatedAt: "2026-01-01T00:00:00.000Z" });
+const COPY = { nativeThreadId: "copy", sourceNativeThreadId: "native-1", cutPoint: "m1", afterTokenCount: 9_000, tokensAtCut: 280_000 };
+const compactions = (fx: BridgeFixture) =>
+  fx.of("tool.updated").filter((p) => p.summary.actionKind === "compaction" && p.summary.status === "completed").length;
+/** The size that the user sees last: a number, null when unknown. */
+const shownSize = (fx: BridgeFixture) =>
+  fx.of("usage.updated").map((p) => p.tokenUsage?.usedTokens).filter((used) => used !== undefined).at(-1);
+
+test("the context is compacted where the harness would do it, if that is before the user's part of the window", async (t) => {
+  const { harness, fx, sessionId } = await setup(t, (h) => {
+    h.canCompact = true;
+    h.prepare = async () => COPY;
+    h.compactionPoint = 367_000;
+  });
+  // Far from 70% of the window, and also from three quarters of Claude's own point.
+  await fx.turn(harness, sessionId, "u1", { usage: usage(250_000) });
+  await until("the harness's own point", () => fx.of("usage.updated").at(-1).tokenUsage?.autoCompactThreshold === 367_000);
+  await settle();
+  assert.equal(harness.prepared, 0);
+  await fx.turn(harness, sessionId, "u2", { usage: usage(280_000) });
+  await until("a copy", () => harness.prepared === 1);
+  await settle();
+  assert.equal(harness.applied, 0, "ready, but not due");
+  await fx.turn(harness, sessionId, "u3", { usage: usage(290_000) });
+  await settle();
+  assert.equal(harness.applied, 0);
+
+  // Due, so the copy takes over without waiting for a prompt.
+  await fx.turn(harness, sessionId, "u4", { usage: usage(368_000) });
+  await until("the copy to take over", () => harness.applied === 1);
+  await settle();
+  assert.equal(harness.prepared, 1, "one summary was paid");
+  assert.equal(compactions(fx), 1, "the user sees it");
+  assert.equal(shownSize(fx), null, "the old size is not shown as the new one");
+  assert.deepEqual(harness.prompts, ["u1", "u2", "u3", "u4"]);
+  assert.equal(fx.of("session.status").at(-1).nativeThreadId, "copy-1");
+});
+
+for (const [why, configure] of [
+  ["make", (h: FakeHarness) => (h.prepare = async () => null)],
+  ["move to", (h: FakeHarness) => (h.refuseCopy = true)],
+] as const) {
+  test(`a harness that cannot ${why} a copy compacts the conversation itself`, async (t) => {
+    const { harness, fx, sessionId } = await setup(
+      t,
+      (h) => {
+        h.canCompact = true;
+        h.prepare = async () => COPY;
+        configure(h);
+      },
+      { autoCompactPercent: 70 },
+    );
+    await fx.turn(harness, sessionId, "u1", { usage: usage(720_000) });
+    await until("compaction", () => harness.prompts.at(-1) === "/compact");
+    await harness.runtime.finish("completed", { tokenUsage: usage(60_000) });
+    await until("the end of it", () => compactions(fx) === 1);
+    assert.equal(harness.prepared, 1, "tried once");
+    assert.equal(shownSize(fx), 60_000);
+  });
+}
+
+test("a harness with nothing to copy yet is asked again after the next turn, one that failed is not", async (t) => {
+  const { harness, fx, sessionId } = await setup(
+    t,
+    (h) => {
+      h.canCompact = true;
+      h.prepare = async () => null;
+    },
+    { autoCompactPercent: 70 },
+  );
+  const turn = async (text: string, size: number) => {
+    await fx.turn(harness, sessionId, text, { usage: usage(size) });
+    await settle();
+    return harness.prepared;
+  };
+  assert.equal(await turn("u1", 540_000), 1);
+  harness.prepare = () => Promise.reject(new Error("no summary"));
+  assert.equal(await turn("u2", 550_000), 2);
+  harness.prepare = async () => COPY;
+  assert.equal(await turn("u3", 560_000), 2);
+  assert.deepEqual(harness.prompts, ["u1", "u2", "u3"], "not due yet, so nothing is compacted in place either");
+});
+
+test("a command that outlives its turn is in the list until it ends", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "start server" });
+  const item = (status: string) =>
+    harness.runtime.emit({
+      type: "turn_item.updated",
+      turnItem: { id: "cmd-1", threadId: `thread:${sessionId}`, type: "command_execution", input: "npm run dev", status },
+    });
+  await item("running");
+  await harness.runtime.finish();
+  await until("the end of the turn", () => fx.of("turn.completed").length === 1);
+  assert.deepEqual(fx.of("turn.completed")[0].backgroundTasks.map((task: any) => task.command), ["npm run dev"]);
+  assert.equal(bridge.hasActiveWork, true);
+  await item("completed");
+  await until("its end", () => !bridge.hasActiveWork);
+  assert.deepEqual(fx.of("background_tasks.updated").at(-1).tasks, []);
+});
+
+test("a stopped task does not come back when the harness lists it once more", async (t) => {
+  const stopped: Array<string> = [];
+  const { harness, fx, bridge, sessionId } = await setup(t, (h) => (h.stopTask = (id) => void stopped.push(id)));
+  await bridge.startTurn({ sessionId, text: "start both" });
+  const { providerThread } = harness.runtime.active!.input;
+  const pendingBackgroundTasks = ["b1", "b2"].map((taskId) => ({ taskId, kind: "command", description: taskId }));
+  const list = () => harness.runtime.emit({ type: "provider_thread.updated", providerThread: { ...providerThread, pendingBackgroundTasks } });
+  await list();
+  await harness.runtime.finish();
+  await until("the end of the turn", () => fx.of("turn.completed").length === 1);
+  assert.deepEqual(await bridge.stopBackgroundTask({ sessionId, taskId: "b1" }), { ok: true, method: "stopTask" });
+  await list();
+  await settle();
+  assert.deepEqual(stopped, ["b1"]);
+  assert.equal(harness.interrupts, 0, "the harness is not restarted");
+  assert.deepEqual(fx.of("provider_thread.updated").at(-1).backgroundTasks.map((task: any) => task.taskId), ["b2"]);
+});
+
+test("a copy waits while something runs in the background", async (t) => {
+  const { harness, fx, sessionId } = await setup(
+    t,
+    (h) => {
+      h.canCompact = true;
+      h.prepare = async () => COPY;
+    },
+    { autoCompactPercent: 70 },
+  );
+  const { active } = (await fx.bridge.startTurn({ sessionId, text: "u1" }), await until("it", () => harness.runtime.active !== null), harness.runtime);
+  const task = { id: "b1", taskId: "b1", kind: "command", title: "tail", status: "running" };
+  await harness.runtime.emit({
+    type: "provider_thread.updated",
+    providerThread: { ...active!.input.providerThread, pendingBackgroundTasks: [task] },
+  });
+  await harness.runtime.finish("completed", { tokenUsage: usage(720_000) });
+  await until("a copy", () => harness.prepared === 1);
+  await settle();
+  assert.equal(harness.applied, 0);
+  assert.deepEqual(harness.prompts, ["u1"]);
+});
+
+test("a compaction that leaves too much is not repeated after every turn", async (t) => {
+  const { harness, fx, sessionId } = await setup(t, (h) => (h.canCompact = true), { autoCompactPercent: 20 });
+  const compacting = () => harness.prompts.filter((p) => p === "/compact").length;
+  await fx.turn(harness, sessionId, "u1", { usage: usage(50_000, 200_000) });
+  await until("compaction", () => compacting() === 1);
+  // The size it reports counts the summary's own request, as Antigravity's does.
+  await harness.runtime.finish("completed", { tokenUsage: usage(52_000, 200_000) });
+  await settle();
+  for (const [text, size, times] of [["u2", 45_000, 1], ["u3", 54_000, 1], ["u4", 63_000, 2]] as const) {
+    await fx.turn(harness, sessionId, text, { usage: usage(size, 200_000) });
+    await settle();
+    assert.equal(compacting(), times, `after ${text}`);
+  }
+});
+
+test("a compaction that shows only in the size after the next turn does not put off the one after it", async (t) => {
+  const { harness, fx, sessionId } = await setup(t, (h) => (h.canCompact = true), { autoCompactPercent: 70 });
+  const compacting = () => harness.prompts.filter((p) => p === "/compact").length;
+  await fx.turn(harness, sessionId, "u1", { usage: usage(145_000, 200_000) });
+  await until("compaction", () => compacting() === 1);
+  await harness.runtime.finish("completed", { tokenUsage: usage(145_000, 200_000) });
+  await settle();
+  for (const [text, size, times] of [["u2", 20_000, 1], ["u3", 139_000, 1], ["u4", 141_000, 2]] as const) {
+    await fx.turn(harness, sessionId, text, { usage: usage(size, 200_000) });
+    await settle();
+    assert.equal(compacting(), times, `after ${text}`);
+  }
+});
+
+test("a plan is shown as a plan, and not as steps too", async (t) => {
+  const { harness, fx, bridge, sessionId } = await setup(t);
+  await bridge.startTurn({ sessionId, text: "plan it" });
+  await until("the provider turn", () => harness.runtime.active !== null);
+  const { input, id } = harness.runtime.active!;
+  const step = (turnItem: Record<string, unknown>) =>
+    harness.runtime.emit({
+      type: "turn_item.updated",
+      turnItem: { threadId: input.threadId, providerThreadId: input.providerThread.id, providerTurnId: id, ...turnItem },
+    });
+  await step({ id: "t1", type: "dynamic_tool", toolName: "ExitPlanMode", status: "failed", input: {} });
+  await step({ id: "p1", type: "proposed_plan", status: "completed", markdown: "1. Do it" });
+  await step({ id: "t2", type: "dynamic_tool", toolName: "Lookup", status: "completed", input: {} });
+  await harness.runtime.finish("completed");
+  await until("turn.completed", () => fx.of("turn.completed").length === 1);
+  assert.deepEqual(fx.of("tool.updated").map((p) => p.itemId ?? p.summary.itemId ?? p.summary.id), ["t2"]);
+});
+
+test("a compaction whose result the harness does not tell leaves the size unknown until the next turn", async (t) => {
+  const { harness, fx, sessionId } = await setup(t, (h) => (h.canCompact = true), { autoCompactPercent: 70 });
+  await fx.turn(harness, sessionId, "u1", { usage: usage(720_000) });
+  await until("compaction", () => harness.runtime.active !== null && harness.prompts.at(-1) === "/compact");
+  const { input, id } = harness.runtime.active!;
+  // Antigravity's last size is that of the request for the summary.
+  await harness.runtime.emit({
+    type: "provider_thread.updated",
+    providerThread: { ...input.providerThread, contextUsage: usage(730_000) },
+  });
+  await harness.runtime.emit({
+    type: "turn_item.updated",
+    turnItem: {
+      id: "c1", type: "compaction", status: "completed", title: "Context compacted",
+      threadId: input.threadId, providerThreadId: input.providerThread.id, providerTurnId: id,
+    },
+  });
+  await harness.runtime.finish("completed", { turnTokenUsage: { inputTokens: 730_000, outputTokens: 900 } });
+  await until("the end of it", () => fx.of("turn.completed").at(-1).isBackgroundCompaction === true);
+  await settle();
+  assert.equal(compactions(fx), 1);
+  assert.equal(shownSize(fx), null);
+  await fx.turn(harness, sessionId, "u2", { usage: usage(40_000) });
+  assert.equal(shownSize(fx), 40_000);
+  assert.equal(harness.prompts.at(-1), "u2");
+});
+
+test("Claude uses its own native background compaction instead of upstream fork-compaction or client /compact", async (t) => {
+  const harness = new FakeHarness("claudeAgent");
+  harness.canCompact = true;
+  harness.prepare = async () => COPY;
+  harness.compactionPoint = 367_000;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const created = await fx.bridge.createSession({
+    driver: "claudeAgent",
+    cwd: "/tmp",
+    headless: true,
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 70,
+  });
+  assert.equal(created.compactionMode, "native_background");
+  await fx.turn(harness, created.sessionId, "u1", { usage: usage(400_000) });
+  await settle();
+  assert.equal(
+    harness.lastOpenBackgroundCompaction,
+    false,
+    "ClaudeAdapter receives backgroundCompaction=false so it never disables Claude's native precompute",
+  );
+  assert.equal(harness.prepared, 0, "bridge never forks/prepares compaction on Claude");
+  assert.deepEqual(harness.prompts, ["u1"], "bridge never injects /compact turns on Claude");
+  const ctx = fx.bridge.inspectSessionContext(created.sessionId);
+  assert.equal(ctx.compactionMode, "native_background");
+  assert.equal(ctx.claudeNativeSettings?.precomputeCompactionEnabled, true);
+  assert.equal(ctx.claudeNativeSettings?.autoCompactWindow, 733_000);
+});
+
+test("Codex uses its own native async compaction and never gets client /compact turns", async (t) => {
+  const harness = new FakeHarness("codex");
+  harness.canCompact = true;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const created = await fx.bridge.createSession({
+    driver: "codex",
+    cwd: "/tmp",
+    headless: true,
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 70,
+  });
+  assert.equal(created.compactionMode, "native_background");
+  await fx.turn(harness, created.sessionId, "u1", { usage: usage(800_000) });
+  await settle();
+  assert.equal(harness.lastOpenBackgroundCompaction, true);
+  assert.deepEqual(harness.prompts, ["u1"], "bridge never injects /compact turns on Codex");
+});
+
+test("Pi prepared fallback keeps its copy installed without discarding or forcing /compact", async (t) => {
+  const harness = new FakeHarness("pi");
+  harness.canCompact = true;
+  harness.prepare = async () => COPY;
+  harness.noApply = true;
+  harness.compactionPoint = 367_000;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const created = await fx.bridge.createSession({
+    driver: "pi",
+    cwd: "/tmp",
+    headless: true,
+    backgroundCompactionEnabled: true,
+  });
+  assert.equal(created.compactionMode, "prepared_fallback");
+  await fx.turn(harness, created.sessionId, "u1", { usage: usage(300_000) });
+  await until("Pi prepares copy", () => harness.prepared === 1);
+  await fx.turn(harness, created.sessionId, "u2", { usage: usage(370_000) });
+  await settle();
+  assert.equal(harness.discarded, 0, "bridge must not discard Pi's extension-installed summary");
+  assert.deepEqual(harness.prompts, ["u1", "u2"], "bridge must not force a blocking /compact on Pi");
+});
+
+test("native_auto_only harness with default Auto threshold leaves native auto-compaction untouched", async (t) => {
+  const harness = new FakeHarness("cursor");
+  harness.canCompact = true;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const created = await fx.bridge.createSession({
+    driver: "cursor",
+    cwd: "/tmp",
+    headless: true,
+    backgroundCompactionEnabled: true,
+  });
+  assert.equal(created.compactionMode, "native_auto_only");
+  await fx.turn(harness, created.sessionId, "u1", { usage: usage(850_000) });
+  await settle();
+  assert.deepEqual(harness.prompts, ["u1"], "Auto threshold does not inject blocking /compact turns");
+});

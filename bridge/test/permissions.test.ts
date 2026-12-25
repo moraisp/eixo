@@ -1,0 +1,317 @@
+// What the bridge does with the requests of a harness in each permission mode, and with its own.
+import assert from "node:assert/strict";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import test, { type TestContext } from "node:test";
+
+import { BridgeFixture, FakeHarness, until } from "./fakeDriver.ts";
+
+const settle = () => new Promise((r) => setTimeout(r, 40));
+const SECRET = "correct horse 7";
+
+async function setup(t: TestContext, { driver = "fake", runtimeMode = "approval-required", ...session }: Record<string, any> = {}) {
+  const harness = new FakeHarness(driver);
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const { sessionId } = await fx.bridge.createSession({ driver, cwd: fx.root, runtimeMode, mediaEnabled: false, ...session });
+  await fx.bridge.startTurn({ sessionId, text: "u1" });
+  await until("the provider turn", () => harness.runtime.active !== null);
+  await settle();
+  /** The harness asks for something, with the details in a second event as upstream sends them. */
+  const ask = async (id: string, kind = "command", detail: Record<string, unknown> = {}) => {
+    const { threadId } = harness.runtime.active!.input;
+    const runtimeRequest = { id, providerTurnId: harness.runtime.active!.id, kind, status: "pending" };
+    await harness.runtime.emit({ type: "runtime_request.updated", runtimeRequest });
+    await harness.runtime.emit({
+      type: "turn_item.updated",
+      turnItem: { id: `item-${id}`, threadId, type: "approval_request", status: "waiting", requestId: id, requestKind: kind, prompt: "do it", ...detail },
+    });
+    await settle();
+  };
+  const shown = (id?: string) =>
+    fx.of("runtime_request.updated").map((p) => p.request).filter((r) => r.status === "pending" && (!id || r.id === id));
+  const answers = () => harness.responses.map((r) => `${r.requestId}:${r.decision}`);
+  return { harness, fx, bridge: fx.bridge, sessionId, ask, shown, answers };
+}
+
+/** Calls a tool of the bridge's MCP server the way a harness does. */
+async function callTool(harness: FakeHarness, sessionId: string, name: string, args: Record<string, unknown>, signal?: AbortSignal) {
+  const mcp = await harness.mcpSession(sessionId);
+  const response = await fetch(mcp.endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: mcp.authorizationHeader },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: name === "" ? "tools/list" : "tools/call", params: { name, arguments: args } }),
+    ...(signal ? { signal } : {}),
+  });
+  return ((await response.json()) as any).result;
+}
+
+test("a request reaches the screen once, with its details", async (t) => {
+  const { ask, shown, answers } = await setup(t);
+  await ask("r1", "command", { prompt: "touch a", reason: "because" });
+  assert.equal(shown().length, 1);
+  assert.deepEqual([shown()[0].prompt, shown()[0].reason], ["touch a", "because"]);
+  assert.deepEqual(answers(), []);
+});
+
+test("Plan refuses edits unseen and still asks about commands", async (t) => {
+  const { ask, shown, answers } = await setup(t, { runtimeMode: "full-access", interactionMode: "plan" });
+  await ask("r1", "file-change");
+  await ask("r2", "command");
+  assert.deepEqual(answers(), ["r1:decline"]);
+  assert.deepEqual(shown().map((r) => r.id), ["r2"]);
+});
+
+test("in Bypass only a harness's own safety check asks, and it says so", async (t) => {
+  const { ask, shown, answers, bridge } = await setup(t, { runtimeMode: "full-access" });
+  await ask("r1", "command", { reason: "Removal safety check: rm on /" });
+  assert.equal(shown("r1")[0].fullAccessOverride, "provider_check");
+  await bridge.setPermissions({ safetyPrompts: "deny" });
+  await ask("r2", "command", { fullAccessOverride: "ask_rule" });
+  assert.deepEqual(shown("r2"), []);
+  assert.deepEqual(answers(), ["r2:decline"]);
+});
+
+test("Bypass for all lets waiting requests go, but not questions and safety checks", async (t) => {
+  const { ask, shown, answers, bridge, fx, harness, sessionId } = await setup(t);
+  await ask("r1");
+  await ask("r2", "command", { fullAccessOverride: "provider_check" });
+  await ask("q1", "user_input");
+  await bridge.setPermissions({ bypassAll: true });
+  await settle();
+  assert.deepEqual(answers(), ["r1:accept"]);
+  assert.deepEqual(fx.of("permissions.updated"), [{ bypassAll: true }]);
+  assert.equal(fx.of("session.status").at(-1).bypassAll, true);
+  assert.equal(fx.of("runtime_request.updated").at(-1).request.status, "resolved");
+  // The turn began in Ask, so its harness goes on asking. We answer for the user.
+  await ask("r3", "file-change");
+  assert.deepEqual(answers(), ["r1:accept", "r3:accept"]);
+  assert.equal(shown("r3").length, 0);
+
+  await harness.runtime.finish();
+  await until("the turn to end", () => fx.of("turn.completed").length === 1);
+  await fx.turn(harness, sessionId, "u2");
+  assert.deepEqual(harness.modeNotes, ["Ask", "Bypass"]);
+  await fx.turn(harness, sessionId, "u3");
+  assert.equal(harness.modeNotes.at(-1), null, "said once");
+});
+
+test("a stricter mode waits for the next turn and says so", async (t) => {
+  const { bridge, sessionId, harness, fx } = await setup(t, { runtimeMode: "full-access" });
+  const changed = await bridge.setMode({ sessionId, runtimeMode: "approval-required" });
+  assert.equal((changed as any).modeNextTurn, true);
+  const plan = await bridge.setMode({ sessionId, interactionMode: "plan" });
+  assert.deepEqual([plan.ok, (plan as any).runtimeMode], [true, "approval-required"]);
+  await harness.runtime.finish();
+  await until("the turn to end", () => fx.of("turn.completed").length === 1);
+  await fx.turn(harness, sessionId, "u2");
+  assert.equal(harness.modeNotes.at(-1), "Plan");
+});
+
+test("a headless prompt goes out as it is, except in plan mode", async (t) => {
+  for (const [mode, notes] of [
+    [{ runtimeMode: "full-access" }, [null]],
+    [{ interactionMode: "plan" }, ["Plan"]],
+  ] as const) {
+    const { harness } = await setup(t, { ...mode, headless: true });
+    assert.deepEqual(harness.modeNotes, notes);
+  }
+});
+
+test("agy's 'for this session' is kept by us and ends with the mode", async (t) => {
+  const { ask, shown, answers, bridge, sessionId } = await setup(t, { driver: "antigravity" });
+  const options = [{ decision: "accept", label: "Allow once" }, { decision: "decline", label: "Deny" }];
+  await ask("r1", "command", { options });
+  assert.deepEqual(shown("r1")[0].options.map((o: any) => o.decision), ["accept", "acceptForSession", "decline"]);
+  await bridge.respondToRequest({ sessionId, requestId: "r1", decision: "acceptForSession" });
+  await ask("r2");
+  await ask("r3", "file-change");
+  assert.deepEqual(answers(), ["r1:accept", "r2:accept"]);
+  assert.deepEqual(shown().map((r) => r.id), ["r1", "r3"]);
+  await bridge.setMode({ sessionId, runtimeMode: "auto-accept-edits" });
+  await ask("r4");
+  assert.equal(shown("r4").length, 1);
+});
+
+test("Codex's 'for this session' covers its subagents, says what it covers, and not the next safety check", async (t) => {
+  const { ask, shown, answers, bridge, sessionId } = await setup(t, { driver: "codex" });
+  await ask("r1", "command", { prompt: "touch a" });
+  assert.deepEqual(shown("r1")[0].options.map((o: any) => o.label), ["Allow", "Allow all commands this session", "Deny"]);
+  await bridge.respondToRequest({ sessionId, requestId: "r1", decision: "acceptForSession" });
+  // Codex would keep it for one thread, and a subagent is another one.
+  await ask("r2", "command", { prompt: "touch b" });
+  await ask("r3", "file-change");
+  assert.deepEqual(answers(), ["r1:accept", "r2:accept"]);
+  await ask("r4", "command", { fullAccessOverride: "provider_check" });
+  assert.deepEqual(shown("r4")[0].options.map((o: any) => o.decision), ["accept", "decline"]);
+  assert.deepEqual(shown().map((r) => r.id), ["r1", "r3", "r4"]);
+});
+
+test("Claude's 'for this session' outlives its process, for the same command only", async (t) => {
+  const { ask, shown, answers, bridge, sessionId } = await setup(t, { driver: "claudeAgent" });
+  await ask("r1", "command", { prompt: "touch a" });
+  assert.equal(shown("r1")[0].options, undefined, "Claude's own words stay");
+  await bridge.respondToRequest({ sessionId, requestId: "r1", decision: "acceptForSession" });
+  await ask("e1", "file-change", { prompt: "Edit a" });
+  await bridge.respondToRequest({ sessionId, requestId: "e1", decision: "acceptForSession" });
+  // Its process was closed in the meantime, so it asks again.
+  await ask("r2", "command", { prompt: "touch a" });
+  await ask("r3", "command", { prompt: "touch a; touch b" });
+  await ask("r4", "command", { prompt: "touch a", reason: "Outside of the sandbox" });
+  await ask("r5", "command", { prompt: "touch a", fullAccessOverride: "provider_check" });
+  await ask("e2", "file-change", { prompt: "Edit a" });
+  assert.deepEqual(answers(), ["r1:acceptForSession", "e1:acceptForSession", "r2:accept"]);
+  assert.deepEqual(shown().map((r) => r.id), ["r1", "e1", "r3", "r4", "r5", "e2"]);
+  await bridge.setMode({ sessionId, runtimeMode: "auto-accept-edits" });
+  await ask("r6", "command", { prompt: "touch a" });
+  assert.equal(shown("r6").length, 1);
+});
+
+test("Cursor's hook asks us, and closing it takes the card away", async (t) => {
+  const { harness, fx, bridge, sessionId, shown } = await setup(t, { driver: "cursor" });
+  const call = (tool_name: string, tool_input: object, conversation_id = "native-1", signal?: AbortSignal) =>
+    bridge.checkToolCall({ harness: "cursor", event: { conversation_id, tool_name, tool_input } }, signal);
+  assert.equal((await call("Shell", { command: "touch a" }, "someone-else")).verdict, "deny");
+  assert.equal((await call("Read", { file_path: "a" })).verdict, "allow");
+
+  const allowed = call("Shell", { command: "touch a" });
+  await until("the card", () => shown().length === 1);
+  assert.equal(shown()[0].prompt, "touch a");
+  await bridge.respondToRequest({ sessionId, requestId: shown()[0].id, decision: "acceptForSession" });
+  assert.equal((await allowed).verdict, "allow");
+  assert.equal((await call("Shell", { command: "touch b" })).verdict, "allow");
+
+  const refused = call("Write", { file_path: "a", content: "x" });
+  await until("the second card", () => shown().length === 2);
+  await bridge.respondToRequest({ sessionId, requestId: shown()[1].id, decision: "decline", feedback: "not there" });
+  assert.deepEqual(await refused, { verdict: "deny", message: "The user declined this and said: not there" });
+
+  const gone = new AbortController();
+  const dropped = call("Delete", { path: "a" }, "native-1", gone.signal);
+  await until("the third card", () => shown().length === 3);
+  assert.equal(bridge.hasActiveWork, true);
+  gone.abort();
+  assert.equal((await dropped).verdict, "deny");
+  assert.deepEqual(fx.of("runtime_request.updated").at(-1).request.status, "cancelled");
+
+  await bridge.setMode({ sessionId, interactionMode: "plan" });
+  assert.match((await call("Write", { file_path: "a" })).message!, /read-only/);
+  assert.equal(harness.responses.length, 0);
+});
+
+test("ask_user puts Cursor's questions to the user", async (t) => {
+  const { harness, bridge, sessionId, shown } = await setup(t, { driver: "cursor" });
+  const tools = (await callTool(harness, sessionId, "", {})).tools.map((tool: any) => tool.name);
+  assert.deepEqual(tools, ["run_with_secret", "ask_user"]);
+  const answer = callTool(harness, sessionId, "ask_user", { questions: [{ question: "Which color?", options: ["Red", "Blue"] }] });
+  await until("the question", () => shown().length === 1);
+  const { id, questions } = shown()[0];
+  assert.equal(questions[0].allowCustomAnswer, true);
+  await bridge.respondToRequest({ sessionId, requestId: id, answers: { q1: "Teal" } });
+  assert.equal((await answer).content[0].text, "Which color?\n→ Teal");
+});
+
+test("Cursor's hook waits for the user in place of our tools, which Cursor would give up on", async (t) => {
+  const { harness, fx, bridge, sessionId, shown } = await setup(t, { driver: "cursor" });
+  const args = { argv: ["wc", "-c"], delivery: "stdin", reason: "r", label: "key" };
+  const hook = bridge.checkToolCall({ harness: "cursor", event: { conversation_id: "native-1", tool_name: "MCP:run_with_secret", tool_input: args } });
+  await until("the card", () => shown().length === 1);
+  await bridge.respondToRequest({ sessionId, requestId: shown()[0].id, decision: "accept", secret: "abc" });
+  assert.equal((await hook).verdict, "allow");
+  const reordered = { label: "key", reason: "r", delivery: "stdin", argv: ["wc", "-c"] };
+  assert.match((await callTool(harness, sessionId, "run_with_secret", reordered)).content[0].text, /^4\n/);
+  assert.equal(shown().length, 1);
+  // The answer counted for one call.
+  const gone = new AbortController();
+  const next = callTool(harness, sessionId, "run_with_secret", args, gone.signal).catch(() => "gone");
+  await until("a new card", () => shown().length === 2);
+  gone.abort();
+  assert.equal(await next, "gone");
+  await until("the card to go", () => fx.of("runtime_request.updated").at(-1).request.status === "cancelled");
+});
+
+test("a secret goes to its command and nowhere else", async (t) => {
+  const { harness, fx, bridge, sessionId, shown } = await setup(t);
+  const logged: Array<unknown> = [];
+  for (const method of ["log", "error", "warn"] as const) {
+    t.mock.method(console, method, (...args: Array<unknown>) => void logged.push(...args.map(String)));
+  }
+  const args = { argv: ["sh", "-c", 'read -r s; printf %s "$s" | wc -c; echo "$s"; printf %s "$s" | base64'], delivery: "stdin", reason: "To test", label: "npm token" };
+  const answer = callTool(harness, sessionId, "run_with_secret", args);
+  await until("the card", () => shown().length === 1);
+  const card = shown()[0];
+  assert.deepEqual([card.kind, card.prompt, card.reason], ["secret", "npm token", "To test"]);
+  assert.deepEqual(card.secret.argv, args.argv);
+  await bridge.respondToRequest({ sessionId, requestId: card.id, decision: "accept", secret: SECRET });
+  const result = await answer;
+  assert.match(result.content[0].text, new RegExp(`^${SECRET.length}\n\\[secret\\]\n\\S*\\[secret\\]\\S*\n\\[exit code 0\\]$`));
+
+  // Nothing that is kept or sent has it, in any form.
+  const seen = JSON.stringify([fx.events, logged, harness.prompts, harness.responses, result, (await bridge.attachSession(sessionId)) as any]);
+  const files = (NodeFS.readdirSync(fx.root, { recursive: true, withFileTypes: true }) as Array<NodeFS.Dirent>)
+    .filter((entry) => entry.isFile())
+    .map((entry) => NodeFS.readFileSync(NodePath.join(entry.parentPath, entry.name), "utf8"));
+  for (const form of [SECRET, encodeURIComponent(SECRET), Buffer.from(SECRET).toString("base64").slice(0, -2)]) {
+    assert.ok(!seen.includes(form));
+    assert.ok(!files.some((file) => file.includes(form)));
+  }
+});
+
+test("no secret is asked for in Plan, without a user, or after a no", async (t) => {
+  const { harness, bridge, sessionId, shown } = await setup(t, { runtimeMode: "full-access" });
+  const args = { argv: ["touch", "ran"], delivery: "stdin", reason: "r" };
+  const answer = callTool(harness, sessionId, "run_with_secret", args);
+  await until("the card, even in Bypass", () => shown().length === 1);
+  await bridge.setPermissions({ bypassAll: true });
+  await bridge.respondToRequest({ sessionId, requestId: shown()[0].id, decision: "decline", feedback: "use the other key" });
+  const refused = await answer;
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /declined and said: use the other key/);
+  await bridge.setMode({ sessionId, interactionMode: "plan" });
+  assert.match((await callTool(harness, sessionId, "run_with_secret", args)).content[0].text, /read-only/);
+  assert.equal(shown().length, 1);
+  assert.ok(!NodeFS.existsSync(NodePath.join(bridge.inspectSessionContext(sessionId) ? harness.policy.cwd : "", "ran")));
+
+  const { sessionId: alone } = await bridge.createSession({ driver: "fake", cwd: "/tmp", headless: true });
+  await bridge.startTurn({ sessionId: alone, text: "u1" });
+  assert.equal(await harness.mcpSession(alone), undefined);
+  assert.equal(harness.policy.environment, undefined);
+});
+
+test("askpass finds its session, tells sudo from others, and notices a second try", async (t) => {
+  const { fx, bridge, sessionId, shown, harness } = await setup(t);
+  const { SUDO_ASKPASS, EIXO_SECRET_SESSION } = harness.policy.environment;
+  assert.ok(SUDO_ASKPASS && EIXO_SECRET_SESSION);
+  const signal = new AbortController().signal;
+  await assert.rejects(bridge.askpass({ session: "gone", pid: process.pid, prompt: "Password:" }, signal), /No open session/);
+  for (const again of [false, true]) {
+    const answer = bridge.askpass({ session: sessionId, pid: process.pid, prompt: "[sudo] password for me:" }, signal);
+    await until("the card", () => shown().length === (again ? 2 : 1));
+    const { secret, id } = shown().at(-1);
+    assert.equal(secret.from, "program", "a program that only says it is sudo");
+    assert.match(secret.warnings[0], /not sudo/);
+    assert.equal(secret.again, again);
+    await bridge.respondToRequest({ sessionId, requestId: id, decision: "accept", secret: SECRET });
+    assert.deepEqual(await answer, { secret: SECRET });
+  }
+  assert.ok(!JSON.stringify(fx.events).includes(SECRET));
+  assert.deepEqual(await bridge.askpass({ ticket: "made-up", pid: 1 }, signal), { declined: true });
+});
+
+test("the user's own dialog comes before our card", async (t) => {
+  const { harness, fx, bridge, sessionId, shown } = await setup(t);
+  const request = NodePath.join(fx.root, "request.json");
+  await bridge.setPermissions({ secretHook: `cat > '${request}'; echo from-hook` });
+  const args = { argv: ["wc", "-c"], delivery: "stdin", reason: "r", label: "key" };
+  assert.match((await callTool(harness, sessionId, "run_with_secret", args)).content[0].text, /^10\n/);
+  const told = JSON.parse(NodeFS.readFileSync(request, "utf8"));
+  assert.deepEqual([told.prompt, told.argv, told.harness], ["key", args.argv, "fake"]);
+  await bridge.setPermissions({ secretHook: "exit 1" });
+  assert.match((await callTool(harness, sessionId, "run_with_secret", args)).content[0].text, /declined/);
+  assert.equal(shown().length, 0);
+  await bridge.setPermissions({ secretHook: "exit 7" });
+  const answer = callTool(harness, sessionId, "run_with_secret", args);
+  await until("our card", () => shown().length === 1);
+  await bridge.respondToRequest({ sessionId, requestId: shown()[0].id, decision: "cancel" });
+  assert.match((await answer).content[0].text, /declined/);
+});
