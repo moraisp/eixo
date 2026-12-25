@@ -46,7 +46,9 @@ your list replaces all of it:
     { "text": "{executors}", "separator": " " },
     "{folder} {worktree} {branch}",
     "{context}",
-    "{usage}"
+    "{usage}",
+    "{fill}",
+    { "text": "[?]", "click": "help" }
   ],
   "composer_corner": "{mode}",
   "bar_separator": "  │  ",
@@ -98,6 +100,8 @@ and add `{mode}` as the last entry of `bar`:
     "{folder} {worktree} {branch}",
     "{context}",
     "{usage}",
+    "{fill}",
+    { "text": "[?]", "click": "help" },
     "{mode}"
   ]
 }

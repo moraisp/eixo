@@ -42,9 +42,6 @@ pub const HELP_MENU_ITEMS: &[(&str, &str, &str)] = &[
     ("compact", "/compact", "Compact thread context"),
     ("reload", "/reload", "Hot-reload TUI & bridge"),
     ("stash", "Ctrl+S", "Stash / restore draft"),
-    ("copy", "Ctrl+C", "Copy selection (or clear/quit)"),
-    ("select-all", "Ctrl+A", "Select all in composer"),
-    ("paste", "Ctrl+V", "Paste image, file, or text"),
     ("quit", "Ctrl+D", "Quit cleanly"),
 ];
 

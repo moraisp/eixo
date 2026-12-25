@@ -950,7 +950,7 @@ pub(super) fn handle_overlay_key(
             KeyCode::Down | KeyCode::Char('j') => app.doc_scroll = app.doc_scroll.saturating_add(1),
             KeyCode::PageUp => app.doc_scroll = app.doc_scroll.saturating_sub(15),
             KeyCode::PageDown => app.doc_scroll = app.doc_scroll.saturating_add(15),
-            KeyCode::Char('c') | KeyCode::Char('y') => {
+            KeyCode::Char('c' | 'C') | KeyCode::Char('y') => {
                 doc_modal_copy_action(app, proto);
             }
             KeyCode::Char('o') => {

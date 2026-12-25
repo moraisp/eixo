@@ -151,6 +151,12 @@ pub fn default_bar() -> Vec<BarEntry> {
         "{folder} {worktree} {branch}".into(),
         "{context}".into(),
         "{usage}".into(),
+        FILL.into(),
+        BarEntry {
+            text: "[?]".into(),
+            click: "help".into(),
+            ..Default::default()
+        },
     ]
 }
 

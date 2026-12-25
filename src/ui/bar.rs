@@ -710,11 +710,24 @@ pub fn bar_layout(app: &AppState, width: u16, kitty_enabled: bool) -> BarLayout 
                 };
                 let before = Chip::new(before, muted);
                 if row.has_chip() && row.width + before.width + chip.width > avail {
-                    rows.push(Row::default());
+                    let trailing_fill =
+                        matches!(rows.last().unwrap().cells.last(), Some(Cell::Fill));
+                    if trailing_fill {
+                        let prev = rows.last_mut().expect("there is a row");
+                        prev.cells.pop();
+                        prev.width = prev.width.saturating_sub(1);
+                    }
+                    let mut next = Row::default();
+                    if trailing_fill && chip.width < avail {
+                        next.cells.push(Cell::Fill);
+                        next.width = 1;
+                    }
+                    rows.push(next);
                 }
                 let row = rows.last_mut().expect("there is a row");
+                let needs_sep = matches!(row.cells.last(), Some(Cell::Chip(_)));
                 row.width += chip.width;
-                if !row.cells.is_empty() {
+                if needs_sep {
                     row.width += before.width;
                     row.cells.push(Cell::Chip(before));
                 }
@@ -918,16 +931,24 @@ mod tests {
     #[test]
     fn the_default_bar_shows_the_session_wide_and_narrow() {
         let app = app();
-        assert_eq!(
-            row(&app, 160),
-            "◈ [GPT-6.2-Sol ◐ low]  │  eixo ⎇ wt-ui git:(main)  │  \
-             ▍░░░░░░│░░░ 4% (18.8k/475k)  │  5h 19%"
+        let wide = row(&app, 160);
+        assert_eq!(wide.width(), 158, "{wide:?}");
+        assert!(
+            wide.starts_with(
+                "◈ [GPT-6.2-Sol ◐ low]  │  eixo ⎇ wt-ui git:(main)  │  \
+                 ▍░░░░░░│░░░ 4% (18.8k/475k)  │  5h 19%  "
+            ),
+            "{wide:?}"
         );
+        assert!(wide.ends_with(" [?]"), "{wide:?}");
         let narrow = rows(&app, 46);
         assert!(narrow.len() >= 2 && narrow.len() <= 4, "{narrow:?}");
         assert!(narrow.iter().all(|row| row.width() <= 46), "{narrow:?}");
         assert_eq!(narrow[0], " ◈ [GPT-6.2-Sol ◐ low]");
-        assert!(narrow[2].ends_with(" · 5h 19%"), "{narrow:?}");
+        assert!(
+            narrow[2].contains(" · 5h 19%") && narrow[2].ends_with(" [?]"),
+            "{narrow:?}"
+        );
 
         let hits = bar_layout(&app, 160, false).hits;
         let place = |hit: UiHit| {
@@ -941,6 +962,7 @@ mod tests {
             place(UiHit::CycleEffort),
             place(UiHit::OpenContext),
             place(UiHit::Run("/usage".into())),
+            place(UiHit::Run("help".into())),
         ];
         assert!(
             inside.windows(2).all(|pair| pair[0].2 <= pair[1].1),
@@ -1033,6 +1055,22 @@ mod tests {
         assert_eq!(row(&app, 160), "a  │  b");
         with_bar(&mut app, &[]);
         assert_eq!(rows(&app, 160), [" "]);
+
+        // A wrapped right-aligned entry keeps its fill on the new row and leaves no trailing spaces.
+        app.settings.bar = vec![
+            "a".repeat(38).as_str().into(),
+            FILL.into(),
+            BarEntry {
+                text: "[?]".into(),
+                click: "help".into(),
+                ..Default::default()
+            },
+        ];
+        let wrapped = rows(&app, 40);
+        assert_eq!(wrapped.len(), 2, "{wrapped:?}");
+        assert_eq!(wrapped[0], format!(" {}", "a".repeat(38)));
+        assert!(wrapped[1].ends_with(" [?]"), "{wrapped:?}");
+        assert_eq!(wrapped[1].width(), 39, "{wrapped:?}");
     }
 
     #[test]

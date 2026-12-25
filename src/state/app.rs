@@ -3553,6 +3553,137 @@ impl AppState {
         self.move_composer_cursor_to(target, true);
     }
 
+    pub fn move_cursor_doc_start(&mut self, extend: bool) {
+        self.move_composer_cursor_to(0, extend);
+    }
+
+    pub fn move_cursor_doc_end(&mut self, extend: bool) {
+        self.move_composer_cursor_to(self.composer_text.len(), extend);
+    }
+
+    fn prev_word_boundary(&self, from: usize) -> usize {
+        if from == 0 {
+            return 0;
+        }
+        let before = &self.composer_text[..from];
+        if let Some(block) = self
+            .pasted_blocks
+            .iter()
+            .find(|b| before.ends_with(&b.token))
+        {
+            return from - block.token.len();
+        }
+        let mut iter = before.char_indices().rev().peekable();
+        while iter.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
+            iter.next();
+        }
+        let Some((mut idx, first)) = iter.next() else {
+            return 0;
+        };
+        let is_word = first.is_alphanumeric() || first == '_';
+        for (i, c) in iter {
+            if c.is_whitespace() || (c.is_alphanumeric() || c == '_') != is_word {
+                break;
+            }
+            idx = i;
+        }
+        idx
+    }
+
+    fn next_word_boundary(&self, from: usize) -> usize {
+        let len = self.composer_text.len();
+        if from >= len {
+            return len;
+        }
+        let after = &self.composer_text[from..];
+        if let Some(block) = self
+            .pasted_blocks
+            .iter()
+            .find(|b| after.starts_with(&b.token))
+        {
+            return from + block.token.len();
+        }
+        let mut iter = after.char_indices().peekable();
+        while iter.peek().is_some_and(|&(_, c)| c.is_whitespace()) {
+            iter.next();
+        }
+        let Some((_, first)) = iter.next() else {
+            return len;
+        };
+        let is_word = first.is_alphanumeric() || first == '_';
+        for (i, c) in iter {
+            if c.is_whitespace() || (c.is_alphanumeric() || c == '_') != is_word {
+                return from + i;
+            }
+        }
+        len
+    }
+
+    pub fn move_cursor_word_left(&mut self, extend: bool) {
+        let cur = self.clamped_cursor();
+        let target = self.prev_word_boundary(cur);
+        self.move_composer_cursor_to(target, extend);
+    }
+
+    pub fn move_cursor_word_right(&mut self, extend: bool) {
+        let cur = self.clamped_cursor();
+        let target = self.next_word_boundary(cur);
+        self.move_composer_cursor_to(target, extend);
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if self.delete_composer_selection() {
+            return;
+        }
+        let cur = self.clamped_cursor();
+        if cur == 0 {
+            self.composer_cursor = 0;
+            return;
+        }
+        let start = self.prev_word_boundary(cur);
+        self.composer_text.drain(start..cur);
+        self.composer_cursor = start;
+        self.composer_follow_cursor = true;
+        self.prune_orphan_pasted_blocks();
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if self.delete_composer_selection() {
+            return;
+        }
+        let cur = self.clamped_cursor();
+        if cur >= self.composer_text.len() {
+            self.composer_cursor = cur;
+            return;
+        }
+        let end = self.next_word_boundary(cur);
+        self.composer_text.drain(cur..end);
+        self.composer_cursor = cur;
+        self.composer_follow_cursor = true;
+        self.prune_orphan_pasted_blocks();
+    }
+
+    pub fn kill_to_line_end(&mut self) {
+        if self.delete_composer_selection() {
+            return;
+        }
+        let cur = self.clamped_cursor();
+        if cur >= self.composer_text.len() {
+            self.composer_cursor = cur;
+            return;
+        }
+        let after = &self.composer_text[cur..];
+        let end = match after.find('\n') {
+            Some(0) => cur + 1,
+            Some(off) => cur + off,
+            None => self.composer_text.len(),
+        };
+        self.composer_text.drain(cur..end);
+        self.composer_cursor = cur;
+        self.composer_follow_cursor = true;
+        self.prune_orphan_pasted_blocks();
+    }
+
     pub fn clear_composer(&mut self) -> String {
         self.composer_cursor = 0;
         self.composer_scroll = 0;

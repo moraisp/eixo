@@ -32,6 +32,13 @@ impl Ui {
                 return;
             }
         }
+        if overlay_accepts_text_paste(app)
+            && keybindings.match_action(kev, &app.settings.shortcuts, &app.plugins.commands)
+                == Some(Action::PasteImage)
+        {
+            spawn_smart_clipboard_paste(tx);
+            return;
+        }
         // An open overlay covers the request.
         if handle_overlay_key(kev, app, client, tx, proto, last_areas)
             || handle_pending_request_key(kev, app, client, tx)
@@ -87,6 +94,10 @@ impl Ui {
             }
         }
 
+        let has_word_mod = kev
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let has_shift = kev.modifiers.contains(KeyModifiers::SHIFT);
         match kev.code {
             KeyCode::Enter => {
                 app.slash_seq = app.slash_seq.wrapping_add(1);
@@ -136,30 +147,49 @@ impl Ui {
                     app.insert_str(&ghost);
                 }
             }
+            KeyCode::Backspace if has_word_mod => {
+                app.delete_word_backward();
+                app.last_typed_at = Some(Instant::now());
+            }
             KeyCode::Backspace => {
                 app.backspace();
+                app.last_typed_at = Some(Instant::now());
+            }
+            KeyCode::Delete if has_word_mod => {
+                app.delete_word_forward();
                 app.last_typed_at = Some(Instant::now());
             }
             KeyCode::Delete => {
                 app.delete_forward();
                 app.last_typed_at = Some(Instant::now());
             }
-            KeyCode::Left if kev.modifiers.contains(KeyModifiers::SHIFT) => {
-                app.move_cursor_left_selecting()
+            KeyCode::Left if has_word_mod => app.move_cursor_word_left(has_shift),
+            KeyCode::Right if has_word_mod => app.move_cursor_word_right(has_shift),
+            KeyCode::Home if kev.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.move_cursor_doc_start(has_shift)
             }
-            KeyCode::Right if kev.modifiers.contains(KeyModifiers::SHIFT) => {
-                app.move_cursor_right_selecting()
+            KeyCode::End if kev.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.move_cursor_doc_end(has_shift)
             }
-            KeyCode::Home if kev.modifiers.contains(KeyModifiers::SHIFT) => {
-                app.move_cursor_home_selecting()
-            }
-            KeyCode::End if kev.modifiers.contains(KeyModifiers::SHIFT) => {
-                app.move_cursor_end_selecting()
-            }
+            KeyCode::Left if has_shift => app.move_cursor_left_selecting(),
+            KeyCode::Right if has_shift => app.move_cursor_right_selecting(),
+            KeyCode::Home if has_shift => app.move_cursor_home_selecting(),
+            KeyCode::End if has_shift => app.move_cursor_end_selecting(),
             KeyCode::Left => app.move_cursor_left(),
             KeyCode::Right => app.move_cursor_right(),
             KeyCode::Home => app.move_cursor_home(),
             KeyCode::End => app.move_cursor_end(),
+            KeyCode::Char('w' | 'W') if kev.modifiers == KeyModifiers::CONTROL => {
+                app.delete_word_backward();
+                app.last_typed_at = Some(Instant::now());
+            }
+            KeyCode::Char('k' | 'K') if kev.modifiers == KeyModifiers::CONTROL => {
+                app.kill_to_line_end();
+                app.last_typed_at = Some(Instant::now());
+            }
+            KeyCode::Char('e' | 'E') if kev.modifiers == KeyModifiers::CONTROL => {
+                app.move_cursor_end();
+            }
             KeyCode::PageUp => {
                 app.follow_tail = false;
                 app.scroll_offset = app.scroll_offset.saturating_add(10);
@@ -389,22 +419,8 @@ impl Ui {
             areas: last_areas,
             ..
         } = self;
-        if matches!(
-            app.overlay,
-            Overlay::Picker(_)
-                | Overlay::Help
-                | Overlay::Resume
-                | Overlay::TurnJump
-                | Overlay::Find
-                | Overlay::Mcp
-                | Overlay::Skills
-                | Overlay::Rules
-                | Overlay::Settings
-        ) {
+        if overlay_accepts_text_paste(app) {
             let clean = sanitize_terminal_text(&pasted).replace(['\n', '\r'], " ");
-            if matches!(app.overlay, Overlay::Skills) && app.skills_confirm.is_some() {
-                return;
-            }
             if app.overlay == Overlay::Settings && app.settings_editing_text.is_some() {
                 insert_into_edit(app, &clean);
                 return;
@@ -434,5 +450,27 @@ impl Ui {
             handle_smart_text_paste(app, &pasted);
             app.last_typed_at = Some(Instant::now());
         }
+    }
+}
+
+pub(super) fn overlay_accepts_text_paste(app: &AppState) -> bool {
+    match app.overlay {
+        Overlay::Picker(_)
+        | Overlay::Help
+        | Overlay::Resume
+        | Overlay::TurnJump
+        | Overlay::Find
+        | Overlay::Mcp
+        | Overlay::Rules => true,
+        Overlay::Skills => app.skills_confirm.is_none(),
+        Overlay::Settings => {
+            app.settings_capturing_shortcut.is_none()
+                && (app.settings_editing_text.is_some()
+                    || matches!(
+                        app.settings_tab,
+                        SettingsTab::General | SettingsTab::Shortcuts | SettingsTab::Colors
+                    ))
+        }
+        _ => false,
     }
 }

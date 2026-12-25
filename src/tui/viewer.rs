@@ -1,6 +1,7 @@
 //! Looking at a session that is led elsewhere: in a terminal of its own with `--view`, or an
 //! executor in place of the main session.
 
+use super::keys::overlay_accepts_text_paste;
 use super::*;
 
 const FIRST_TRIES: usize = 40;
@@ -53,6 +54,13 @@ impl Ui {
             areas,
             ..
         } = self;
+        if overlay_accepts_text_paste(app)
+            && keybindings.match_action(kev, &app.settings.shortcuts, &app.plugins.commands)
+                == Some(Action::PasteImage)
+        {
+            spawn_smart_clipboard_paste(tx);
+            return;
+        }
         if handle_overlay_key(kev, app, client, tx, proto, areas) {
             return;
         }
@@ -61,7 +69,8 @@ impl Ui {
         match keybindings.match_action(kev, &app.settings.shortcuts, &app.plugins.commands) {
             Some(Action::CopyOrCancel) => match copy_active_selection(app, areas, proto) {
                 Some(n) => app.set_toast(format!("Copied {n} chars")),
-                None => app.should_quit = true,
+                None if !kev.modifiers.contains(KeyModifiers::SHIFT) => app.should_quit = true,
+                None => {}
             },
             Some(Action::Quit) => app.should_quit = true,
             Some(Action::InterruptOrClose) if app.has_selection() => app.clear_selection(),

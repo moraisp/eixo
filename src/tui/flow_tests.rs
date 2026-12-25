@@ -2533,3 +2533,69 @@ async fn an_edit_is_not_done_while_it_waits_for_the_user_or_after_it_was_stopped
         assert!(screen.contains(shown), "{status}: {screen}");
     }
 }
+
+#[tokio::test]
+async fn help_button_opens_help_and_normal_shortcuts_work_without_cluttering_help() {
+    let mut pane = Pane::ready("flow-shortcuts").await;
+
+    // Default bar has a clickable [?] button on the bottom right at both wide and narrow sizes.
+    for (w, h) in [(160, 50), (40, 24)] {
+        pane.ui.app.close_overlay();
+        pane.click("[?]", w, h);
+        pane.settle().await;
+        assert_eq!(pane.ui.app.overlay, Overlay::Help, "{w}x{h}");
+    }
+
+    // Basic clipboard/selection editing shortcuts are not listed in /help.
+    let help_ids: Vec<String> = filtered_help_items_for_app(&pane.ui.app, "")
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    for omitted in ["copy", "paste", "select-all"] {
+        assert!(!help_ids.iter().any(|id| id == omitted), "{help_ids:?}");
+    }
+
+    // Clipboard text paste works while an overlay filter is open.
+    pane.ui
+        .on_internal(InternalMsg::ClipboardPasted(Ok(ClipboardPayload::Text(
+            "compact\n".into(),
+        ))));
+    assert_eq!(pane.ui.app.overlay_query, "compact ");
+    pane.ui.app.close_overlay();
+
+    // Ctrl+Shift+C with no selection neither clears the composer nor quits.
+    pane.type_text("hello world foo/bar");
+    let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+    pane.key(KeyCode::Char('C'), ctrl_shift);
+    assert_eq!(pane.ui.app.composer_text, "hello world foo/bar");
+    assert!(!pane.ui.app.should_quit);
+
+    // Normal word navigation, selection, copy, and deletion shortcuts work in the composer.
+    pane.key(KeyCode::Left, KeyModifiers::CONTROL);
+    assert_eq!(pane.ui.app.composer_cursor, "hello world foo/".len());
+    pane.key(KeyCode::Left, ctrl_shift);
+    assert_eq!(pane.ui.app.selected_composer_text().as_deref(), Some("/"));
+    pane.key(KeyCode::Char('C'), ctrl_shift);
+    assert!(pane.toast().contains("Copied 1 char"), "{}", pane.toast());
+
+    pane.key(KeyCode::End, KeyModifiers::CONTROL);
+    pane.key(KeyCode::Backspace, KeyModifiers::CONTROL);
+    assert_eq!(pane.ui.app.composer_text, "hello world foo/");
+    pane.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(pane.ui.app.composer_text, "hello world foo");
+    pane.key(KeyCode::Home, KeyModifiers::CONTROL);
+    pane.key(KeyCode::Delete, KeyModifiers::CONTROL);
+    assert_eq!(pane.ui.app.composer_text, " world foo");
+    pane.key(KeyCode::Right, KeyModifiers::CONTROL);
+    pane.key(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert_eq!(pane.ui.app.composer_text, " world");
+    pane.key(KeyCode::Home, KeyModifiers::NONE);
+    pane.key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    assert_eq!(pane.ui.app.composer_cursor, pane.ui.app.composer_text.len());
+
+    // Viewer does not quit on Ctrl+Shift+C when nothing is selected.
+    pane.ui.app.role = PaneRole::Viewer;
+    pane.ui.app.clear_selection();
+    pane.key(KeyCode::Char('C'), ctrl_shift);
+    assert!(!pane.ui.app.should_quit);
+}

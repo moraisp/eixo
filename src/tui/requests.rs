@@ -453,8 +453,9 @@ fn handle_answer_text_key(
 ) -> bool {
     let request = &mut app.pending_requests[0];
     let has_control = ev.modifiers.contains(KeyModifiers::CONTROL);
+    let has_shift = ev.modifiers.contains(KeyModifiers::SHIFT);
     match ev.code {
-        KeyCode::Char('c') if has_control => request.editing_feedback = false,
+        KeyCode::Char('c') if has_control && !has_shift => request.editing_feedback = false,
         KeyCode::Char('u') if has_control => request.feedback.clear(),
         KeyCode::Char(_) if has_ctrl_or_alt => return false,
         KeyCode::Char(c) => request.feedback.push(c),
@@ -492,15 +493,16 @@ fn handle_secret_key(ev: KeyEvent, app: &mut AppState, client: &BridgeClient, tx
     }
     let has_control = ev.modifiers.contains(KeyModifiers::CONTROL);
     let has_alt = ev.modifiers.contains(KeyModifiers::ALT);
+    let has_shift = ev.modifiers.contains(KeyModifiers::SHIFT);
     let is_repeat = ev.kind == KeyEventKind::Repeat;
     let request = &mut app.pending_requests[0];
     match ev.code {
         KeyCode::Char('u') if has_control => request.secret_input.clear(),
-        KeyCode::Char('v') if has_control => spawn_smart_clipboard_paste(tx),
-        KeyCode::Char('c') if has_control && !request.secret_input.is_empty() => {
+        KeyCode::Char('v' | 'V') if has_control || has_alt => spawn_smart_clipboard_paste(tx),
+        KeyCode::Char('c') if has_control && !has_shift && !request.secret_input.is_empty() => {
             request.secret_input.clear();
         }
-        KeyCode::Char('c') if has_control => decide(app, "decline", client, tx),
+        KeyCode::Char('c') if has_control && !has_shift => decide(app, "decline", client, tx),
         KeyCode::Char(c) if !has_control && !has_alt => {
             request.secret_input.push_str(c.encode_utf8(&mut [0; 4]));
         }

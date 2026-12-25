@@ -15,6 +15,7 @@ impl Ui {
                 self.on_plugin_msg(msg);
             }
             InternalMsg::RunTarget(target) => self.run_target(&target),
+            InternalMsg::ClipboardPasted(Ok(ClipboardPayload::Text(s))) => self.on_paste(s),
             InternalMsg::GitInfo {
                 cwd,
                 branch,
@@ -686,8 +687,12 @@ impl Ui {
                 }
             }
             InternalMsg::ClipboardPasted(res) => match res {
-                Ok(ClipboardPayload::Files(paths)) => attach_paths_with_toast(app, paths),
-                Ok(ClipboardPayload::Image { bytes, mime }) => {
+                Ok(ClipboardPayload::Files(paths)) if matches!(app.overlay, Overlay::None) => {
+                    attach_paths_with_toast(app, paths)
+                }
+                Ok(ClipboardPayload::Image { bytes, mime })
+                    if matches!(app.overlay, Overlay::None) =>
+                {
                     let max_edge = crate::state::settings::clamp_attachment_max_edge_px(
                         app.settings.attachment_max_edge_px,
                     );
@@ -706,6 +711,7 @@ impl Ui {
                         Err(e) => app.set_toast(e),
                     }
                 }
+                Ok(ClipboardPayload::Files(_) | ClipboardPayload::Image { .. }) => {}
                 Ok(ClipboardPayload::Text(mut s)) => {
                     if matches!(app.overlay, Overlay::None) {
                         if paste_into_request(app, &s) {

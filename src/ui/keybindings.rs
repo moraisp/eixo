@@ -154,7 +154,7 @@ pub const BUILTIN_SHORTCUTS: &[BuiltinShortcutSpec] = &[
         id: "paste",
         label: "Paste image, file, or text",
         default_combo: "Ctrl+V",
-        alt_default_combos: &["Alt+V"],
+        alt_default_combos: &["Alt+V", "Ctrl+Shift+V"],
         slash_cmd: None,
     },
     BuiltinShortcutSpec {
@@ -771,5 +771,32 @@ mod tests {
             resolve_shortcut_for_target("find", &shortcuts, &commands),
             None
         );
+    }
+
+    #[test]
+    fn ctrl_shift_c_and_v_match_copy_and_paste() {
+        let kb = Keybindings::empty();
+        let shortcuts = BTreeMap::new();
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        for ch in ['c', 'C'] {
+            assert_eq!(
+                kb.match_action(
+                    KeyEvent::new(KeyCode::Char(ch), ctrl_shift),
+                    &shortcuts,
+                    &[]
+                ),
+                Some(Action::CopyOrCancel)
+            );
+        }
+        for ch in ['v', 'V'] {
+            assert_eq!(
+                kb.match_action(
+                    KeyEvent::new(KeyCode::Char(ch), ctrl_shift),
+                    &shortcuts,
+                    &[]
+                ),
+                Some(Action::PasteImage)
+            );
+        }
     }
 }
