@@ -118,7 +118,7 @@ export function binaryChecks(s) {
     });
   });
 
-  // The skill that comes with eixo. The harness has to take it up by itself, if we can hand it over.
+  // The skill that comes with eixo. The harness has to take it up by itself.
   s.lane(["customize_skill"], async (dir) => {
     await s.check("customize_skill", async () => {
       if (!NodeFS.existsSync(TUI_BIN)) skip("target/release/eixo is not built");
@@ -141,12 +141,11 @@ export function binaryChecks(s) {
         refused.push(request.prompt ?? request.kind);
         return { decision: "decline" };
       };
-      const isNative = !["cursor", "opencode"].includes(harness);
       const sessionId = await s.openSession(dir, { runtimeMode: "approval-required" });
       try {
         const { reply, events } = await s.ask(
           sessionId,
-          `${isNative ? "" : `/skill:${CUSTOMIZE_SKILL} `}Move the permission mode in my eixo to the end of the bottom bar. ` +
+          `Move the permission mode in my eixo to the end of the bottom bar. ` +
             `My config folder is ${configDir}, as EIXO_CONFIG_DIR says; use no other. Do it now, without asking me back.`,
           { decide, cost: 8, timeoutMs: s.opts.timeoutMs * 2 },
         );

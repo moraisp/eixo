@@ -185,7 +185,7 @@ import {
   type CodexNativeCompactionInput,
   type HarnessCompactionMode,
 } from "./harnessConfig.ts";
-import { CUSTOMIZE_SKILL, syncAntigravitySkill } from "./customizeSkill.ts";
+import { customizeSkillDir, openCodeConfigDir, syncAntigravitySkill } from "./customizeSkill.ts";
 import { type HookAnswer, installAntigravityHook } from "./permissionHook.ts";
 import {
   RUN_WITH_SECRET_TOOL,
@@ -827,7 +827,7 @@ export class Bridge {
       resolveAntigravityInstanceDirectories(stateDir, instanceId),
     );
     installAntigravityHook(dirs.profile, this.#paths.socketPath);
-    syncAntigravitySkill(dirs.profile, this.#customizeSkillDir(NodeOS.homedir()));
+    syncAntigravitySkill(dirs.profile, customizeSkillDir(this.#paths, NodeOS.homedir()));
     const destDir = NodePath.join(dirs.profile, "antigravity-acp");
     this.#antigravitySettingsPath = NodePath.join(destDir, "settings.json");
     this.#loadAntigravityOrchestratorConfigIfUnset(this.#antigravitySettingsPath);
@@ -962,6 +962,10 @@ export class Bridge {
             this.#cursorEnvFallbackSource = found.sourcePath;
           }
         }
+      }
+      if (driverKind === "opencode" && !process.env.OPENCODE_CONFIG_DIR) {
+        const value = openCodeConfigDir(this.#paths.runtimeDir, customizeSkillDir(this.#paths, NodeOS.homedir()));
+        if (value) instanceEnv.push({ name: "OPENCODE_CONFIG_DIR", value, sensitive: false });
       }
       instanceEnv.push(...(opts?.launch?.environment ?? []));
       const baseConfig = driver.defaultConfig();
@@ -5031,16 +5035,9 @@ export class Bridge {
     }
   }
 
-  /** The folder of the skill that explains how to customize eixo, or null if it is switched off. */
-  #customizeSkillDir(cwd: string): string | null {
-    if (resolveDisabledSkills(this.#paths.configDir, cwd).includes(CUSTOMIZE_SKILL)) return null;
-    const dir = NodePath.join(this.#paths.skillsDir, CUSTOMIZE_SKILL);
-    return NodeFS.existsSync(dir) ? dir : null;
-  }
-
-  /** The same for a session of a harness that gets its skills by the session. Only the user needs it. */
+  /** The skill `customize-eixo` for a harness that gets its skills by the session. Only the user needs it. */
   #customizeSkillFor(session: TuiSession): string | null {
-    return session.headless || !session.inheritSkills ? null : this.#customizeSkillDir(session.cwd);
+    return session.headless || !session.inheritSkills ? null : customizeSkillDir(this.#paths, session.cwd);
   }
 
   /** What decides which rules a session gets. Without one, it is a new interactive session. */

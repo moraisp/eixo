@@ -12,7 +12,7 @@ How the parts fit together: `docs/architecture.md`.
 - `bridge/src/`: the daemon, a flat folder. Keep it flat: hot reload watches only its top level.
   - `daemon.ts`: socket, clients, reload. `bridge.ts`: sessions and the upstream drivers, the primary seam into `vendor/`. `session.ts`: what the bridge knows about one session. `hostLayer.ts`: the services that the upstream drivers expect.
   - `harnessConfig.ts`: turns unified settings into each harness's own configuration. `ruleManager.ts`: reads the rules and decides which ones a session gets. `handoff.ts`: fits a conversation into a harness that does not have it.
-  - `customizeSkill.ts`: the skill that comes with eixo, and how Antigravity gets it.
+  - `customizeSkill.ts`: the skill that comes with eixo, and how Antigravity, OpenCode and Cursor get it.
   - `permissionPolicy.ts`: decides every request. `permissionHook.ts`: the hook of Cursor and agy. `secrets.ts`: runs commands that need a password. `credentials.ts`: sign-ins taken over from other apps.
   - `clientTools.ts`: passes tool calls to the client that offered the tools. `leanHarness.ts`: starts Claude with fewer tools. Neither knows what a team is.
   - `mcpEndpoint.ts`: the MCP server that harnesses call. `subagentTracker.ts`, `commandOutput.ts`: what subagents do and commands print. `backgroundTasks.ts`: the list of `/bg`, `agyCommands.ts`: finds and ends the process of a command that Antigravity runs. `usage.ts`: costs and quotas.

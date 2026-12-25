@@ -73,6 +73,8 @@ export class FakeHarness {
   readonly rules: Array<string | null> = [];
   /** The launch arguments of each instance, or null for the usual ones. */
   readonly launches: Array<string | null> = [];
+  /** The variables that each instance gets on top of the daemon's own. */
+  readonly environments: Array<ReadonlyArray<{ readonly name: string; readonly value: string }>> = [];
   /** What the upstream adapters get from the bridge to start harnesses with. */
   services: any = null;
   /** What the bridge answered to requests. */
@@ -118,6 +120,7 @@ export class FakeHarness {
           const mcpSessions: any = yield* McpProviderSessions.McpProviderSessions;
           self.services = yield* Effect.context();
           self.launches.push(input.config.launchArgs ?? null);
+          self.environments.push(input.environment);
           self.mcpSession = (sessionId) => Effect.runPromise(mcpSessions.read(`thread:${sessionId}`));
           self.offerContinuation = (request) => Effect.runPromise(continuations.offer(request));
           yield* Effect.addFinalizer(() => Effect.sync(() => void (self.instancesClosed += 1)));

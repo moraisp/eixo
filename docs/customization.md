@@ -99,7 +99,7 @@ them too. A plugin gets them from `eixo.session()`.
 `skills/customize-eixo/SKILL.md` teaches it. A harness gets it like any other skill: it knows the
 description, and reads the rest when the user asks for something of the kind. Outside of eixo the skill
 would only be in the way ("change my status line" means something else there), so nothing is written
-into the user's skill folders. Each harness has a way of its own to take it (`bridge/src/customizeSkill.ts`):
+into the user's own folders. Each harness gets it in a way of its own (`bridge/src/customizeSkill.ts`):
 
 | Harness | How it gets the skill |
 | --- | --- |
@@ -107,10 +107,14 @@ into the user's skill folders. Each harness has a way of its own to take it (`br
 | Codex | `skills/extraRoots/set`, for the app-server that all sessions share |
 | Antigravity | as a plugin in the profile that eixo keeps for it |
 | Pi | `--skill` |
-| Cursor, OpenCode | not by itself, as we cannot reach an option for it: `/skill:customize-eixo` runs it |
+| OpenCode | `OPENCODE_CONFIG_DIR`, a config folder on top of the user's. It goes without if the user has set that variable |
+| Cursor | its SDK has no option and reads fixed folders only, so inside eixo's worker `~/.cursor/skills` lists as if the skill were in it. That holds while eixo is somewhere in the home folder: the SDK drops skills from elsewhere |
+
+OpenCode also has `skills.paths`, but what we pass there would replace the paths of the user.
 
 Where sessions get it one by one (Claude and Pi), `eixo -p` and executors go without, which saves them the
-description. `/skills` lists it and switches it off, for Antigravity from the next start of the daemon.
+description. `/skills` lists it and switches it off, for Antigravity and OpenCode from the next start of the
+daemon.
 
 `eixo customize check` tells the agent whether what it wrote is right, and shows the bar as text. It
 starts the plugins, but does not carry out the `Effect`s they want, and runs no commands of the bar.

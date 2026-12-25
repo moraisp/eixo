@@ -1,7 +1,9 @@
 // The skill that comes with eixo: how each harness gets it, and that it is listed like the others.
 import assert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 import test, { type TestContext } from "node:test";
@@ -11,7 +13,7 @@ import * as Effect from "effect/Effect";
 import { ClaudeAgentSdkQueryRunner } from "../../vendor/t3code/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
 import { CodexAppServerClientFactory } from "../../vendor/t3code/apps/server/src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { resolvePiLaunchArgs } from "../../vendor/t3code/packages/provider-pi/src/server/mcpInjection.ts";
-import { syncAntigravitySkill } from "../src/customizeSkill.ts";
+import { openCodeConfigDir, syncAntigravitySkill } from "../src/customizeSkill.ts";
 import { stripT3PromptInstructions } from "../src/tuiOrchestrationInstructions.ts";
 import { resolveTuiPaths } from "../src/tuiProviderHost.ts";
 import { BridgeFixture, FakeHarness, until } from "./fakeDriver.ts";
@@ -169,7 +171,52 @@ test("Antigravity gets a copy in its profile, which goes away again", async (t) 
   assert.equal(NodeFS.existsSync(plugin), false);
 });
 
-for (const kind of ["fake", "claudeAgent", "codex", "cursor", "antigravity"]) {
+test("OpenCode gets a config folder of its own with the skill", async (t) => {
+  const { harness, fx, path, sessionId } = await setup(t, {}, { kind: "opencode" });
+  await fx.turn(harness, sessionId, "one");
+  const directory = NodePath.join(fx.root, "runtime", "opencode");
+  assert.deepEqual(harness.environments.at(-1), [{ name: "OPENCODE_CONFIG_DIR", value: directory, sensitive: false }]);
+  assert.equal(NodeFS.realpathSync(NodePath.join(directory, "skills", NAME, "SKILL.md")), NodeFS.realpathSync(path));
+  assert.equal(openCodeConfigDir(fx.root, null), null, "switched off");
+});
+
+test("Cursor finds the skill in ~/.cursor/skills, at its real path, and nothing is written there", (t) => {
+  const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-cursor-"));
+  t.after(() => NodeFS.rmSync(home, { recursive: true, force: true }));
+  const skill = NodePath.dirname(writeSkill(NodePath.join(home, "eixo", "skills"), "Shipped"));
+  // As the SDK looks for skills, in a process of its own: it changes `node:fs/promises`.
+  const scan = `
+    import { join } from "node:path";
+    import { installCursorSkill } from ${JSON.stringify(new URL("../src/customizeSkill.ts", import.meta.url).href)};
+    installCursorSkill(process.argv[1] || null);
+    const { readdir, realpath, readFile } = await import("node:fs/promises");
+    const found = [];
+    for (const folder of [".cursor/skills", ".claude/skills"].map((name) => join(process.env.HOME, name))) {
+      try { await realpath(folder); } catch { continue; }
+      for (const entry of await readdir(folder, { withFileTypes: true, encoding: "utf8" })) {
+        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        const file = join(folder, entry.name, "SKILL.md");
+        found.push([file, (await readFile(file, "utf8")).length > 0]);
+      }
+    }
+    console.log(JSON.stringify(found));`;
+  const run = (directory: string) => {
+    const options = { env: { ...process.env, HOME: home }, encoding: "utf8" } as const;
+    return JSON.parse(NodeChildProcess.execFileSync(process.execPath, ["--input-type=module", "-e", scan, directory], options));
+  };
+  const shipped = [NodePath.join(skill, "SKILL.md"), true];
+
+  assert.deepEqual(run(skill), [shipped], "without a folder of the user's");
+  assert.equal(NodeFS.existsSync(NodePath.join(home, ".cursor")), false);
+  const own = NodePath.join(home, ".cursor", "skills", "own", "SKILL.md");
+  NodeFS.mkdirSync(NodePath.dirname(own), { recursive: true });
+  NodeFS.writeFileSync(own, "mine");
+  assert.deepEqual(run(skill), [[own, true], shipped]);
+  assert.deepEqual(run(""), [[own, true]], "switched off");
+  assert.deepEqual(NodeFS.readdirSync(NodePath.join(home, ".cursor", "skills")), ["own"]);
+});
+
+for (const kind of ["fake", "claudeAgent", "codex", "cursor", "antigravity", "opencode"]) {
   test(`/skill:${NAME} is offered and runs on ${kind}`, async (t) => {
     const { harness, fx, bridge, path, sessionId } = await setup(t, { headless: true }, { kind });
     const { items } = bridge.listSlash({ sessionId, query: "" });
