@@ -44,13 +44,13 @@ any terminal. To show more than plain images, eixo uses `ffmpeg` (video, audio),
 
 ```bash
 cd your-project
-eixo --claude                              # or --codex, --agy, --cursor
-eixo --codex -m luna --low "Fix the failing test"
+eixo claude                                # or codex, agy, cursor
+eixo codex -m luna --low "Fix the failing test"
 eixo -c                                    # go on with the latest session of this folder
-eixo --claude -p "What does this do?"      # print the answer and exit
+eixo claude -p "What does this do?"        # print the answer and exit
 ```
 
-Without a flag, eixo starts the first of these that you have: Antigravity, Claude Code, Codex, Cursor, then the others.
+Without a name, eixo starts the first of these that you have: Antigravity, Claude Code, Codex, Cursor, then the others.
 `eixo --help` lists all options.
 
 In eixo, type a prompt and press `Enter`. `@` finds files, `/` lists the commands of eixo and `//` those of the harness.
@@ -58,14 +58,14 @@ In eixo, type a prompt and press `Enter`. `@` finds files, `/` lists the command
 
 ## Harnesses
 
-| Harness | Flag | State |
+| Harness | Start it with | State |
 | --- | --- | --- |
-| Claude Code | `--claude` | Covered by the live test suite |
-| Codex | `--codex` | Covered by the live test suite |
-| Antigravity | `--agy` | Covered by the live test suite |
-| Cursor | `--cursor` | Covered by the live test suite. Needs no CLI: sign in with `/login`, or set `CURSOR_API_KEY` |
-| Pi | `--pi` | In the live test suite, but not part of a normal run |
-| OpenCode, Kiro, Muse, fx, and agents that speak ACP | `--opencode`, `--kiro`, `--muse`, `--fx`, `--acp <agent>` | They have an adapter, but we do not test them. Expect rough edges |
+| Claude Code | `eixo claude` | Covered by the live test suite |
+| Codex | `eixo codex` | Covered by the live test suite |
+| Antigravity | `eixo agy` | Covered by the live test suite |
+| Cursor | `eixo cursor` | Covered by the live test suite. Needs no CLI: sign in with `/login`, or set `CURSOR_API_KEY` |
+| Pi | `eixo pi` | In the live test suite, but not part of a normal run |
+| OpenCode, Kiro, Muse, fx, and agents that speak ACP | `eixo opencode`, `kiro`, `muse`, `fx`, `acp <agent>` | They have an adapter, but we do not test them. Expect rough edges |
 
 The live suite runs each feature against the real harness with a real model. Not every harness can do everything, for
 example Antigravity has no Auto mode. Where one cannot, eixo says so or uses the next best thing.

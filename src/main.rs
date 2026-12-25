@@ -214,15 +214,16 @@ fn parse_subagent_cli(args: &[String]) -> Result<CliOptions, String> {
 const HELP: &str = "\
 eixo — a terminal UI for the coding harnesses that you have
 
-Usage: eixo [options] [prompt]
+Usage: eixo [harness] [options] [prompt]
        eixo -p <prompt> [options]       print the answer and exit
        eixo customize [check | list | copy <plugin>]
                                         check or list what you can change
        eixo subagent <spawn | update | end | list>
                                         show agents of your own in a session
 
-Harness:   --agy, --claude, --codex, --cursor, --pi, --opencode, --kiro,
-           --muse, --fx, --acp [agent]    (default: the first one installed)
+Harness:   agy, claude, codex, cursor, pi, opencode, kiro, muse, fx,
+           acp [agent]                    (default: the first one installed)
+           --<harness>                    the same, anywhere: -c --codex
 Model:     -m, --model <name>           a part of the name is enough
            --<name>                     the same: --opus
 Effort:    --low, --medium, --high, --xhigh, --max, --effort <level>
@@ -248,8 +249,24 @@ Other:
   -V, --version
   -h, --help
 
-`--` ends the options. Inside eixo, /help lists commands and shortcuts.
+`--` ends the options, also in front of a prompt that starts with the name of
+a harness. Inside eixo, /help lists commands and shortcuts.
 ";
+
+/// Each of them is an option too, with `--` in front.
+const HARNESS_NAMES: &[&str] = &[
+    "agy",
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "pi",
+    "opencode",
+    "kiro",
+    "muse",
+    "fx",
+    "acp",
+];
 
 fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     if args.first().map(|s| s.as_str()) == Some("subagent") {
@@ -260,6 +277,13 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             customize: Some(args[1..].to_vec()),
             ..Default::default()
         });
+    }
+    let mut args = args.to_vec();
+    // `eixo codex` is `eixo --codex`. Only in the first place, so that a prompt can have these words.
+    if let Some(first) = args.first_mut() {
+        if HARNESS_NAMES.contains(&first.as_str()) {
+            first.insert_str(0, "--");
+        }
     }
     let mut opts = CliOptions::default();
     let mut i = 0;
@@ -932,6 +956,34 @@ mod tests {
         assert_eq!(o.model.as_deref(), Some("neon"));
         assert_eq!(o.effort.as_deref(), Some("high"));
         assert_eq!(o.prompt.as_deref(), Some("say ok"));
+    }
+
+    #[test]
+    fn the_first_word_can_name_the_harness() {
+        let parse = |args: &[&str]| {
+            parse_cli(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        for name in HARNESS_NAMES {
+            let word = parse(&[name]);
+            assert!(word.harness.is_some() && word.initial_prompt.is_none());
+            assert_eq!(word.harness, parse(&[&format!("--{name}")]).harness);
+        }
+        let opts = parse(&["agy", "--low", "ask claude"]);
+        assert_eq!(opts.harness.as_deref(), Some("antigravity"));
+        assert_eq!(opts.initial_prompt.as_deref(), Some("ask claude"));
+        assert_eq!(
+            parse(&["acp", "goose"]).acp_agent_id.as_deref(),
+            Some("goose")
+        );
+
+        for prompt in [
+            &["ask", "claude"][..],
+            &["--", "claude"],
+            &["claude is slow"],
+        ] {
+            let opts = parse(prompt);
+            assert!(opts.harness.is_none() && opts.initial_prompt.is_some());
+        }
     }
 
     #[test]
