@@ -84,9 +84,6 @@ export interface ManagedSkillRecord {
   readonly updateMessage: string | null;
 }
 
-/** The skill that comes with eixo and explains how to customize it. */
-export const CUSTOMIZE_SKILL = "customize-eixo";
-
 export interface SkillManagerOptions extends SkillUsageOptions {
   /** Skills that come with eixo. They are only listed: the user's own of the same name win. */
   readonly skillsDir?: string;

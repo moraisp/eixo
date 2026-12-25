@@ -24,20 +24,28 @@ use crate::ui::bar::{bar_layout, bar_problems, composer_corner, is_target, BAR_I
 use crate::ui::keybindings::{
     action_from_target_id, default_combos, Keybindings, BUILTIN_SHORTCUTS,
 };
-use crate::ui::overlays::BINDABLE_SLASH_COMMANDS;
+use crate::ui::overlays::{SettingSpec, BINDABLE_SLASH_COMMANDS, SETTINGS_ITEMS};
 use crate::ui::text::{one_line, truncate_display};
 use crate::ui::theme::{own_themes, themes_dir, Theme, THEME_ROLES};
 
 const HELP: &str = "\
-eixo customize: the bottom bar, colors, shortcuts and plugins
+eixo customize: the bottom bar, colors, shortcuts, plugins and all other settings
   eixo customize check           what is wrong with your files, and how the bar looks
-  eixo customize list [section]  what there is: items, colors, themes, shortcuts or plugins
+  eixo customize list [section]  what there is: items, colors, themes, shortcuts, plugins or settings
   eixo customize copy <plugin>   puts a plugin that comes with eixo into your plugins folder
 ";
-const SECTIONS: &[&str] = &["items", "colors", "themes", "shortcuts", "plugins"];
+const SECTIONS: &[&str] = &[
+    "items",
+    "colors",
+    "themes",
+    "shortcuts",
+    "plugins",
+    "settings",
+];
 /// Widths at which `check` shows the bar.
 const SAMPLE_WIDTHS: [u16; 2] = [120, 60];
 const MAX_PLACEHOLDER_COLS: usize = 24;
+const MAX_VALUE_COLS: usize = 32;
 
 /// Runs the command and returns the exit code: 1 if something is wrong, 2 if it was called wrongly.
 pub fn run(args: &[String]) -> i32 {
@@ -197,14 +205,18 @@ fn inspect(settings_file: &Path, sources: Vec<Source>) -> Report {
     let file = file.ok().flatten();
     let file: Option<Value> = file.and_then(|raw| serde_json::from_slice(&raw).ok());
     let file = file.unwrap_or_default();
-    let known = serde_json::to_value(Settings::default()).unwrap_or_default();
-    for name in file
-        .as_object()
-        .into_iter()
-        .flat_map(|fields| fields.keys())
-    {
-        if known.get(name).is_none() {
-            let problem = format!("settings.json: there is no setting {name}");
+    let used = serde_json::to_value(&settings).unwrap_or_default();
+    for (name, value) in file.as_object().into_iter().flatten() {
+        let problem = match used.get(name) {
+            None => format!("settings.json: there is no setting {name}"),
+            // A number out of its range, or a word that is none of those there are.
+            Some(used) if used != value && (value.is_number() || value.is_string()) => {
+                format!("settings.json: {name}: {value} counts as {used}")
+            }
+            Some(_) => continue,
+        };
+        let unread = format!("settings.json: not used: {name} (");
+        if !report.problems.iter().any(|p| p.starts_with(&unread)) {
             report.problems.push(problem);
         }
     }
@@ -558,7 +570,11 @@ fn list(section: Option<&str>) -> String {
                 "Targets of `shortcuts`, `click` and {key.…}",
                 list_shortcuts(&app),
             ),
-            _ => ("Plugins", list_plugins(&app)),
+            "plugins" => ("Plugins", list_plugins(&app)),
+            _ => (
+                "Other settings: key, value, the default if it differs, meaning",
+                list_settings(&app.settings),
+            ),
         };
         let rows: Vec<Vec<String>> = rows
             .iter()
@@ -681,6 +697,29 @@ fn list_plugins(app: &AppState) -> Vec<Vec<String>> {
     app.plugins.list.iter().map(row).collect()
 }
 
+/// What `/settings` has in its first tab, under the names that the file uses.
+fn list_settings(settings: &Settings) -> Vec<Vec<String>> {
+    let now = serde_json::to_value(settings).unwrap_or_default();
+    let default = serde_json::to_value(Settings::default()).unwrap_or_default();
+    let row = |spec: &SettingSpec| {
+        let name = match spec.key {
+            "background_compaction" => "compaction.<harness>.backgroundCompaction",
+            "auto_compact_percent" => "compaction.<harness>.autoCompactPercent",
+            "default_model" => "default_models.<harness>",
+            key => key,
+        };
+        let field = name.split('.').next().unwrap_or(name);
+        let shown = |value: &Value| truncate_display(&value.to_string(), MAX_VALUE_COLS);
+        let own = match now[field] == default[field] {
+            true => String::new(),
+            false => format!("default {}", shown(&default[field])),
+        };
+        let what = spec.description.to_string();
+        vec![name.to_string(), shown(&now[field]), own, what]
+    };
+    SETTINGS_ITEMS.iter().map(row).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,6 +829,21 @@ mod tests {
         assert!(text.contains("note: shortcuts: /review"), "{text}");
         assert!(text.contains("<git status>"), "{text}");
 
+        let settings = json!({
+            "toast_duration_secs": 99, "open_fallback": "never", "video_preview_fps": 300,
+            "mouse_scroll_lines": 5, "secret_hook": "ask", "sticky_prompts": false,
+        });
+        let report = check("values", &settings.to_string(), vec![usage()]);
+        assert_eq!(report.problems.len(), 3, "{:?}", report.problems);
+        for wanted in [
+            "settings.json: toast_duration_secs: 99 counts as 15",
+            "settings.json: open_fallback: \"never\" counts as \"auto\"",
+            "settings.json: not used: video_preview_fps (",
+        ] {
+            let found = report.problems.iter().any(|p| p.starts_with(wanted));
+            assert!(found, "{wanted}: {:?}", report.problems);
+        }
+
         let report = check("broken", "{ \"bar\": [], }", vec![usage()]);
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
 
@@ -836,6 +890,18 @@ mod tests {
             "/compact",
         ] {
             assert!(text.contains(wanted), "{wanted}: {text}");
+        }
+        // Every setting is in the list, or explained in the skill.
+        let settings = list(Some("settings"));
+        for name in serde_json::to_value(Settings::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            let listed = [" ", "."].map(|end| format!("\n  {name}{end}"));
+            let listed = listed.iter().any(|start| settings.contains(start));
+            assert!(listed || SKILL.contains(&format!("`{name}`")), "{name}");
         }
         let one = list(Some("themes"));
         assert!(one.contains("auto") && !one.contains("accent"), "{one}");

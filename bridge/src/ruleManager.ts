@@ -5,7 +5,6 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { readJsonObjectForUpdate, writeFileAtomic } from "./atomicFile.ts";
-import type { LeanLaunch } from "./leanHarness.ts";
 import { normalizeDriverArg, readTuiSettingsJson } from "./tuiProviderHost.ts";
 
 const DEFAULT_RULES_MAX_BYTES = 12_000;
@@ -54,8 +53,6 @@ export interface RuleSession {
   readonly driver: string | null;
   readonly kind: RuleSessionKind;
   readonly mediaEnabled: boolean;
-  /** The file that explains how to customize eixo, or why there is none. */
-  readonly customizeSkill: () => { readonly path: string } | { readonly reason: string };
 }
 
 export interface Rule {
@@ -118,20 +115,6 @@ const BUILT_IN_RULES: ReadonlyArray<BuiltInRule> = [
     description: "Start other coding agents with eixo",
     order: 20,
     resolve: () => ({ text: AGENT_SPAWNING_RULE, reason: null }),
-  },
-  {
-    id: "customize_eixo",
-    description: "Read the skill before changing eixo itself",
-    order: 30,
-    resolve: (session) => {
-      const skill = session.customizeSkill();
-      return "path" in skill
-        ? {
-            text: `When the user wants to change eixo itself (bottom bar, colors, shortcuts, plugins, own commands), first read \`${skill.path}\`.`,
-            reason: null,
-          }
-        : { text: "", reason: skill.reason };
-    },
   },
 ];
 
@@ -219,12 +202,12 @@ export function codexRuleEntries(
 }
 
 /** Pi reads its additional system prompt from a file. Sessions with the same rules share it. */
-export function piRulesLaunch(dir: string, block: string): LeanLaunch {
+export function piRulesArgs(dir: string, block: string): string {
   NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const hash = NodeCrypto.createHash("sha256").update(block).digest("hex").slice(0, 16);
   const file = NodePath.join(dir, `${hash}.md`);
   writeFileAtomic(file, block, 0o600);
-  return { args: `--append-system-prompt ${JSON.stringify(file)}`, environment: [] };
+  return `--append-system-prompt ${JSON.stringify(file)}`;
 }
 
 type RuleHead = Pick<Rule, "description" | "harnesses" | "sessions" | "order">;

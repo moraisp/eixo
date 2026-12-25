@@ -1,6 +1,6 @@
 ---
 name: customize-eixo
-description: Customize eixo, the terminal UI this conversation runs in. Use it whenever the user wants to change, move, add or hide something in the bottom bar or status line (model, permission mode, git branch, context, cost, quota, clock, output of a command), change colors or the theme, change or remove keyboard shortcuts, add a plugin, a /command or a card to eixo, or give agents standing instructions (rules) in eixo only.
+description: Customize eixo, the terminal UI this conversation runs in. Use it whenever the user wants to change its bottom bar or status line (show, move or hide the model, mode, branch, context, cost, quota, a clock, the output of a command), its colors or theme, keyboard shortcuts, plugins, own /commands and cards, rules for agents, or any other setting (default model and mode, compaction, teams, hooks, images, scrolling, titles).
 ---
 
 # Customize eixo
@@ -8,15 +8,16 @@ description: Customize eixo, the terminal UI this conversation runs in. Use it w
 Everything is in files under `~/.config/eixo/` (macOS: `~/Library/Application Support/eixo/`).
 `eixo customize list` prints the real paths. Changes apply at once in every open eixo, without a restart.
 
-- `settings.json`: bar, colors, shortcuts, options of plugins
+- `settings.json`: bar, colors, shortcuts, options of plugins, and all other settings
 - `themes/<name>.json`: own themes
 - `plugins/<name>.lua`: plugins
 - `rules/<id>.md`: standing instructions for agents. They count from the next `/new`
 
 ## How to go about it
 
-1. `eixo customize list` shows all bar items, color roles with their values, themes, shortcut targets with
-   their keys, and plugins. For one part: `list items`, `colors`, `themes`, `shortcuts` or `plugins`.
+1. `eixo customize list <part>` shows what there is and what it is set to. The parts are `items` (of the bar),
+   `colors`, `themes`, `shortcuts` (targets with their keys), `plugins` and `settings` (all the others). Without a
+   part it prints everything, which is long.
 2. Read `settings.json` and change only the keys you need. Keep all others. It is plain JSON without comments. If
    it is not there, create it with just your keys; what is missing has its default. eixo writes only what differs, too.
    The folder is outside of the project, so a sandbox may refuse the write or call it read-only. Then run the same
@@ -52,6 +53,9 @@ your list replaces all of it:
 
 The permission mode is not in the bar by default. It is in `composer_corner`, the lower right corner of the input
 box, which is one entry like those of the bar (`""` for nothing).
+
+`bar_separator` goes between two entries. On a terminal with fewer columns than `bar_narrow_below` the items take their
+short form, with `bar_separator_narrow` between the entries.
 
 An entry is text with items in it:
 
@@ -207,7 +211,7 @@ show()
   examples.
 - `eixo customize copy usage` puts the code of the quota plugin (`{usage}`, `/usage` and its card) into the plugins folder:
   the full example, and the way to change it, as the copy runs in its place. Remove it again if it was only to read.
-- Options are in `settings.json` and arrive as `eixo.options`. `enabled` turns a plugin off:
+- Options are under `plugins` in `settings.json` and arrive as `eixo.options`. `enabled` turns a plugin off:
 
 ```json
 {
@@ -221,6 +225,23 @@ show()
 - Plugins load only from the user's folder, never from a project. They are not sandboxed: they run at once, with all
   the user's rights, and no permission mode holds them back. Do not install code from elsewhere without showing it to
   the user.
+
+## Other settings
+
+`eixo customize list settings` has the rest of `settings.json`: each key with its value, its default, the values it
+takes and what it does. Look there before you say that something cannot be changed. The keys are the ones of `/settings`,
+where the user can change them, too. They are plain values, except for these:
+
+```json
+{
+  "default_models": { "claudeAgent": { "model": "claude-opus-5-5", "effort": "high" } },
+  "compaction": { "codex": { "backgroundCompaction": true, "autoCompactPercent": 80 } },
+  "team_executor": { "driver": "codex", "model": "gpt-6-luna", "effort": "low" }
+}
+```
+
+The harnesses are called `claudeAgent`, `codex`, `antigravity`, `cursor`, `opencode` and `pi` there. `default_models` counts
+from the next `/new`. A harness's own settings, such as those of Claude Code, are not in this file.
 
 ## Rules
 

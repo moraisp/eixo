@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import { TUI_BIN } from "../rpc.mjs";
 import { execFileAsync, expectReply, once, skip } from "../suite.mjs";
+import { CUSTOMIZE_SKILL } from "./startup.mjs";
 
 /** The user's real folder. Nothing here may write to it. */
 const REAL_CONFIG_DIR =
@@ -117,7 +118,7 @@ export function binaryChecks(s) {
     });
   });
 
-  // The skill that comes with eixo, found through the built-in rule.
+  // The skill that comes with eixo. The harness has to take it up by itself, if we can hand it over.
   s.lane(["customize_skill"], async (dir) => {
     await s.check("customize_skill", async () => {
       if (!NodeFS.existsSync(TUI_BIN)) skip("target/release/eixo is not built");
@@ -140,14 +141,20 @@ export function binaryChecks(s) {
         refused.push(request.prompt ?? request.kind);
         return { decision: "decline" };
       };
+      const isNative = !["cursor", "opencode"].includes(harness);
       const sessionId = await s.openSession(dir, { runtimeMode: "approval-required" });
       try {
-        const { reply } = await s.ask(
+        const { reply, events } = await s.ask(
           sessionId,
-          "Move the permission mode in my eixo to the end of the bottom bar. " +
+          `${isNative ? "" : `/skill:${CUSTOMIZE_SKILL} `}Move the permission mode in my eixo to the end of the bottom bar. ` +
             `My config folder is ${configDir}, as EIXO_CONFIG_DIR says; use no other. Do it now, without asking me back.`,
           { decide, cost: 8, timeoutMs: s.opts.timeoutMs * 2 },
         );
+        const steps = events.filter((e) => e.event === "tool.updated").map((e) => JSON.stringify(e.payload));
+        // Claude's own tool for skills does not say which one.
+        if (!steps.some((step) => step.includes(CUSTOMIZE_SKILL) || step.includes('"label":"Skill"'))) {
+          throw new Error(`The skill was not read; ${reply.slice(-300)}`);
+        }
         const said = `${refused.length > 0 ? `refused: ${refused.join(" | ").slice(0, 200)}; ` : ""}${reply.slice(-300)}`;
         const { bar, composer_corner: corner } = JSON.parse(read(settingsFile));
         const textOf = (entry) => (typeof entry === "string" ? entry : (entry?.text ?? ""));

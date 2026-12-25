@@ -1,5 +1,5 @@
-// Lets Claude's own safety checks, commands in Plan, native compaction/recovery settings and the
-// user's rules work directly on Claude's SDK query runner without modifying `vendor/t3code`.
+// Lets Claude's own safety checks, commands in Plan, native compaction/recovery settings, the user's
+// rules and the skill that comes with eixo work directly on Claude's SDK query runner without modifying `vendor/t3code`.
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -51,6 +51,8 @@ function appendRules(
 
 export interface ClaudeQueryRunnerHooks {
   readonly getRules?: (threadId: string) => string | null;
+  /** Folders that Claude loads as plugins, for this session only. A skill's own folder is one, too. */
+  readonly getPlugins?: (threadId: string) => ReadonlyArray<string>;
   readonly getNativeSettings?: (threadId: string) => ClaudeNativeSettingsInput | null;
   readonly onQueryOpened?: (
     threadId: string,
@@ -72,6 +74,7 @@ export function makeClaudeQueryRunnerLayer(hooks: ClaudeQueryRunnerHooks = {}) {
           const { canUseTool, settings } = input.options;
           const rules = input.untracked ? null : hooks.getRules?.(input.threadId) ?? null;
           const systemPrompt = appendRules(input.options.systemPrompt, rules);
+          const plugins = input.untracked ? [] : hooks.getPlugins?.(input.threadId) ?? [];
           const nativeCfg = input.untracked ? null : hooks.getNativeSettings?.(input.threadId) ?? null;
           const mergedSettings = nativeCfg
             ? mergeClaudeNativeSettings(askInPlan(settings), nativeCfg)
@@ -83,6 +86,14 @@ export function makeClaudeQueryRunnerLayer(hooks: ClaudeQueryRunnerHooks = {}) {
                 ...input.options,
                 settings: mergedSettings,
                 ...(systemPrompt === undefined ? {} : { systemPrompt }),
+                ...(plugins.length === 0
+                  ? {}
+                  : {
+                      plugins: [
+                        ...(input.options.plugins ?? []),
+                        ...plugins.map((path) => ({ type: "local" as const, path })),
+                      ],
+                    }),
                 ...(canUseTool === undefined ? {} : { canUseTool: surfaceSafetyPrompts(canUseTool) }),
               },
             })

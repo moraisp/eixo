@@ -222,13 +222,16 @@ export interface CodexClientFactoryHooks {
   readonly getConfig: (threadId: string) => CodexNativeCompactionInput | null;
   /** By Codex's own thread id: all sessions share one app-server, and `turn/start` has no other. */
   readonly getRuleEntries?: (nativeThreadId: string) => Readonly<Record<string, unknown>> | null;
+  /** Folders with skills besides Codex's own. They count for all sessions. */
+  readonly skillRoots?: ReadonlyArray<string>;
 }
 
 /**
  * Wraps `CodexAppServerClientFactory` so every `thread/start`, `thread/resume`, and `thread/fork`
  * (on both `client.request` and `client.raw.request`) carries the session's unified Codex
  * compaction config (`features.async_compaction` and `model_auto_compact_token_limit`), and every
- * `turn/start` the session's rules. Codex adds only entries that it does not have yet.
+ * `turn/start` the session's rules. Codex adds only entries that it does not have yet. A new
+ * app-server is told of `skillRoots`; one that does not know the request goes on without them.
  */
 export function makeCodexClientFactoryLayer(hooks: CodexClientFactoryHooks) {
   return Layer.effect(
@@ -279,9 +282,21 @@ export function makeCodexClientFactoryLayer(hooks: CodexClientFactoryHooks) {
             ) => Effect.Effect<unknown, unknown>;
             const wrappedRawRequest = ((method: string, params: unknown) =>
               baseRawRequest(method, rewriteParams(method, params))) as typeof client.raw.request;
+            const { skillRoots } = hooks;
+            const baseNotify = client.notify.bind(client) as (m: string, p: unknown) => Effect.Effect<void, unknown>;
+            const wrappedNotify = ((method: string, params: unknown) => {
+              const sent = baseNotify(method, params);
+              return method === "initialized" && skillRoots
+                ? Effect.andThen(
+                    sent,
+                    Effect.ignore(baseRawRequest("skills/extraRoots/set", { extraRoots: skillRoots })),
+                  )
+                : sent;
+            }) as typeof client.notify;
             return {
               ...client,
               request: wrappedRequest,
+              notify: wrappedNotify,
               raw: { ...client.raw, request: wrappedRawRequest },
             };
           }),
