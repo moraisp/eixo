@@ -1,6 +1,6 @@
 [package]
 name = "eixo"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.91"
 description = "A terminal UI for the coding agents you already use: Claude Code, Codex, Antigravity, Cursor, Pi, OpenCode and others"

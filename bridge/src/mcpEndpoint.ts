@@ -164,7 +164,7 @@ export class McpEndpoint<Session> {
         result: {
           protocolVersion: "2025-06-18",
           capabilities: { tools: { listChanged: true } },
-          serverInfo: { name: "eixo-mcp", version: "0.1.0" },
+          serverInfo: { name: "eixo-mcp", version: "0.1.1" },
         },
       });
       return;

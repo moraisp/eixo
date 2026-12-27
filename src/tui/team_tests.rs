@@ -1356,10 +1356,10 @@ async fn team_executors_stay_out_of_the_resume_menu() {
     // without adding it to index.json or /resume.
     {
         let w = pane.ui.app.team.by_session_mut(&worker).unwrap();
-        persist_session_sync(&mut w.app);
+        persist_session_sync(&mut w.app).unwrap();
     }
     let _ = park_all_workers(&mut pane.ui.app, &pane.ui.tx);
-    persist_session_sync(&mut pane.ui.app);
+    persist_session_sync(&mut pane.ui.app).unwrap();
     history::flush_history_writer();
 
     open_resume_overlay(&mut pane.ui.app);
@@ -1374,4 +1374,94 @@ async fn team_executors_stay_out_of_the_resume_menu() {
     assert_eq!(saved_turns.len(), 1);
 
     history::forget_session(worker);
+}
+
+#[tokio::test]
+async fn sync_modes_does_not_resend_inflight_mode_after_mode_sent_is_taken() {
+    let (mut pane, worker) = with_worker("team-sync-inflight").await;
+    pane.finish(&worker, "Ready.");
+    pane.settle().await;
+
+    // Switch orchestrator to plan mode so sync_modes sends mode.set to the worker.
+    pane.ui.app.interaction_mode = "plan".into();
+    sync_modes(&mut pane.ui.app, &pane.ui.client);
+    let first_mode = pane.daemon.expect("mode.set").await;
+    assert_eq!(first_mode.params["sessionId"], worker);
+
+    // Simulate start_turn taking mode_sent while mode.set is still in flight on the wire.
+    {
+        let w = pane.ui.app.team.by_session_mut(&worker).unwrap();
+        assert!(w.app.mode_sent.take().is_some());
+        assert!(w.app.mode_choice.is_some());
+    }
+
+    // A subsequent tick calling sync_modes must NOT resend mode.set while mode_choice is pending.
+    sync_modes(&mut pane.ui.app, &pane.ui.client);
+    pane.settle().await;
+    assert!(
+        !pane.daemon.has("mode.set"),
+        "sync_modes must not resend an in-flight mode change"
+    );
+
+    pane.daemon.reply(
+        first_mode.id,
+        json!({ "ok": true, "interactionMode": "plan" }),
+    );
+    pane.settle().await;
+    history::forget_session(worker);
+}
+
+#[tokio::test]
+async fn restored_worker_with_unavailable_history_cannot_open_or_send_turns() {
+    let mut pane = Pane::ready("team-restore-busy").await;
+    let busy_sid = "team-restore-busy-worker";
+    let held_lease = history::try_acquire_session_owner(busy_sid).unwrap();
+
+    let saved = crate::team::saved::SavedTeam {
+        on: true,
+        started: 1,
+        closed: Default::default(),
+        workers: vec![crate::team::saved::SavedWorker {
+            id: "w1".into(),
+            session_id: busy_sid.into(),
+            task: "Inspect files".into(),
+            driver: pane.ui.app.driver.clone(),
+            cwd: pane.ui.app.cwd.clone(),
+            model: pane.ui.app.model.clone(),
+            effort: None,
+            speed: None,
+            acp_agent_id: None,
+            native_thread_id: None,
+            read_only: false,
+            worktree: None,
+            reported_turns: 1,
+            used_tokens: None,
+            context_window: None,
+            usage: Default::default(),
+        }],
+    };
+    restore_workers(&mut pane.ui.app, Some(saved), &pane.ui.tx);
+
+    let w = pane.ui.app.team.by_session_mut(busy_sid).unwrap();
+    assert_eq!(w.app.session_state, SessionState::Failed);
+    assert!(w.app.session_owner.is_none());
+    assert!(w.app.open_error.is_some());
+
+    // Trying to persist or wake this worker must fail / refuse to open a live session.
+    w.app
+        .turns
+        .push(TurnState::new("t-x".into(), "stale".into()));
+    assert!(persist_session_sync(&mut w.app).is_err());
+    w.app.turns.clear();
+    w.app
+        .queued_prompts
+        .push(QueuedPrompt::new("go".into(), Vec::new()));
+    let client = pane.ui.client.clone();
+    w.set_to_work(&client);
+    pane.settle().await;
+    assert!(!pane.daemon.has("session.attach"));
+    assert!(!pane.daemon.has("session.create"));
+    assert!(!pane.daemon.has("turn.start"));
+
+    drop(held_lease);
 }

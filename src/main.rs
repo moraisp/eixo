@@ -476,6 +476,20 @@ async fn run_headless_print(client: &BridgeClient, opts: &CliOptions) -> Result<
         .to_string_lossy()
         .to_string();
     let resumed_entry = tui::resumed_for_prompt(opts, &cwd)?;
+    run_headless_print_with_resumed(client, opts, cwd, resumed_entry).await
+}
+
+pub(crate) async fn run_headless_print_with_resumed(
+    client: &BridgeClient,
+    opts: &CliOptions,
+    cwd: String,
+    resumed_entry: Option<state::history::SessionIndexEntry>,
+) -> Result<(), String> {
+    let explicit_mode = tui::explicit_cli_mode(opts);
+    let daemon_info = client.call("daemon.info", None).await.ok();
+    let supports_expected_mode =
+        tui::check_daemon_supports_expected_mode(daemon_info.as_ref(), explicit_mode)?;
+
     let driver = opts
         .harness
         .clone()
@@ -519,12 +533,18 @@ async fn run_headless_print(client: &BridgeClient, opts: &CliOptions) -> Result<
         let bypass = serde_json::json!({ "restoreBypassAll": true });
         let _ = client.call("permissions.set", Some(bypass)).await;
     }
-    let session = tui::attach_or_create_session(client, params).await?;
+    let (session, _attached) =
+        tui::attach_or_create_session_for_headless(client, params, explicit_mode).await?;
 
     let could_be: Vec<_> = session.ambiguous_models.iter().map(|m| &*m.slug).collect();
     let started = if could_be.is_empty() {
         let prompt = opts.prompt.clone().unwrap_or_default();
-        let turn = serde_json::json!({ "sessionId": session.session_id, "text": prompt });
+        let expected_mode = explicit_mode.unwrap_or_else(|| tui::effective_session_mode(&session));
+        let mut turn = serde_json::json!({ "sessionId": session.session_id, "text": prompt });
+        if supports_expected_mode {
+            turn["expectedMode"] =
+                serde_json::Value::String(tui::permission_mode_wire_name(expected_mode).into());
+        }
         client.call("turn.start", Some(turn)).await
     } else {
         Err(format!("the model could be {}", could_be.join(", ")))

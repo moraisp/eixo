@@ -1,6 +1,6 @@
 //! Modes, approvals, questions and secrets with a scripted daemon.
 
-use super::flow_tests::{session, Pane};
+use super::flow_tests::{session, FakeDaemon, Pane};
 use super::*;
 use crossterm::event::KeyEventKind;
 
@@ -730,4 +730,909 @@ async fn every_request_is_told_once_and_the_status_goes_on_with_the_answers() {
     pane.type_text("red");
     pane.key(KeyCode::Enter, NONE);
     assert_eq!(states(&pane.sent()), ["working"]);
+}
+
+// ---- blocker 1: mode change rejection, superseding, reversed replies, and team workers
+
+fn dummy_attachment() -> Attachment {
+    Attachment {
+        id: "att-1".into(),
+        kind: crate::state::app::AttachmentKind::File,
+        name: "notes.txt".into(),
+        mime_type: "text/plain".into(),
+        size_bytes: 2,
+        stored_path: "/tmp/notes.txt".into(),
+        is_pasted_text: false,
+        dimensions: None,
+        line_count: None,
+    }
+}
+
+#[tokio::test]
+async fn a_refused_mode_rpc_error_aborts_waiting_prompt_and_restores_draft_and_attachments() {
+    let mut pane = Pane::ready("perm-rpc-err").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.ui.app.settings.mode_switch_debounce_ms = 60_000;
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(pane.mode(), PermissionMode::Plan);
+    pane.ui.app.attachments.push(dummy_attachment());
+    pane.enter("look around");
+
+    let set = pane.daemon.expect("mode.set").await;
+    assert_eq!(set.params["interactionMode"], "plan");
+    pane.daemon.fail(set.id, "mode switch refused");
+    pane.settle().await;
+
+    let called = pane.daemon.called();
+    assert!(
+        !called.contains(&"turn.start".to_string()),
+        "turn.start must not fire after mode.set RPC error: {called:?}"
+    );
+    assert!(!pane.ui.app.is_running, "running state must be cleared");
+    assert_eq!(pane.mode(), PermissionMode::Bypass);
+    assert_eq!(pane.ui.app.composer_text, "look around");
+    assert_eq!(pane.ui.app.attachments.len(), 1);
+    assert_eq!(pane.ui.app.attachments[0].name, "notes.txt");
+    assert!(pane.ui.app.turns.is_empty());
+    history::flush_history_writer();
+    let (saved_turns, saved_hidden) =
+        history::load_turns_windowed("perm-rpc-err", 10).unwrap_or_default();
+    assert!(
+        saved_turns.is_empty() && saved_hidden == 0,
+        "aborted first turn must be undone on disk after flush"
+    );
+    assert!(
+        pane.ui.app.queued_prompts.is_empty(),
+        "rejected prompt must never be auto-retried"
+    );
+    assert!(
+        pane.toast().contains("not confirmed") || pane.toast().contains("did not change"),
+        "{}",
+        pane.toast()
+    );
+}
+
+#[tokio::test]
+async fn a_refused_mode_before_submitting_does_not_poison_a_later_prompt() {
+    let mut pane = Pane::ready("perm-later-ok").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Ask);
+    pane.enter("/mode bypass");
+    let set = pane.daemon.expect("mode.set").await;
+    pane.daemon.fail(set.id, "refused");
+    pane.settle().await;
+    assert_eq!(pane.mode(), PermissionMode::Ask);
+    assert!(pane.ui.app.mode_sent.is_none());
+
+    pane.enter("proceed in ask");
+    let start = pane.daemon.expect("turn.start").await;
+    assert_eq!(start.params["expectedMode"], "ask");
+    pane.daemon.reply(start.id, json!({ "ok": true }));
+}
+
+#[tokio::test]
+async fn a_non_object_mode_reply_does_not_panic_and_aborts_waiting_prompt() {
+    let mut pane = Pane::ready("perm-non-obj").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.ui.app.settings.mode_switch_debounce_ms = 60_000;
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    pane.enter("check safely");
+
+    let set = pane.daemon.expect("mode.set").await;
+    pane.daemon.reply(set.id, Value::Null);
+    pane.settle().await;
+
+    let called = pane.daemon.called();
+    assert!(!called.contains(&"turn.start".to_string()), "{called:?}");
+    assert!(!pane.ui.app.is_running);
+    assert_eq!(pane.ui.app.composer_text, "check safely");
+    assert_eq!(pane.mode(), PermissionMode::Bypass);
+}
+
+#[tokio::test]
+async fn a_dropped_connection_during_mode_set_aborts_and_restores_draft() {
+    let mut pane = Pane::ready("perm-drop").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.ui.app.settings.mode_switch_debounce_ms = 60_000;
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    pane.ui.app.attachments.push(dummy_attachment());
+    pane.enter("after drop");
+
+    let _set = pane.daemon.expect("mode.set").await;
+    pane.daemon.drop_connection();
+    pane.settle().await;
+
+    let called = pane.daemon.called();
+    assert!(!called.contains(&"turn.start".to_string()), "{called:?}");
+    assert!(!pane.ui.app.is_running);
+    assert_eq!(pane.ui.app.composer_text, "after drop");
+    assert_eq!(pane.ui.app.attachments.len(), 1);
+    assert!(pane.ui.app.turns.is_empty());
+    assert_eq!(pane.mode(), PermissionMode::Bypass);
+}
+
+#[tokio::test]
+async fn a_mode_ok_false_aborts_waiting_prompt_and_restores_draft() {
+    let mut pane = Pane::ready("perm-ok-false").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.ui.app.settings.mode_switch_debounce_ms = 60_000;
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(pane.mode(), PermissionMode::Plan);
+    pane.enter("audit only");
+
+    let set = pane.daemon.expect("mode.set").await;
+    pane.daemon.reply(
+        set.id,
+        json!({ "ok": false, "message": "plan unavailable" }),
+    );
+    pane.settle().await;
+
+    let called = pane.daemon.called();
+    assert!(
+        !called.contains(&"turn.start".to_string()),
+        "turn.start must not fire after ok:false: {called:?}"
+    );
+    assert!(!pane.ui.app.is_running);
+    assert_eq!(pane.mode(), PermissionMode::Bypass);
+    assert_eq!(pane.ui.app.composer_text, "audit only");
+    assert!(pane.ui.app.turns.is_empty());
+    assert!(pane.ui.app.queued_prompts.is_empty());
+}
+
+#[tokio::test]
+async fn reversed_replies_to_two_mode_changes_confirm_only_the_latest_and_start_once() {
+    let mut pane = Pane::ready("perm-reversed").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.daemon.called();
+
+    // First mode change (Plan), still in flight.
+    choose_mode(
+        &mut pane.ui.app,
+        PermissionMode::Plan,
+        &pane.ui.client,
+        &pane.ui.tx,
+    );
+    let first = pane.daemon.expect("mode.set").await;
+    assert_eq!(first.params["interactionMode"], "plan");
+
+    // Second mode change (Ask) supersedes Plan before Plan replies.
+    choose_mode(
+        &mut pane.ui.app,
+        PermissionMode::Ask,
+        &pane.ui.client,
+        &pane.ui.tx,
+    );
+    let second = pane.daemon.expect("mode.set").await;
+    assert_eq!(second.params["runtimeMode"], "approval-required");
+
+    // Prompt submitted while second mode change is in flight.
+    pane.enter("check status");
+
+    // Second reply arrives FIRST and confirms Ask.
+    pane.daemon.reply(
+        second.id,
+        json!({
+            "ok": true,
+            "interactionMode": "default",
+            "runtimeMode": "approval-required",
+        }),
+    );
+    let start = pane.daemon.expect("turn.start").await;
+    assert_eq!(start.params["expectedMode"], "ask");
+    pane.daemon.reply(start.id, json!({ "ok": true }));
+    pane.settle().await;
+    assert_eq!(pane.mode(), PermissionMode::Ask);
+
+    // Stale first reply arrives SECOND and must be ignored without reverting to Plan or starting another turn.
+    pane.daemon
+        .reply(first.id, json!({ "ok": true, "interactionMode": "plan" }));
+    pane.settle().await;
+    assert_eq!(pane.mode(), PermissionMode::Ask);
+    let extra = pane.daemon.called();
+    assert!(
+        !extra.contains(&"turn.start".to_string()),
+        "stale reply must not trigger another turn.start: {extra:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_superseding_mode_choice_cancels_the_waiting_prompt() {
+    let mut pane = Pane::ready("perm-supersede").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.ui.app.settings.mode_switch_debounce_ms = 60_000;
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(pane.mode(), PermissionMode::Plan);
+    pane.enter("wait for plan");
+
+    let first = pane.daemon.expect("mode.set").await;
+    assert_eq!(first.params["interactionMode"], "plan");
+
+    // User switches to Ask while the prompt is still waiting for Plan.
+    choose_mode(
+        &mut pane.ui.app,
+        PermissionMode::Ask,
+        &pane.ui.client,
+        &pane.ui.tx,
+    );
+    let second = pane.daemon.expect("mode.set").await;
+    assert_eq!(second.params["runtimeMode"], "approval-required");
+
+    // Even if the superseded Plan call returns ok:true, the waiting prompt must NOT go out.
+    pane.daemon
+        .reply(first.id, json!({ "ok": true, "interactionMode": "plan" }));
+    pane.daemon.reply(
+        second.id,
+        json!({
+            "ok": true,
+            "interactionMode": "default",
+            "runtimeMode": "approval-required",
+        }),
+    );
+    pane.settle().await;
+
+    let called = pane.daemon.called();
+    assert!(
+        !called.contains(&"turn.start".to_string()),
+        "superseded mode change must not release waiting prompt: {called:?}"
+    );
+    assert!(!pane.ui.app.is_running);
+    assert_eq!(pane.mode(), PermissionMode::Ask);
+    assert_eq!(pane.ui.app.composer_text, "wait for plan");
+    assert!(pane.ui.app.turns.is_empty());
+}
+
+#[tokio::test]
+async fn team_worker_aborts_turn_when_mode_sync_fails() {
+    let (mut pane, worker_sid) = super::team_tests::with_worker("perm-worker-fail").await;
+    // Complete the worker's initial turn so it is idle and live.
+    pane.daemon.event(
+        &worker_sid,
+        "turn.completed",
+        json!({ "status": "completed" }),
+    );
+    pane.settle().await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.daemon.called();
+
+    // Switch orchestrator to Plan: sync_modes sends mode.set to the worker.
+    pane.ui.app.set_permission_mode(PermissionMode::Plan);
+    sync_modes(&mut pane.ui.app, &pane.ui.client);
+    let set = pane.daemon.expect("mode.set").await;
+    assert_eq!(set.params["sessionId"], worker_sid);
+    assert_eq!(set.params["interactionMode"], "plan");
+
+    // Queue a prompt on the worker while its mode.set is still in flight.
+    {
+        let worker = pane.ui.app.team.by_session_mut(&worker_sid).unwrap();
+        worker
+            .app
+            .queued_prompts
+            .push(QueuedPrompt::new("edit files".into(), Vec::new()));
+        send_queued(
+            &mut worker.app,
+            &mut worker.proto,
+            &pane.ui.client,
+            &worker.tx,
+        );
+    }
+
+    // Fail the worker's mode.set.
+    pane.daemon.fail(set.id, "worker mode refused");
+    pane.settle().await;
+
+    let called = pane.daemon.called();
+    assert!(
+        !called.contains(&"turn.start".to_string()),
+        "worker must not send turn.start after mode.set failure: {called:?}"
+    );
+    assert!(
+        !called.contains(&"mode.set".to_string()),
+        "sync_modes must not loop retrying rejected mode.set: {called:?}"
+    );
+    let worker = pane.ui.app.team.by_session(&worker_sid).unwrap();
+    assert!(!worker.app.is_running);
+    assert_eq!(
+        worker.app.turns.last().map(|t| t.status.as_str()),
+        Some("failed")
+    );
+
+    // A later prompt to the same worker must ALSO never run in the old (Bypass) mode.
+    {
+        let worker = pane.ui.app.team.by_session_mut(&worker_sid).unwrap();
+        worker
+            .app
+            .queued_prompts
+            .push(QueuedPrompt::new("second attempt".into(), Vec::new()));
+        send_queued(
+            &mut worker.app,
+            &mut worker.proto,
+            &pane.ui.client,
+            &worker.tx,
+        );
+    }
+    pane.settle().await;
+    let later = pane.daemon.called();
+    assert!(
+        !later.contains(&"turn.start".to_string()),
+        "later worker turn after failed mode sync must never run in old mode: {later:?}"
+    );
+}
+
+#[tokio::test]
+async fn team_worker_pending_successful_mode_sync_sends_target_expected_mode() {
+    let (mut pane, worker_sid) = super::team_tests::with_worker("perm-worker-ok").await;
+    pane.daemon.event(
+        &worker_sid,
+        "turn.completed",
+        json!({ "status": "completed" }),
+    );
+    pane.settle().await;
+    pane.ui.app.set_permission_mode(PermissionMode::Bypass);
+    pane.daemon.called();
+
+    // Switch orchestrator to Plan: sync_modes sends mode.set(plan) to the worker.
+    pane.ui.app.set_permission_mode(PermissionMode::Plan);
+    sync_modes(&mut pane.ui.app, &pane.ui.client);
+    let set = pane.daemon.expect("mode.set").await;
+    assert_eq!(set.params["sessionId"], worker_sid);
+    assert_eq!(set.params["interactionMode"], "plan");
+
+    // Queue a prompt while mode.set(plan) is still pending.
+    {
+        let worker = pane.ui.app.team.by_session_mut(&worker_sid).unwrap();
+        worker
+            .app
+            .queued_prompts
+            .push(QueuedPrompt::new("inspect".into(), Vec::new()));
+        send_queued(
+            &mut worker.app,
+            &mut worker.proto,
+            &pane.ui.client,
+            &worker.tx,
+        );
+    }
+
+    // Confirm mode.set(plan); the waiting turn must go out with expectedMode == "plan", not "bypass".
+    pane.daemon
+        .reply(set.id, json!({ "ok": true, "interactionMode": "plan" }));
+    let start = pane.daemon.expect("turn.start").await;
+    assert_eq!(start.params["sessionId"], worker_sid);
+    assert_eq!(start.params["expectedMode"], "plan");
+    pane.daemon.reply(start.id, json!({ "ok": true }));
+}
+
+#[tokio::test]
+async fn headless_team_explicit_mode_blocks_dispatch_on_intervening_bypass_all() {
+    let mut pane = Pane::ready("perm-team-explicit").await;
+    pane.ui.app.set_permission_mode(PermissionMode::Ask);
+    pane.ui.app.team.without_user = true;
+    pane.ui.app.explicit_mode = Some(PermissionMode::Ask);
+    pane.daemon.called();
+
+    // Another terminal turns on global bypass before this team prompt dispatches.
+    pane.ui.app.bypass_all = true;
+    start_turn(
+        "run carefully".into(),
+        Vec::new(),
+        &mut pane.ui.app,
+        &mut pane.ui.proto,
+        &pane.ui.client,
+        &pane.ui.tx,
+    );
+    pane.settle().await;
+
+    let called = pane.daemon.called();
+    assert!(
+        !called.contains(&"turn.start".to_string()),
+        "explicit CLI mode must block dispatch when bypassAll flips: {called:?}"
+    );
+    assert!(!pane.ui.app.is_running);
+    assert_eq!(
+        pane.ui.app.turns.last().map(|t| t.status.as_str()),
+        Some("failed")
+    );
+}
+
+// ---- blocker 2: headless resume explicit permission mode & daemon dispatch guard
+
+fn headless_daemon(name: &str) -> (FakeDaemon, BridgeClient) {
+    let socket =
+        std::env::temp_dir().join(format!("eixo-headless-{name}-{}.sock", std::process::id()));
+    let mut daemon = FakeDaemon::listen(&socket);
+    daemon.kept = Some(Vec::new());
+    let client = BridgeClient::new(socket);
+    (daemon, client)
+}
+
+fn resumed_entry(session_id: &str) -> SessionIndexEntry {
+    SessionIndexEntry {
+        session_id: session_id.into(),
+        harness: "claudeAgent".into(),
+        cwd: "/tmp".into(),
+        title: "audit".into(),
+        permission_schema: history::PERMISSION_SCHEMA,
+        interaction_mode: Some("default".into()),
+        runtime_mode: Some("full-access".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn headless_resume_rejects_conflicting_plan_on_live_full_access_session() {
+    let (mut daemon, client) = headless_daemon("conflict-plan");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        interaction_mode: Some("plan".into()),
+        prompt: Some("hello".into()),
+        resume_id: Some(Some("audit".into())),
+        ..Default::default()
+    };
+    let entry = resumed_entry("audit");
+    let run = tokio::spawn(async move {
+        crate::run_headless_print_with_resumed(&client, &opts, "/tmp".into(), Some(entry)).await
+    });
+
+    let info = daemon.expect("daemon.info").await;
+    daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+    let attach = daemon.expect("session.attach").await;
+    assert_eq!(attach.params["sessionId"], "audit");
+    let mut sess = session("audit");
+    sess["interactionMode"] = "default".into();
+    sess["runtimeMode"] = "full-access".into();
+    daemon.reply(
+        attach.id,
+        json!({ "ok": true, "attached": true, "sessionId": "audit", "session": sess }),
+    );
+
+    // Must detach our client without calling mode.set or turn.start.
+    let close = daemon.expect("session.close").await;
+    assert_eq!(close.params["sessionId"], "audit");
+    daemon.reply(close.id, json!({ "ok": true }));
+
+    let err = run
+        .await
+        .unwrap()
+        .expect_err("must reject conflicting mode");
+    assert!(err.contains("Bypass") && err.contains("Plan"), "{err}");
+    assert!(
+        daemon.called().is_empty(),
+        "must not send mode.set or turn.start after conflict"
+    );
+}
+
+#[tokio::test]
+async fn headless_resume_rejects_malformed_attached_payload_without_creating_session() {
+    let (mut daemon, client) = headless_daemon("malformed-attach");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        interaction_mode: Some("plan".into()),
+        prompt: Some("hello".into()),
+        resume_id: Some(Some("audit".into())),
+        ..Default::default()
+    };
+    let entry = resumed_entry("audit");
+    let run = tokio::spawn(async move {
+        crate::run_headless_print_with_resumed(&client, &opts, "/tmp".into(), Some(entry)).await
+    });
+
+    let info = daemon.expect("daemon.info").await;
+    daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+    let attach = daemon.expect("session.attach").await;
+    daemon.reply(
+        attach.id,
+        json!({ "ok": true, "attached": true, "sessionId": "audit", "session": { "broken": true } }),
+    );
+
+    let err = run
+        .await
+        .unwrap()
+        .expect_err("malformed attach payload must error");
+    assert!(err.contains("session.attach"), "{err}");
+    assert!(
+        daemon.called().is_empty(),
+        "must not fall through to session.create or turn.start"
+    );
+}
+
+#[tokio::test]
+async fn headless_resume_rejects_ask_when_global_bypass_is_active() {
+    let (mut daemon, client) = headless_daemon("conflict-bypass-all");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        runtime_mode: Some("approval-required".into()),
+        prompt: Some("hello".into()),
+        resume_id: Some(Some("audit".into())),
+        ..Default::default()
+    };
+    let entry = resumed_entry("audit");
+    let run = tokio::spawn(async move {
+        crate::run_headless_print_with_resumed(&client, &opts, "/tmp".into(), Some(entry)).await
+    });
+
+    let info = daemon.expect("daemon.info").await;
+    daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+    let attach = daemon.expect("session.attach").await;
+    let mut sess = session("audit");
+    sess["interactionMode"] = "default".into();
+    sess["runtimeMode"] = "approval-required".into();
+    sess["bypassAll"] = true.into();
+    daemon.reply(
+        attach.id,
+        json!({ "ok": true, "attached": true, "sessionId": "audit", "session": sess }),
+    );
+
+    let close = daemon.expect("session.close").await;
+    daemon.reply(close.id, json!({ "ok": true }));
+
+    let err = run.await.unwrap().expect_err("must reject under bypassAll");
+    assert!(
+        err.contains("global bypass") && err.contains("Ask"),
+        "{err}"
+    );
+    assert!(daemon.called().is_empty());
+}
+
+#[tokio::test]
+async fn headless_resume_allows_matching_plan_under_bypass_all_and_sends_expected_mode() {
+    let (mut daemon, client) = headless_daemon("match-plan");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        interaction_mode: Some("plan".into()),
+        prompt: Some("hello".into()),
+        resume_id: Some(Some("audit".into())),
+        ..Default::default()
+    };
+    let entry = resumed_entry("audit");
+    let run = tokio::spawn(async move {
+        crate::run_headless_print_with_resumed(&client, &opts, "/tmp".into(), Some(entry)).await
+    });
+
+    let info = daemon.expect("daemon.info").await;
+    daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+    let attach = daemon.expect("session.attach").await;
+    let mut sess = session("audit");
+    sess["interactionMode"] = "plan".into();
+    sess["runtimeMode"] = "full-access".into();
+    sess["bypassAll"] = true.into();
+    daemon.reply(
+        attach.id,
+        json!({ "ok": true, "attached": true, "sessionId": "audit", "session": sess }),
+    );
+
+    let start = daemon.expect("turn.start").await;
+    assert_eq!(start.params["expectedMode"], "plan");
+    daemon.reply(start.id, json!({ "ok": true }));
+    daemon.event("audit", "turn.completed", json!({ "status": "completed" }));
+
+    let close = daemon.expect("session.close").await;
+    daemon.reply(close.id, json!({ "ok": true }));
+
+    run.await
+        .unwrap()
+        .expect("matching plan mode should succeed");
+}
+
+#[tokio::test]
+async fn headless_rejects_older_daemon_when_explicit_mode_is_requested() {
+    let (mut daemon, client) = headless_daemon("older-daemon");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        interaction_mode: Some("plan".into()),
+        prompt: Some("hello".into()),
+        ..Default::default()
+    };
+    let run = tokio::spawn(async move {
+        crate::run_headless_print_with_resumed(&client, &opts, "/tmp".into(), None).await
+    });
+
+    let info = daemon.expect("daemon.info").await;
+    // Older daemon does not advertise supportsExpectedMode.
+    daemon.reply(info.id, json!({ "supportsReload": true }));
+
+    let err = run
+        .await
+        .unwrap()
+        .expect_err("older daemon must be refused");
+    assert!(err.contains("does not support enforcing Plan"), "{err}");
+    assert!(
+        daemon.called().is_empty(),
+        "must not open or start turn on older daemon"
+    );
+}
+
+#[tokio::test]
+async fn headless_exits_nonzero_on_intervening_mode_change_at_turn_start() {
+    let (mut daemon, client) = headless_daemon("intervening");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        runtime_mode: Some("approval-required".into()),
+        prompt: Some("hello".into()),
+        resume_id: Some(Some("audit".into())),
+        ..Default::default()
+    };
+    let entry = resumed_entry("audit");
+    let run = tokio::spawn(async move {
+        crate::run_headless_print_with_resumed(&client, &opts, "/tmp".into(), Some(entry)).await
+    });
+
+    let info = daemon.expect("daemon.info").await;
+    daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+    let attach = daemon.expect("session.attach").await;
+    let mut sess = session("audit");
+    sess["interactionMode"] = "default".into();
+    sess["runtimeMode"] = "approval-required".into();
+    daemon.reply(
+        attach.id,
+        json!({ "ok": true, "attached": true, "sessionId": "audit", "session": sess }),
+    );
+
+    let start = daemon.expect("turn.start").await;
+    assert_eq!(start.params["expectedMode"], "ask");
+    daemon.fail(
+        start.id,
+        "Permission mode is Bypass, expected Ask — turn not started.",
+    );
+
+    let close = daemon.expect("session.close").await;
+    daemon.reply(close.id, json!({ "ok": true }));
+
+    let err = run
+        .await
+        .unwrap()
+        .expect_err("intervening change must fail");
+    assert!(err.contains("Permission mode is Bypass"), "{err}");
+}
+
+#[tokio::test]
+async fn headless_fresh_session_sends_expected_mode_and_succeeds() {
+    let (mut daemon, client) = headless_daemon("fresh-plan");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        interaction_mode: Some("plan".into()),
+        prompt: Some("summarize".into()),
+        ..Default::default()
+    };
+    let run = tokio::spawn(async move {
+        crate::run_headless_print_with_resumed(&client, &opts, "/tmp".into(), None).await
+    });
+
+    let info = daemon.expect("daemon.info").await;
+    daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+    let create = daemon.expect("session.create").await;
+    assert_eq!(create.params["interactionMode"], "plan");
+    let mut sess = session("fresh-1");
+    sess["interactionMode"] = "plan".into();
+    sess["runtimeMode"] = "approval-required".into();
+    daemon.reply(create.id, sess);
+
+    let start = daemon.expect("turn.start").await;
+    assert_eq!(start.params["expectedMode"], "plan");
+    daemon.reply(start.id, json!({ "ok": true }));
+    daemon.event(
+        "fresh-1",
+        "turn.completed",
+        json!({ "status": "completed" }),
+    );
+
+    let close = daemon.expect("session.close").await;
+    daemon.reply(close.id, json!({ "ok": true }));
+
+    run.await
+        .unwrap()
+        .expect("fresh plan session should succeed");
+}
+
+#[tokio::test]
+async fn headless_team_rejects_conflicting_explicit_mode_before_turn_start() {
+    let (mut daemon, client) = headless_daemon("team-conflict");
+    client.connect().await.unwrap();
+
+    let params = SessionCreateParams {
+        session_id: Some("audit-team".into()),
+        driver: "claudeAgent".into(),
+        cwd: "/tmp".into(),
+        interaction_mode: Some("plan".into()),
+        runtime_mode: Some("approval-required".into()),
+        headless: Some(true),
+        ..Default::default()
+    };
+    let check = tokio::spawn(async move {
+        attach_or_create_session_for_headless(&client, params, Some(PermissionMode::Plan)).await
+    });
+
+    let attach = daemon.expect("session.attach").await;
+    let mut sess = session("audit-team");
+    sess["interactionMode"] = "default".into();
+    sess["runtimeMode"] = "full-access".into();
+    daemon.reply(
+        attach.id,
+        json!({ "ok": true, "attached": true, "sessionId": "audit-team", "session": sess }),
+    );
+
+    let close = daemon.expect("session.close").await;
+    assert_eq!(close.params["sessionId"], "audit-team");
+    daemon.reply(close.id, json!({ "ok": true }));
+
+    let err = check
+        .await
+        .unwrap()
+        .expect_err("team headless attach must reject conflicting mode");
+    assert!(err.contains("Bypass") && err.contains("Plan"), "{err}");
+    assert!(daemon.called().is_empty());
+}
+
+#[tokio::test]
+async fn headless_team_resume_fails_clearly_when_session_lease_is_busy() {
+    let (mut daemon, client) = headless_daemon("team-busy");
+    client.connect().await.unwrap();
+    let _held = history::try_acquire_session_owner("team-busy-sid").unwrap();
+
+    let opts = CliOptions {
+        team: true,
+        interaction_mode: Some("plan".into()),
+        prompt: Some("continue work".into()),
+        resume_id: Some(Some("team-busy-sid".into())),
+        ..Default::default()
+    };
+    let entry = resumed_entry("team-busy-sid");
+    let err = headless::run_team_prompt_with_entry(&client, &opts, "/tmp".into(), Some(entry))
+        .await
+        .expect_err("busy team session must fail instead of becoming a viewer");
+    assert!(err.contains("already open in another terminal"), "{err}");
+    assert!(
+        daemon.called().is_empty(),
+        "must fail before touching daemon when session lease is busy"
+    );
+}
+
+#[tokio::test]
+async fn headless_team_resume_acquires_lease_and_checks_explicit_mode_before_turn_start() {
+    let (mut daemon, client) = headless_daemon("team-lease-mode");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        team: true,
+        interaction_mode: Some("plan".into()),
+        prompt: Some("audit safely".into()),
+        resume_id: Some(Some("team-lease-sid".into())),
+        ..Default::default()
+    };
+    let entry = resumed_entry("team-lease-sid");
+    let daemon_driver = async {
+        let info = daemon.expect("daemon.info").await;
+        daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+        let perms = daemon.expect("permissions.set").await;
+        daemon.reply(perms.id, json!({ "ok": true }));
+
+        let attach = daemon.expect("session.attach").await;
+        let mut sess = session("team-lease-sid");
+        sess["interactionMode"] = "default".into();
+        sess["runtimeMode"] = "full-access".into();
+        daemon.reply(
+            attach.id,
+            json!({ "ok": true, "attached": true, "sessionId": "team-lease-sid", "session": sess }),
+        );
+
+        let close = daemon.expect("session.close").await;
+        assert_eq!(close.params["sessionId"], "team-lease-sid");
+        daemon.reply(close.id, json!({ "ok": true }));
+    };
+    let (res, ()) = tokio::join!(
+        headless::run_team_prompt_with_entry(&client, &opts, "/tmp".into(), Some(entry)),
+        daemon_driver
+    );
+
+    let err = res.expect_err("team resume with conflicting --plan must fail");
+    assert!(err.contains("Bypass") && err.contains("Plan"), "{err}");
+    assert!(
+        daemon.called().is_empty(),
+        "must not start turn on mode conflict"
+    );
+}
+
+#[tokio::test]
+async fn headless_team_returns_ok_when_turn_and_local_save_succeed() {
+    let sid = format!("team-save-ok-{}", std::process::id());
+    let (mut daemon, client) = headless_daemon("team-save-ok");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        team: true,
+        prompt: Some("say hi".into()),
+        ..Default::default()
+    };
+    let daemon_driver = async {
+        let info = daemon.expect("daemon.info").await;
+        daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+        let perms = daemon.expect("permissions.set").await;
+        daemon.reply(perms.id, json!({ "ok": true }));
+
+        let create = daemon.expect("session.create").await;
+        daemon.reply(create.id, session(&sid));
+
+        let start = daemon.expect("turn.start").await;
+        daemon.reply(start.id, json!({ "ok": true }));
+        daemon.event(
+            &sid,
+            "assistant.completed",
+            json!({ "itemId": "m1", "text": "done" }),
+        );
+        daemon.event(&sid, "turn.completed", json!({ "status": "completed" }));
+
+        let close = daemon.expect("session.close").await;
+        daemon.reply(close.id, json!({ "ok": true }));
+    };
+    let (res, ()) = tokio::join!(
+        headless::run_team_prompt_with_entry(&client, &opts, "/tmp".into(), None),
+        daemon_driver
+    );
+    res.expect("team headless turn with clean local save should exit ok");
+}
+
+#[tokio::test]
+async fn headless_team_fails_with_recovery_warning_when_local_save_fails() {
+    let sid = format!("team-save-fail-{}", std::process::id());
+    let blocker = history::sessions_dir().join(format!("{sid}.jsonl"));
+    let _ = std::fs::remove_dir_all(&blocker);
+    std::fs::create_dir_all(&blocker).unwrap();
+
+    let (mut daemon, client) = headless_daemon("team-save-fail");
+    client.connect().await.unwrap();
+
+    let opts = CliOptions {
+        team: true,
+        prompt: Some("say hi".into()),
+        ..Default::default()
+    };
+    let daemon_driver = async {
+        let info = daemon.expect("daemon.info").await;
+        daemon.reply(info.id, json!({ "supportsExpectedMode": true }));
+
+        let perms = daemon.expect("permissions.set").await;
+        daemon.reply(perms.id, json!({ "ok": true }));
+
+        let create = daemon.expect("session.create").await;
+        daemon.reply(create.id, session(&sid));
+
+        let start = daemon.expect("turn.start").await;
+        daemon.reply(start.id, json!({ "ok": true }));
+        daemon.event(
+            &sid,
+            "assistant.completed",
+            json!({ "itemId": "m1", "text": "done" }),
+        );
+        daemon.event(&sid, "turn.completed", json!({ "status": "completed" }));
+
+        let close = daemon.expect("session.close").await;
+        daemon.reply(close.id, json!({ "ok": true }));
+    };
+    let (res, ()) = tokio::join!(
+        headless::run_team_prompt_with_entry(&client, &opts, "/tmp".into(), None),
+        daemon_driver
+    );
+    let _ = std::fs::remove_dir_all(&blocker);
+
+    let err = res.expect_err("failed local transcript save must fail headless --team");
+    assert!(
+        err.contains("Warning: failed to save session") && err.contains(&sid),
+        "{err}"
+    );
+    assert!(
+        err.contains("Recovery copy saved to:"),
+        "expected recovery path in warning: {err}"
+    );
 }

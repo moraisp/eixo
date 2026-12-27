@@ -26,7 +26,10 @@ the lower right corner of the composer. Click it or type `/mode` to open the lis
   sessions. It is state of the daemon: every terminal shows `BYPASS ALL`, and it ends when the last
   terminal closes. Only the setting `permission_bypass_all` outlives that, and it warns at each start.
 - **A change counts** once Shift+Tab has rested for `mode_switch_debounce_ms`, so going past Bypass
-  approves nothing. A prompt waits for the change before it.
+  approves nothing. A prompt waits for the bridge to confirm the change before it. If the change is
+  refused, disconnected or superseded, the prompt is not sent and the draft and attachments return
+  to the composer. Each `turn.start` also carries the expected effective mode so the daemon refuses
+  a mismatched turn before sending the prompt to any provider (including changes from global bypass).
 - **During a turn** Bypass holds at once and accepts what waits, but not questions, secrets or safety
   checks. The others hold from the next turn on (the bar says `→ Ask next turn`), except for Cursor,
   whose hook asks us each time.
@@ -75,7 +78,10 @@ its SDK does not. So eixo asks before it starts in such a folder (`src/trust.rs`
 set to `deny` refuses them unseen. agy and Cursor have no such checks.
 
 **`-p`** starts in the default mode too. It runs until something has to be asked, then stops and names
-the flag to use: `--plan`, `--ask`, `--edits`, `--auto` or `--bypass`.
+the flag to use: `--plan`, `--ask`, `--edits`, `--auto` or `--bypass`. With an explicit mode flag, `-p`
+(including `--team`) refuses to attach to an open session whose effective mode conflicts instead of
+changing another terminal's permissions, refuses any mode mismatch before sending the prompt, and
+refuses an older daemon that cannot enforce `expectedMode` at turn dispatch.
 
 **Executors** never get more than their orchestrator. What they ask comes to you with their name.
 

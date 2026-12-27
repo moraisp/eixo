@@ -708,6 +708,111 @@ pub(super) fn dispatch_turn_with_attachments(
     start_turn(trimmed, attachments, app, proto, client, tx);
 }
 
+const MODE_CHANGE_ABORT_ERROR: &str = "Permission mode change was not confirmed — prompt not sent";
+
+pub(super) fn handle_turn_error(
+    app: &mut AppState,
+    prompt: Option<QueuedPrompt>,
+    error: String,
+    proto: &mut TerminalProto,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    // The turn never started, so the orchestrator has not seen these.
+    let unseen = std::mem::take(&mut app.team.given);
+    app.team.put_back(unseen);
+    if let Some(prompt) = prompt
+        .as_ref()
+        .filter(|_| error.contains("already running"))
+    {
+        // The harness started a turn by itself in the meantime. Wait for that one.
+        if app.turns.last().is_some_and(|t| t.is_empty_reply()) {
+            app.turns.pop();
+            persist_session(app);
+        }
+        if prompt.text.is_empty() && prompt.attachments.is_empty() {
+            return;
+        }
+        app.queued_prompts.insert(0, prompt.clone());
+        app.set_toast("Another turn is running — your message is queued");
+        return;
+    }
+    let is_mode_abort = error == MODE_CHANGE_ABORT_ERROR || error.contains("Permission mode is ");
+    if is_mode_abort && app.role == PaneRole::Main && !app.team.without_user {
+        app.is_running = false;
+        app.pause_active_todos();
+        app.active_steers.clear();
+        app.pending_requests.clear();
+        app.pending_background_tasks = 0;
+        app.active_turn_status_msg = None;
+        app.turn_started_at = None;
+        app.pending_quick_return = None;
+        app.activity = ActivityState::Idle;
+        app.activity_detail = None;
+        app.conn_status = if app.session_state == SessionState::Live {
+            "Connected".into()
+        } else {
+            "Error".into()
+        };
+        let (has_prompt, has_atts, restored_prompt, restored_atts) = match prompt {
+            Some(p) => {
+                let hp = !p.text.is_empty();
+                let ha = !p.attachments.is_empty();
+                let (rp, ra) = restore_turn_into_composer(app, hp.then_some(p.text), p.attachments);
+                (hp, ha, rp, ra)
+            }
+            None => (false, false, false, false),
+        };
+        let all_recovered = (!has_prompt || restored_prompt) && (!has_atts || restored_atts);
+        if all_recovered && app.turns.last().is_some_and(|t| t.is_empty_reply()) {
+            app.turns.pop();
+            persist_session_even_if_empty(app);
+        } else if let Some(turn) = app.turns.last_mut().filter(|t| !t.completed) {
+            turn.fail(&error);
+            persist_session(app);
+        }
+        let note = composer_restore_toast_suffix(restored_prompt, restored_atts);
+        let effective = if app.is_lifted() {
+            format!("Bypass all ({})", app.permission_mode().label())
+        } else {
+            app.permission_mode().label().to_string()
+        };
+        app.set_toast(format!("{error} (mode: {effective}){note}"));
+        proto.report_status(
+            OscState::Error,
+            &app.osc_app,
+            None,
+            None,
+            Some(&app.title),
+            Some(&error),
+        );
+        return;
+    }
+    fail_active_turn(app, &error);
+    // Another turn would most likely fail the same way.
+    app.team.held = true;
+    app.conn_status = "Error".into();
+    proto.report_status(
+        OscState::Error,
+        &app.osc_app,
+        None,
+        None,
+        Some(&app.title),
+        Some(&error),
+    );
+    if let Some(turn_idx) = take_matching_quick_return(app) {
+        trigger_return_to_target(
+            app,
+            MessageActionTarget {
+                turn_idx,
+                role: MessageRole::User,
+            },
+            client,
+            tx,
+        );
+    }
+}
+
 /// Starts a turn with a prompt, and with what executors have reported since the last one. Without
 /// a prompt, their reports are all of it.
 pub(super) fn start_turn(
@@ -785,20 +890,54 @@ pub(super) fn start_turn(
         .iter()
         .map(|a| a.to_chat_attachment_json())
         .collect();
+    apply_mode_choice(app, client, tx);
+    let effective_mode = effective_permission_mode(app);
+    let preflight_error = if app.role == PaneRole::Worker && app.mode_sync_failed {
+        Some(MODE_CHANGE_ABORT_ERROR.to_string())
+    } else if let Some(req) = app.explicit_mode.filter(|&req| req != effective_mode) {
+        let actual_desc = if app.bypass_all && effective_mode == PermissionMode::Bypass {
+            format!("{} (global bypass is active)", effective_mode.label())
+        } else {
+            effective_mode.label().to_string()
+        };
+        Some(format!(
+            "Permission mode is {actual_desc}, expected {} — turn not started.",
+            req.label()
+        ))
+    } else {
+        None
+    };
+    let expected_mode = app.explicit_mode.unwrap_or(effective_mode);
+    let mode_sent = app.mode_sent.take();
     let params = json!({
         "sessionId": &sid,
         "text": sent_text,
         "attachments": att_json,
         // Lets a rewind find the provider's turns for this one.
         "uiTurn": app.turns.len() + app.hidden_earlier_turns,
+        "expectedMode": permission_mode_wire_name(expected_mode),
     });
     let txc = tx.clone();
-    apply_mode_choice(app, client, tx);
-    let mode_sent = app.mode_sent.take();
     tokio::spawn(async move {
+        if let Some(error) = preflight_error {
+            let _ = txc.send(InternalMsg::TurnError {
+                session_id: sid,
+                prompt: Some(QueuedPrompt::new(trimmed, attachments)),
+                error,
+            });
+            return;
+        }
         if let Some(sent) = mode_sent {
             // The turn is to run in the mode that the bar shows.
-            let _ = sent.await;
+            // `done.send(())` fires only on confirmed success; drop means rejected, disconnected, or superseded.
+            if sent.await.is_err() {
+                let _ = txc.send(InternalMsg::TurnError {
+                    session_id: sid,
+                    prompt: Some(QueuedPrompt::new(trimmed, attachments)),
+                    error: MODE_CHANGE_ABORT_ERROR.into(),
+                });
+                return;
+            }
         }
         if let Err(error) = c.call("turn.start", Some(params)).await {
             let _ = txc.send(InternalMsg::TurnError {

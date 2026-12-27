@@ -886,7 +886,7 @@ export class LazyMcpClient {
     const init = (async () => {
       await this.#httpRpc(
         "initialize",
-        { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "eixo", version: "0.1.0" } },
+        { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "eixo", version: "0.1.1" } },
         this.#startTimeoutMs,
       );
       if (this.#httpEpoch !== epoch) throw new Error(`MCP server ${this.#server.name} stopped`);
@@ -965,7 +965,7 @@ export class LazyMcpClient {
     try {
       await this.request(
         "initialize",
-        { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "eixo", version: "0.1.0" } },
+        { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "eixo", version: "0.1.1" } },
         this.#startTimeoutMs,
       );
     } catch (err) {

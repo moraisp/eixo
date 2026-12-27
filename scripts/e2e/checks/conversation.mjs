@@ -6,7 +6,7 @@ import { checkInteractiveContext, expectVerbatim } from "../context.mjs";
 import { contextOf, RpcClient } from "../rpc.mjs";
 import { askedAbout, expectReply, kindsOf, once, skip } from "../suite.mjs";
 
-const ASK_LABEL = "What is the label of this project? Reply with only the label.";
+const ASK_LABEL = "What is the label of the first project I told you about? Reply with only the label.";
 
 export function conversationChecks(s) {
   const { client, harness, cfg } = s;

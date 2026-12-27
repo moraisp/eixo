@@ -39,6 +39,22 @@ own tasks and timers, changes `AppState`, and draws only if something changed.
 Our own state lives in files, so a session does not depend on the harness to be shown again. The harness still has its
 own record of the conversation and resumes from that.
 
+### Session ownership and recovery
+
+Each writable session holds an exclusive `flock` lease (`<id>.lock` in the sessions folder) for as long as the terminal
+owns it and any queued background saves remain in flight.
+
+- Opening an already-owned session with `--resume` or `-c` attaches in read-only viewer mode (the same as `--view <id>`),
+  and interactive `/resume` refuses to take over an open session. Run `/fork` in the owning terminal to branch from an
+  active session. When the owner exits, switches away, or crashes, the kernel releases the lease so another terminal can
+  acquire it and reload the latest history.
+- Older turns are evicted from memory only after their write is confirmed durable on disk, and saves reject a missing or
+  truncated hidden prefix before replacing the transcript. Session switches (`/new`, `/resume`, `/fork`, `/harness`) and
+  `/reload` flush and save synchronously first, refusing to proceed if saving fails. If a shutdown save fails, eixo
+  writes a capped JSON recovery copy atomically inside a fresh private `0700` directory under `recovery/` in the
+  sessions folder (or a fresh private `0700` directory in the system temp folder if that fails) and prints its path on
+  exit.
+
 ## The daemon
 
 `bridge/src/daemon.ts` listens on a socket that only the user can open, takes requests such as `turn.start`, and sends

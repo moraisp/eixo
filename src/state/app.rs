@@ -1834,6 +1834,12 @@ pub struct AppState {
     pub mode_choice: Option<ModeChoice>,
     /// Ends when the bridge has answered to the last change of the mode. The next prompt waits for it.
     pub mode_sent: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Monotonic counter for `mode.set` requests so stale or superseded replies cannot win.
+    pub mode_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Worker mode sync failed for the current target; blocks turns/retries until target changes.
+    pub mode_sync_failed: bool,
+    /// Explicit CLI permission mode constraint for headless runs (kept through turn dispatch).
+    pub explicit_mode: Option<PermissionMode>,
     /// The request on screen and since when, so that a click meant for something else is no answer.
     pub request_shown: Option<(String, std::time::Instant)>,
     /// When the user last answered one. The next takes its place at once.
@@ -1869,6 +1875,8 @@ pub struct AppState {
     pub turns: Vec<TurnState>,
     pub hidden_earlier_turns: usize,
     pub history_prefetch_in_flight: bool,
+    /// Exclusive cross-process ownership lease for `session_id` while this pane is writable.
+    pub session_owner: Option<std::sync::Arc<crate::state::history::SessionOwnerLease>>,
     pub todos: Vec<TodoItem>,
     pub todos_expanded: Option<bool>,
     pub pending_background_tasks: usize,
@@ -2586,6 +2594,9 @@ impl AppState {
             runtime_modes: Vec::new(),
             mode_choice: None,
             mode_sent: None,
+            mode_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            mode_sync_failed: false,
+            explicit_mode: None,
             request_shown: None,
             request_answered_at: None,
             reported_requests: Vec::new(),
@@ -2613,6 +2624,7 @@ impl AppState {
             turns: Vec::new(),
             hidden_earlier_turns: 0,
             history_prefetch_in_flight: false,
+            session_owner: None,
             todos: Vec::new(),
             todos_expanded: None,
             pending_background_tasks: 0,

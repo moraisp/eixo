@@ -1923,9 +1923,16 @@ fn background_history_window_prepends_seamlessly_and_evicts_only_when_distant() 
     assert_eq!(evict_distant_turns_if_safe(&mut app, &None, false), 0);
     assert_eq!(app.turns.len(), 25);
 
-    // When back at tail (follow_tail = true), oldest turns spill out of RAM cleanly.
+    // When back at tail (follow_tail = true), eviction still refuses until turns are durable.
     app.follow_tail = true;
     app.focused_turn = Some(20);
+    assert_eq!(evict_distant_turns_if_safe(&mut app, &None, false), 0);
+    assert_eq!(app.turns.len(), 25);
+
+    // Once the turns are confirmed durable on disk under the owner lease, oldest turns spill out cleanly.
+    let lease = history::try_acquire_session_owner("s-mem").unwrap();
+    lease.note_durable_turns(29);
+    app.session_owner = Some(lease);
     let evicted = evict_distant_turns_if_safe(&mut app, &None, false);
     assert_eq!(evicted, 13); // 25 -> 12
     assert_eq!(app.turns.len(), 12);

@@ -430,6 +430,7 @@ async function main(): Promise<void> {
           supportsReload: true,
           supportsRewind: true,
           supportsBoundedFork: true,
+          supportsExpectedMode: true,
           hotReloadEnabled,
         };
       }

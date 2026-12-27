@@ -646,8 +646,10 @@ pub(super) fn try_handle_local_slash(
                 app.set_toast("Session not ready yet");
                 return true;
             }
+            if persist_session_sync(app).is_err() {
+                return true;
+            }
             leave_team(app);
-            persist_session(app);
             let request = app.begin_session_request();
             let sid = app.session_id.clone();
             let mut params = json!({ "sessionId": &sid, "closeSource": true });

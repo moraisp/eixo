@@ -1006,7 +1006,7 @@ impl Worker {
         (!ask.by_user).then(|| answer.trim().to_string())
     }
 
-    fn set_to_work(&mut self, client: &BridgeClient) {
+    pub(super) fn set_to_work(&mut self, client: &BridgeClient) {
         self.waits_for_slot = false;
         match self.app.session_state {
             SessionState::Live => {
@@ -1020,6 +1020,14 @@ impl Worker {
 
     /// Opens the session of a new executor, or of one that sleeps.
     fn open(&mut self, client: &BridgeClient) {
+        if self.app.session_owner.is_none()
+            && !self.app.session_id.is_empty()
+            && self.app.open_error.is_some()
+        {
+            self.working = false;
+            self.app.session_state = SessionState::Failed;
+            return;
+        }
         let mut params = session_params(&self.app);
         let request = self.app.begin_session_request();
         let is_new = self.app.native_thread_id.is_none() && self.app.turns.is_empty();
@@ -1140,12 +1148,19 @@ pub(super) fn sync_modes(app: &mut AppState, client: &BridgeClient) {
         let clamped_runtime = clamp_mode_to_supported(&base_wanted.1, &worker.app.runtime_modes)
             .unwrap_or_else(|| "approval-required".to_string());
         let wanted = (base_wanted.0.clone(), clamped_runtime);
-        if worker.modes == wanted
+        let already_wanted = worker.modes == wanted;
+        if already_wanted
             && (worker.app.session_state != SessionState::Live
+                || worker.app.mode_sent.is_some()
+                || worker.app.mode_choice.is_some()
+                || worker.app.mode_sync_failed
                 || (worker.app.interaction_mode == wanted.0
                     && !is_above(&worker.app.runtime_mode, &wanted.1)))
         {
             continue;
+        }
+        if !already_wanted {
+            worker.app.mode_sync_failed = false;
         }
         let before = std::mem::replace(&mut worker.modes, wanted.clone());
         let session = &mut worker.app;
@@ -1157,11 +1172,11 @@ pub(super) fn sync_modes(app: &mut AppState, client: &BridgeClient) {
         let changed = |cur: &str, prev: &str, target: &str| {
             (prev != target || cur != target).then(|| target.to_string())
         };
-        send_mode_set(
-            session.session_id.clone(),
+        send_worker_mode_set(
+            session,
+            PermissionMode::from_wire(&wanted.0, &wanted.1),
             changed(&session.interaction_mode, &before.0, &wanted.0),
             changed(&session.runtime_mode, &before.1, &wanted.1),
-            None,
             client,
             &worker.tx,
         );
@@ -1697,7 +1712,7 @@ pub(super) fn view_worker(app: &mut AppState, row: &SubagentState, use_hook: boo
         return show_worker(app, &row.id);
     }
     // The pane loads what is on disk.
-    persist_session_sync(&mut worker.app);
+    let _ = persist_session_sync(&mut worker.app);
     worker.pane_opened = Some(Instant::now());
     worker.pane_kept = true;
     app.active_subagent_hooks.insert(row.id.clone());
@@ -1744,21 +1759,59 @@ pub(super) fn adopt_team(app: &mut AppState, client: &BridgeClient, tx: &Tx) {
 
 /// Closes the panes of all executors and returns their sessions, which are to be closed. The file
 /// of the team still lists them.
+#[cfg(test)]
 pub(super) fn park_all_workers(app: &mut AppState, tx: &Tx) -> Vec<String> {
+    park_all_workers_with_warnings(app, tx).0
+}
+
+pub(super) fn park_all_workers_with_warnings(
+    app: &mut AppState,
+    tx: &Tx,
+) -> (Vec<String>, Vec<String>) {
     save_team(app);
-    take_all_workers(app, tx)
+    take_all_workers_with_warnings(app, tx)
 }
 
 fn take_all_workers(app: &mut AppState, tx: &Tx) -> Vec<String> {
+    take_all_workers_with_warnings(app, tx).0
+}
+
+fn take_all_workers_with_warnings(app: &mut AppState, tx: &Tx) -> (Vec<String>, Vec<String>) {
     let mut open = Vec::new();
+    let mut warnings = Vec::new();
     for mut worker in std::mem::take(&mut app.team.workers) {
-        persist_session(&mut worker.app);
+        if let Err(err) = persist_session_sync(&mut worker.app) {
+            let raw = if !worker.app.turns.is_empty() {
+                let meta = session_index_meta(&worker.app);
+                match history::write_recovery_copy(
+                    &meta,
+                    &worker.app.turns,
+                    worker.app.hidden_earlier_turns,
+                ) {
+                    Ok(path) => format!(
+                        "Warning: failed to save executor session {}: {err}\nRecovery copy saved to: {}",
+                        worker.app.session_id,
+                        path.display()
+                    ),
+                    Err(rec_err) => format!(
+                        "Warning: failed to save executor session {}: {err} (recovery copy also failed: {rec_err})",
+                        worker.app.session_id
+                    ),
+                }
+            } else {
+                format!(
+                    "Warning: failed to save executor session {}: {err}",
+                    worker.app.session_id
+                )
+            };
+            warnings.push(sanitize_terminal_text(&raw));
+        }
         end_row(app, &worker.app.session_id, tx);
         if worker.app.session_state != SessionState::Failed {
             open.push(worker.app.session_id);
         }
     }
-    open
+    (open, warnings)
 }
 
 /// Opens the executors that a session had when it was last open. They sleep until needed.
@@ -1776,11 +1829,30 @@ pub(super) fn restore_workers(
     for entry in saved.workers {
         let (id, driver) = (entry.session_id.clone(), entry.driver.clone());
         let mut session = worker_app(app, id, driver, entry.read_only);
-        if let Ok((turns, hidden)) = history::load_turns_windowed(&entry.session_id, window) {
-            session.turns = turns;
-            session.hidden_earlier_turns = hidden;
-        }
+        let history_error = match history::try_acquire_session_owner(&entry.session_id) {
+            Ok(lease) => match history::load_turns_windowed(&entry.session_id, window) {
+                Ok((turns, hidden)) => {
+                    lease.note_durable_turns(hidden + turns.len());
+                    session.turns = turns;
+                    session.hidden_earlier_turns = hidden;
+                    session.session_owner = Some(lease);
+                    None
+                }
+                Err(e) => Some(format!("Could not load worker history: {e}")),
+            },
+            Err(history::OwnerAcquireError::Busy) => Some(format!(
+                "Worker session {} is already open in another terminal",
+                entry.session_id
+            )),
+            Err(history::OwnerAcquireError::Io(e)) => {
+                Some(format!("Could not lock worker session: {e}"))
+            }
+        };
         entry.apply_to(&mut session);
+        if let Some(ref err) = history_error {
+            session.session_state = SessionState::Failed;
+            session.open_error = Some(err.clone());
+        }
         let modes = worker_modes(app);
         (session.interaction_mode, session.runtime_mode) = modes.clone();
         let mut worker = Worker {
@@ -1803,7 +1875,7 @@ pub(super) fn restore_workers(
             stopped_by_call: false,
             for_user: false,
             asks: Vec::new(),
-            note: None,
+            note: history_error,
             modes,
             pane_opened: None,
             pane_kept: false,

@@ -132,6 +132,10 @@ use workers::*;
 
 pub(crate) use headless::{prompt_is_for_team, resumed_for_prompt, run_team_prompt, unanswerable};
 pub(crate) use model::default_driver;
+pub(crate) use permissions::{
+    attach_or_create_session_for_headless, check_daemon_supports_expected_mode,
+    effective_session_mode, explicit_cli_mode, permission_mode_wire_name,
+};
 pub(crate) use plugins::{plugins_log_path, world_of};
 pub(crate) use session::{
     attach_or_create_session, format_exit_resume_hint, resolve_startup_model_selection,
@@ -218,6 +222,7 @@ pub(crate) enum InternalMsg {
     },
     ModeUpdated {
         session_id: String,
+        seq: u64,
         value: Value,
     },
     DriversListed(Result<Vec<DriverAvailability>, String>),
@@ -406,13 +411,32 @@ pub async fn run_tui(
     let (settings, settings_problem) = Settings::load();
     startup_toast = startup_toast.or(settings_problem);
     let mut resumed_turns = (Vec::new(), 0);
-    if let Some(ref entry) = resumed_entry {
-        let window = clamp_resume_window_turns(settings.resume_window_turns);
-        match history::load_turns_windowed(&entry.session_id, window) {
-            Ok(loaded) => resumed_turns = loaded,
-            Err(e) => {
-                startup_toast = Some(format!("Could not resume: {e}"));
-                resumed_entry = None;
+    let mut resumed_lease: Option<std::sync::Arc<history::SessionOwnerLease>> = None;
+    let mut busy_resume_sid: Option<String> = None;
+    if opts.view.is_none() {
+        if let Some(ref entry) = resumed_entry {
+            match history::try_acquire_session_owner(&entry.session_id) {
+                Ok(lease) => {
+                    let window = clamp_resume_window_turns(settings.resume_window_turns);
+                    match history::load_turns_windowed(&entry.session_id, window) {
+                        Ok((turns, hidden)) => {
+                            lease.note_durable_turns(hidden + turns.len());
+                            resumed_turns = (turns, hidden);
+                            resumed_lease = Some(lease);
+                        }
+                        Err(e) => {
+                            startup_toast = Some(format!("Could not resume: {e}"));
+                            resumed_entry = None;
+                        }
+                    }
+                }
+                Err(history::OwnerAcquireError::Busy) => {
+                    busy_resume_sid = Some(entry.session_id.clone());
+                }
+                Err(history::OwnerAcquireError::Io(e)) => {
+                    startup_toast = Some(format!("Could not lock session: {e}"));
+                    resumed_entry = None;
+                }
             }
         }
     }
@@ -489,6 +513,55 @@ pub async fn run_tui(
         app.session_id = session_id.clone();
         show_saved_turns(&mut app);
         proto = TerminalProto::for_viewer();
+    } else if let Some(sid) = busy_resume_sid {
+        app.role = PaneRole::Viewer;
+        app.team = Default::default();
+        app.session_extras = Default::default();
+        app.session_id = sid.clone();
+        show_saved_turns(&mut app);
+        proto = TerminalProto::for_viewer();
+        app.set_toast(format!(
+            "Session {sid} is open in another terminal — viewing read-only (fork from the owner to branch)"
+        ));
+    } else if let Some(lease) = resumed_lease {
+        app.session_owner = Some(lease);
+    } else if !app.session_id.is_empty() {
+        // Hot-reload path: acquire the exclusive lease first, then validate against disk.
+        match history::try_acquire_session_owner(&app.session_id) {
+            Ok(lease) => {
+                let window = clamp_resume_window_turns(app.settings.resume_window_turns);
+                if let Ok((disk_turns, disk_hidden)) =
+                    history::load_turns_windowed(&app.session_id, window)
+                {
+                    let disk_total = disk_hidden + disk_turns.len();
+                    let snap_total = app.hidden_earlier_turns + app.turns.len();
+                    let newer_on_disk = disk_total > snap_total
+                        || (!disk_turns.is_empty()
+                            && disk_turns.last().map(|t| &t.id) != app.turns.last().map(|t| &t.id));
+                    if newer_on_disk {
+                        app.turns = disk_turns;
+                        app.hidden_earlier_turns = disk_hidden;
+                    }
+                    lease.note_durable_turns(disk_total);
+                }
+                app.session_owner = Some(lease);
+            }
+            Err(history::OwnerAcquireError::Busy) => {
+                let sid = app.session_id.clone();
+                app.role = PaneRole::Viewer;
+                app.team = Default::default();
+                app.session_extras = Default::default();
+                app.session_owner = None;
+                show_saved_turns(&mut app);
+                proto = TerminalProto::for_viewer();
+                app.set_toast(format!(
+                    "Session {sid} is open in another terminal — viewing read-only (fork from the owner to branch)"
+                ));
+            }
+            Err(history::OwnerAcquireError::Io(e)) => {
+                app.set_toast(format!("Could not lock session {}: {e}", app.session_id));
+            }
+        }
     }
     let keybindings = Keybindings::load();
 
@@ -804,6 +877,25 @@ fn take_modes(app: &mut AppState, opts: &CliOptions, resumed: Option<&SessionInd
     app.bypass_all = app.settings.permission_bypass_all;
 }
 
+pub(super) fn first_session_params(
+    app: &mut AppState,
+    opts: &CliOptions,
+    resumed: Option<&history::SessionIndexEntry>,
+    driver: &str,
+) -> SessionCreateParams {
+    let mut params = session_params(app);
+    let (model, effort, speed, orchestrator) =
+        resolve_startup_model_selection(opts, resumed, &app.settings, driver);
+    if let Some(orchestrator) = &orchestrator {
+        app.orchestrator = orchestrator.clone();
+    }
+    params.model = model;
+    params.effort = effort;
+    params.speed = speed;
+    params.orchestrator = orchestrator;
+    params
+}
+
 impl Ui {
     /// Opens the session that the command line asks for.
     fn open_first_session(
@@ -812,17 +904,7 @@ impl Ui {
         resumed: Option<&history::SessionIndexEntry>,
         driver: &str,
     ) {
-        let app = &mut self.app;
-        let mut params = session_params(app);
-        let (model, effort, speed, orchestrator) =
-            resolve_startup_model_selection(opts, resumed, &app.settings, driver);
-        if let Some(orchestrator) = &orchestrator {
-            app.orchestrator = orchestrator.clone();
-        }
-        params.model = model;
-        params.effort = effort;
-        params.speed = speed;
-        params.orchestrator = orchestrator;
+        let params = first_session_params(&mut self.app, opts, resumed, driver);
         self.connect(params);
     }
 
@@ -940,10 +1022,10 @@ impl Ui {
             .ok_or("the new build is not executable")?;
         self.app.hook_runner.flush(Duration::from_secs(2));
         for worker in &mut self.app.team.workers {
-            persist_session(&mut worker.app);
+            persist_session_sync(&mut worker.app)?;
         }
         save_team(&mut self.app);
-        persist_session_sync(&mut self.app);
+        persist_session_sync(&mut self.app)?;
         let snapshot = HotReloadSnapshot::capture(&self.app, None, reason);
         let path = hot_reload::save_snapshot(&snapshot)?;
         self.kitty.clear_all();
@@ -952,13 +1034,24 @@ impl Ui {
 
     /// Saves and closes the session. Returns how to resume it, if there is something to resume.
     async fn shut_down(&mut self, signalled: bool) -> Option<String> {
+        let report = self.shut_down_report(signalled).await;
+        match (report.save_warning, report.resume_hint) {
+            (Some(warn), Some(hint)) => Some(format!("{warn}\n{hint}")),
+            (Some(warn), None) => Some(warn),
+            (None, hint) => hint,
+        }
+    }
+
+    /// Saves and closes the session, keeping local transcript save warnings distinct from
+    /// the ordinary interactive resume hint.
+    async fn shut_down_report(&mut self, signalled: bool) -> ShutdownReport {
         let app = &mut self.app;
         if app.role != PaneRole::Main {
             self.kitty.clear_all();
             self.proto.clear_on_exit(true);
-            return None;
+            return ShutdownReport::default();
         }
-        let workers = park_all_workers(app, &self.tx);
+        let (workers, mut warnings) = park_all_workers_with_warnings(app, &self.tx);
         cleanup_active_hooks(app, &self.tx);
         app.hook_runner.flush(Duration::from_secs(2));
         self.kitty.clear_all();
@@ -971,7 +1064,23 @@ impl Ui {
         for att in app.attachments.drain(..).chain(drafts).chain(queued) {
             cleanup_unsent_attachment(&att);
         }
-        persist_session_sync(app);
+        if let Err(err) = persist_session_sync(app) {
+            let meta = session_index_meta(app);
+            let raw = match history::write_recovery_copy(&meta, &app.turns, app.hidden_earlier_turns)
+            {
+                Ok(path) => format!(
+                    "Warning: failed to save session {}: {err}\nRecovery copy saved to: {}",
+                    app.session_id,
+                    path.display()
+                ),
+                Err(rec_err) => format!(
+                    "Warning: failed to save session {}: {err} (recovery copy also failed: {rec_err})",
+                    app.session_id
+                ),
+            };
+            warnings.push(sanitize_terminal_text(&raw));
+        }
+        let save_warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
         self.proto.clear_on_exit(app.intentional_exit);
         let mut sessions = workers;
         sessions.extend(Some(app.session_id.clone()).filter(|id| !id.is_empty()));
@@ -990,10 +1099,20 @@ impl Ui {
             }
         };
         let _ = tokio::time::timeout(timeout, all).await;
-        (app.intentional_exit && has_persisted_turns(app))
+        let resume_hint = (app.intentional_exit && has_persisted_turns(app))
             .then(|| format_exit_resume_hint(&app.session_id, app.cli_socket.as_deref()))
-            .flatten()
+            .flatten();
+        ShutdownReport {
+            resume_hint,
+            save_warning,
+        }
     }
+}
+
+#[derive(Default)]
+struct ShutdownReport {
+    resume_hint: Option<String>,
+    save_warning: Option<String>,
 }
 
 #[cfg(test)]

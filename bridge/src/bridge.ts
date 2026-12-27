@@ -5336,9 +5336,27 @@ export class Bridge {
     text: string;
     attachments?: ReadonlyArray<ChatAttachment>;
     uiTurn?: number;
+    expectedMode?: string;
   }): Promise<TurnStartResult> {
     const session = this.#sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session: ${params.sessionId}`);
+    const expectedMode = params.expectedMode;
+    const validExpectedModes = new Set<PermissionMode>(["plan", "ask", "edits", "auto", "bypass"]);
+    if (expectedMode !== undefined && !validExpectedModes.has(expectedMode as PermissionMode)) {
+      throw new Error(`Invalid expectedMode '${expectedMode}'`);
+    }
+    const assertExpectedMode = () => {
+      if (!expectedMode) return;
+      const actual = this.#modeOf(session);
+      if (actual !== expectedMode) {
+        const viaBypass = this.#bypassAll && session.runtimePolicy.interactionMode !== "plan";
+        const detail = viaBypass ? `${MODE_LABELS[actual]} (global bypass is active)` : MODE_LABELS[actual];
+        throw new Error(
+          `Permission mode is ${detail}, expected ${MODE_LABELS[expectedMode as PermissionMode]} — turn not started.`,
+        );
+      }
+    };
+    assertExpectedMode();
 
     return this.#runTurnStart<TurnStartResult>(session, ABORTED_START, async (assertCurrent, isCurrent) => {
       const uiTurn = params.uiTurn ?? (session.turnStarts.at(-1)?.uiTurn ?? 0) + 1;
@@ -5361,6 +5379,7 @@ export class Bridge {
       const hadHandoff = Boolean(session.handoffContext);
       const handoff = await this.#injectHandoff(session, entry, isCurrent);
       assertCurrent();
+      assertExpectedMode();
       const providerThread = session.providerThread;
       if (!providerThread) throw new Error("The harness did not open a conversation.");
 

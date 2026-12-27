@@ -160,6 +160,10 @@ impl Ui {
                     return;
                 }
                 if app.role == PaneRole::Worker {
+                    if app.session_state == SessionState::Failed {
+                        close_session(app.session_id.clone(), client);
+                        return;
+                    }
                     show_saved_turns(app);
                     send_queued(app, proto, client, tx);
                     return;
@@ -292,19 +296,77 @@ impl Ui {
                     }
                 };
                 // Sending what was queued for one conversation to another is the user's call.
-                let resumed = matches!(resume, Some(PendingResumeState::Loaded { .. }));
+                let resumed = matches!(
+                    resume,
+                    Some(PendingResumeState::Loaded { .. } | PendingResumeState::Resumed { .. })
+                );
                 let mut restored_prompt = false;
                 let mut restored_atts = false;
                 let mut restored_usage: (Option<u64>, Option<u64>) = (None, None);
                 if let Some(r) = resume {
                     match r {
                         PendingResumeState::Forked { old_session_id } => {
-                            history::copy_session_turns(&old_session_id, &info.session_id);
+                            match history::copy_session_turns(
+                                app.session_owner.as_deref(),
+                                &old_session_id,
+                                &info.session_id,
+                                app.hidden_earlier_turns,
+                            ) {
+                                Ok(new_lease) => {
+                                    app.session_owner = Some(new_lease);
+                                }
+                                Err(e) => {
+                                    app.team.leaving = false;
+                                    close_session(info.session_id, client);
+                                    app.set_toast(format!(
+                                        "Could not copy session history for fork: {e}"
+                                    ));
+                                    return;
+                                }
+                            }
                         }
                         PendingResumeState::SwitchHarness { old_session_id } => {
                             if info.session_id != old_session_id {
-                                history::migrate_session_id(&old_session_id, &info.session_id);
+                                match history::migrate_session_id(
+                                    app.session_owner.as_deref(),
+                                    &old_session_id,
+                                    &info.session_id,
+                                ) {
+                                    Ok(new_lease) => {
+                                        new_lease.note_durable_turns(
+                                            app.hidden_earlier_turns + app.turns.len(),
+                                        );
+                                        app.session_owner = Some(new_lease);
+                                    }
+                                    Err(e) => {
+                                        app.team.leaving = false;
+                                        close_session(info.session_id, client);
+                                        app.set_toast(format!(
+                                            "Could not migrate session history: {e}"
+                                        ));
+                                        return;
+                                    }
+                                }
                             }
+                        }
+                        PendingResumeState::Resumed {
+                            turns,
+                            hidden,
+                            owner_lease,
+                            title,
+                            used_tokens,
+                            context_window,
+                        } => {
+                            app.turns = turns;
+                            app.hidden_earlier_turns = hidden;
+                            app.session_owner = Some(owner_lease);
+                            app.expanded_tools.clear();
+                            app.focused_turn = None;
+                            app.scroll_offset = 0;
+                            app.title = title;
+                            app.follow_tail = true;
+                            restored_usage = (used_tokens, context_window);
+                            proto.set_title(&app.title);
                         }
                         PendingResumeState::Loaded {
                             turns,
@@ -489,7 +551,7 @@ impl Ui {
                     ));
                 }
             }
-            InternalMsg::ModeUpdated { value, .. } => mode_updated(app, &value, proto),
+            InternalMsg::ModeUpdated { seq, value, .. } => mode_updated(app, seq, &value, proto),
             InternalMsg::HarnessModels { driver, result } => {
                 apply_harness_models(app, driver, result);
             }
@@ -885,47 +947,7 @@ impl Ui {
                 session_id: _,
                 prompt,
                 error: e,
-            } => {
-                // The turn never started, so the orchestrator has not seen these.
-                let unseen = std::mem::take(&mut app.team.given);
-                app.team.put_back(unseen);
-                if let Some(prompt) = prompt.filter(|_| e.contains("already running")) {
-                    // The harness started a turn by itself in the meantime. Wait for that one.
-                    if app.turns.last().is_some_and(|t| t.is_empty_reply()) {
-                        app.turns.pop();
-                        persist_session(app);
-                    }
-                    if prompt.text.is_empty() && prompt.attachments.is_empty() {
-                        return;
-                    }
-                    app.queued_prompts.insert(0, prompt);
-                    app.set_toast("Another turn is running — your message is queued");
-                    return;
-                }
-                fail_active_turn(app, &e);
-                // Another turn would most likely fail the same way.
-                app.team.held = true;
-                app.conn_status = "Error".into();
-                proto.report_status(
-                    OscState::Error,
-                    &app.osc_app,
-                    None,
-                    None,
-                    Some(&app.title),
-                    Some(&e),
-                );
-                if let Some(turn_idx) = take_matching_quick_return(app) {
-                    trigger_return_to_target(
-                        app,
-                        MessageActionTarget {
-                            turn_idx,
-                            role: MessageRole::User,
-                        },
-                        client,
-                        tx,
-                    );
-                }
-            }
+            } => handle_turn_error(app, prompt, e, proto, client, tx),
             InternalMsg::SubagentStopResult {
                 session_id,
                 subagent_id,

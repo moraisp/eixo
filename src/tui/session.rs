@@ -10,6 +10,14 @@ pub(crate) enum PendingResumeState {
     SwitchHarness {
         old_session_id: String,
     },
+    Resumed {
+        turns: Vec<TurnState>,
+        hidden: usize,
+        owner_lease: std::sync::Arc<history::SessionOwnerLease>,
+        title: String,
+        used_tokens: Option<u64>,
+        context_window: Option<u64>,
+    },
     Loaded {
         turns: Vec<TurnState>,
         hidden: usize,
@@ -118,14 +126,8 @@ pub(super) fn sync_herdr_resume(app: &AppState, proto: &TerminalProto) {
     proto.register_resume_argv(&argv, &app.cwd);
 }
 
-pub(super) fn persist_session_inner(app: &mut AppState, allow_empty: bool, sync: bool) {
-    if app.session_id.is_empty()
-        || (!allow_empty && app.turns.is_empty())
-        || app.role == PaneRole::Viewer
-    {
-        return;
-    }
-    let meta = SessionIndexEntry {
+pub(super) fn session_index_meta(app: &AppState) -> SessionIndexEntry {
+    SessionIndexEntry {
         session_id: app.session_id.clone(),
         harness: app.driver.clone(),
         model: app.model.clone(),
@@ -144,36 +146,123 @@ pub(super) fn persist_session_inner(app: &mut AppState, allow_empty: bool, sync:
         context_window: app.context_window,
         unlisted: app.role == PaneRole::Worker,
         keep_sessions: app.settings.max_saved_sessions,
-    };
-    if sync {
-        history::flush_history_writer();
-        if let Err(e) =
-            history::save_turns_preserving_hidden(&meta, &app.turns, app.hidden_earlier_turns)
-        {
-            app.set_toast(format!("Failed to save session: {e}"));
+    }
+}
+
+pub(super) fn surface_background_save_error(app: &mut AppState) {
+    if let Some(e) = app
+        .session_owner
+        .as_ref()
+        .and_then(|lease| lease.take_toast_error())
+    {
+        app.set_toast(format!("Failed to save session: {e}"));
+    }
+}
+
+pub(super) fn acquire_session_ownership(app: &mut AppState, session_id: &str) {
+    if app.role == PaneRole::Viewer || session_id.is_empty() {
+        app.session_owner = None;
+        return;
+    }
+    if app
+        .session_owner
+        .as_ref()
+        .is_some_and(|lease| lease.session_id() == session_id)
+    {
+        return;
+    }
+    app.session_owner = None;
+    match history::try_acquire_session_owner(session_id) {
+        Ok(lease) => {
+            app.session_owner = Some(lease);
         }
-    } else {
-        if let Some(e) = history::take_save_error() {
-            app.set_toast(format!("Failed to save session: {e}"));
+        Err(history::OwnerAcquireError::Busy) => {
+            if app.role == PaneRole::Main {
+                app.role = PaneRole::Viewer;
+                app.team = Default::default();
+                app.session_extras = Default::default();
+                show_saved_turns(app);
+                app.set_toast(format!(
+                    "Session {session_id} is open in another terminal — viewing read-only (use --view {session_id} or /fork from the owner)"
+                ));
+            } else {
+                app.session_state = SessionState::Failed;
+                app.open_error = Some(format!(
+                    "Session {session_id} is already open in another terminal"
+                ));
+            }
         }
-        history::save_turns_preserving_hidden_async(
-            meta,
-            app.turns.clone(),
-            app.hidden_earlier_turns,
+        Err(history::OwnerAcquireError::Io(e)) => {
+            app.set_toast(format!("Could not lock session {session_id}: {e}"));
+        }
+    }
+}
+
+pub(super) fn persist_session_inner(
+    app: &mut AppState,
+    allow_empty: bool,
+    sync: bool,
+) -> Result<(), String> {
+    if app.session_id.is_empty() || app.role == PaneRole::Viewer {
+        return Ok(());
+    }
+    if !allow_empty && app.turns.is_empty() {
+        if sync {
+            if let Some(lease) = app
+                .session_owner
+                .as_ref()
+                .filter(|l| l.session_id() == app.session_id)
+            {
+                history::flush_history_writer_checked()?;
+                if let Some(e) = lease.last_error() {
+                    app.set_toast(format!("Failed to save session: {e}"));
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let Some(lease) = app
+        .session_owner
+        .as_ref()
+        .filter(|l| l.session_id() == app.session_id)
+        .cloned()
+    else {
+        let err = format!(
+            "session {} is not owned by this terminal — use --view or /fork",
+            app.session_id
         );
+        if sync {
+            app.set_toast(format!("Failed to save session: {err}"));
+        }
+        return Err(err);
+    };
+    let meta = session_index_meta(app);
+    if sync {
+        lease
+            .save_sync(&meta, &app.turns, app.hidden_earlier_turns)
+            .map(|_| ())
+            .map_err(|e| {
+                app.set_toast(format!("Failed to save session: {e}"));
+                e
+            })
+    } else {
+        surface_background_save_error(app);
+        lease.save_async(meta, app.turns.clone(), app.hidden_earlier_turns);
+        Ok(())
     }
 }
 
 pub(super) fn persist_session(app: &mut AppState) {
-    persist_session_inner(app, false, false);
+    let _ = persist_session_inner(app, false, false);
 }
 
-pub(super) fn persist_session_sync(app: &mut AppState) {
-    persist_session_inner(app, false, true);
+pub(super) fn persist_session_sync(app: &mut AppState) -> Result<(), String> {
+    persist_session_inner(app, false, true)
 }
 
 pub(super) fn persist_session_even_if_empty(app: &mut AppState) {
-    persist_session_inner(app, true, false);
+    let _ = persist_session_inner(app, true, false);
 }
 
 pub(super) fn spawn_earlier_turns_prefetch(
@@ -269,13 +358,13 @@ pub(super) fn evict_distant_turns_if_safe(
     areas: &Option<LayoutAreas>,
     persist_before_evict: bool,
 ) -> usize {
+    surface_background_save_error(app);
     if app.is_running
         || app.session_id.is_empty()
         || app.history_prefetch_in_flight
         || app.has_selection()
         || !matches!(app.overlay, Overlay::None)
         || app.pending_quick_return.is_some()
-        || history::has_save_error()
     {
         return 0;
     }
@@ -302,11 +391,27 @@ pub(super) fn evict_distant_turns_if_safe(
     if !safe_to_evict {
         return 0;
     }
-    if persist_before_evict {
-        persist_session(app);
+    let target_hidden = app.hidden_earlier_turns.saturating_add(evict_count);
+    if app.role != PaneRole::Viewer {
+        let Some(lease) = app
+            .session_owner
+            .as_ref()
+            .filter(|l| l.session_id() == app.session_id)
+        else {
+            return 0;
+        };
+        if lease.has_error() {
+            return 0;
+        }
+        if lease.durable_turns() < target_hidden {
+            if persist_before_evict && !lease.has_in_flight() {
+                persist_session(app);
+            }
+            return 0;
+        }
     }
     app.turns.drain(..evict_count);
-    app.hidden_earlier_turns = app.hidden_earlier_turns.saturating_add(evict_count);
+    app.hidden_earlier_turns = target_hidden;
     if let Some(idx) = app.focused_turn {
         app.focused_turn = idx.checked_sub(evict_count);
     }
@@ -346,7 +451,17 @@ pub(super) fn apply_session_info(
     app.bypass_all = info.bypass_all;
     app.mode_next_turn = info.mode_next_turn;
     // What was sent to another session gets no answer here.
-    app.mode_choice.take_if(|choice| choice.due.is_none());
+    if app
+        .mode_choice
+        .take_if(|choice| choice.due.is_none())
+        .is_some()
+        || is_other
+    {
+        app.mode_sync_failed = false;
+        invalidate_pending_mode(app);
+    }
+    let sid = app.session_id.clone();
+    acquire_session_ownership(app, &sid);
     app.native_thread_id = info.native_thread_id;
     if let Some(t) = info.title.filter(|t| !t.is_empty() && t != "eixo") {
         if app.title != t {
@@ -507,10 +622,11 @@ pub(super) fn params_without_handoff(app: &AppState) -> SessionCreateParams {
 }
 
 /// Another terminal may have the session open, so this joins it before it creates one.
-pub(crate) async fn attach_or_create_session(
+/// Returns `(info, attached)` and surfaces malformed `attached: true` replies as errors.
+pub(crate) async fn attach_or_create_session_status(
     client: &BridgeClient,
     params: SessionCreateParams,
-) -> Result<SessionInfo, String> {
+) -> Result<(SessionInfo, bool), String> {
     if let Some(ref sid) = params.session_id {
         if !sid.is_empty() {
             if let Ok(v) = client
@@ -518,16 +634,29 @@ pub(crate) async fn attach_or_create_session(
                 .await
             {
                 if v.get("attached").and_then(|x| x.as_bool()) == Some(true) {
-                    if let Some(sess_val) = v.get("session") {
-                        if let Ok(info) = serde_json::from_value::<SessionInfo>(sess_val.clone()) {
-                            return Ok(info);
-                        }
-                    }
+                    let sess_val = v.get("session").ok_or_else(|| {
+                        "session.attach returned attached=true without session".to_string()
+                    })?;
+                    let info = serde_json::from_value::<SessionInfo>(sess_val.clone())
+                        .map_err(|e| format!("invalid session.attach payload: {e}"))?;
+                    return Ok((info, true));
                 }
             }
         }
     }
-    create_session(client, params).await
+    create_session(client, params)
+        .await
+        .map(|info| (info, false))
+}
+
+/// Another terminal may have the session open, so this joins it before it creates one.
+pub(crate) async fn attach_or_create_session(
+    client: &BridgeClient,
+    params: SessionCreateParams,
+) -> Result<SessionInfo, String> {
+    attach_or_create_session_status(client, params)
+        .await
+        .map(|(info, _)| info)
 }
 
 pub(super) async fn create_session(
@@ -821,6 +950,7 @@ fn open_on_other_harness(
         app.turns.clear();
         app.hidden_earlier_turns = 0;
         app.session_id.clear();
+        app.session_owner = None;
     }
     spawn_bridge_reconnect(app, client, tx);
 }
@@ -844,7 +974,9 @@ pub(super) fn trigger_switch_harness(
         app.set_toast("Still connecting...");
         return;
     }
-    persist_session(app);
+    if persist_session_sync(app).is_err() {
+        return;
+    }
     let turns = if carry_context {
         load_all_session_turns(app)
     } else {
@@ -932,8 +1064,23 @@ pub(super) fn resume_entry(
     if !can_leave_session(app) || !can_leave_team(app) {
         return;
     }
-    // Persist current session cleanly first, and only mutate UI state after session.create succeeds.
-    persist_session(app);
+    if persist_session_sync(app).is_err() {
+        return;
+    }
+    let owner_lease = match history::try_acquire_session_owner(&entry.session_id) {
+        Ok(lease) => lease,
+        Err(history::OwnerAcquireError::Busy) => {
+            app.set_toast(format!(
+                "Session {} is open in another terminal — run `eixo --view {}` to watch, or fork from the owner",
+                entry.session_id, entry.session_id
+            ));
+            return;
+        }
+        Err(history::OwnerAcquireError::Io(e)) => {
+            app.set_toast(format!("Could not lock session {}: {e}", entry.session_id));
+            return;
+        }
+    };
     let target_cwd = app.cwd.clone();
     let entry_compaction = app.settings.compaction_for(&entry.harness);
     let resume_window = clamp_resume_window_turns(app.settings.resume_window_turns);
@@ -944,6 +1091,7 @@ pub(super) fn resume_entry(
             return;
         }
     };
+    owner_lease.note_durable_turns(hidden + turns.len());
     let title = entry.title.clone();
     let saved_used_tokens = entry.used_tokens;
     let saved_context_window = entry.context_window;
@@ -983,14 +1131,13 @@ pub(super) fn resume_entry(
             request,
             info,
             label,
-            resume: Some(PendingResumeState::Loaded {
+            resume: Some(PendingResumeState::Resumed {
                 turns,
                 hidden,
+                owner_lease,
                 title,
                 used_tokens: saved_used_tokens,
                 context_window: saved_context_window,
-                restore_prompt: None,
-                restore_attachments: Vec::new(),
             }),
         });
     });
@@ -1004,8 +1151,10 @@ pub(super) fn start_new_session(
     if !can_leave_session(app) || !can_leave_team(app) {
         return;
     }
-    // Persist the current conversation first so it stays reachable in /resume.
-    persist_session(app);
+    // Persist the current conversation synchronously so unsaved changes are never silently lost.
+    if persist_session_sync(app).is_err() {
+        return;
+    }
     // A mode picked for this conversation does not go along.
     app.mode_choice = None;
     let (interaction, runtime) = modes_to_start_in(&Default::default(), None, &app.settings);

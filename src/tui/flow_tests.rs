@@ -12,7 +12,7 @@ pub(super) struct Request {
 }
 
 pub(super) struct FakeDaemon {
-    socket: std::path::PathBuf,
+    pub(super) socket: std::path::PathBuf,
     requests: mpsc::UnboundedReceiver<Value>,
     replies: mpsc::UnboundedSender<Option<Value>>,
     /// Calls that came while another was expected, for tests in which several run at a time.
@@ -20,7 +20,7 @@ pub(super) struct FakeDaemon {
 }
 
 impl FakeDaemon {
-    fn listen(socket: &std::path::Path) -> Self {
+    pub(super) fn listen(socket: &std::path::Path) -> Self {
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket).unwrap();
         let (requests_tx, requests) = mpsc::unbounded_channel();
@@ -966,7 +966,7 @@ async fn a_fork_keeps_the_turns_that_are_not_on_screen() {
         turn.completed = true;
         app.turns.push(turn);
     }
-    persist_session_sync(app);
+    persist_session_sync(app).unwrap();
     app.turns.drain(..3);
     app.hidden_earlier_turns = 3;
 
@@ -1003,7 +1003,7 @@ async fn another_harness_gets_the_whole_conversation() {
     let mut pane = Pane::ready("flow-handoff").await;
     let app = &mut pane.ui.app;
     app.turns = (1..=12).map(worked_turn).collect();
-    persist_session_sync(app);
+    persist_session_sync(app).unwrap();
     app.turns.drain(..10);
     app.hidden_earlier_turns = 10;
 
@@ -1037,7 +1037,7 @@ async fn a_rewind_hands_over_the_turns_that_stay_and_no_other() {
     app.settings.handoff_output_chars = 0;
     app.daemon_supports_rewind = true;
     app.turns = (1..=4).map(worked_turn).collect();
-    persist_session_sync(app);
+    persist_session_sync(app).unwrap();
     app.turns.drain(..2);
     app.hidden_earlier_turns = 2;
 
@@ -2610,4 +2610,312 @@ async fn help_button_opens_help_and_normal_shortcuts_work_without_cluttering_hel
     pane.ui.app.clear_selection();
     pane.key(KeyCode::Char('C'), ctrl_shift);
     assert!(!pane.ui.app.should_quit);
+}
+
+#[tokio::test]
+async fn second_main_pane_cannot_erase_newer_turn_and_ownership_transfers_after_release() {
+    let sid = "flow-b3-shared-owner";
+    let mut pane_a = Pane::ready(sid).await;
+    let mut t1 = TurnState::new("t-1".into(), "first prompt".into());
+    t1.append_assistant_delta("a-1", "first answer");
+    t1.completed = true;
+    pane_a.ui.app.turns.push(t1.clone());
+    persist_session_sync(&mut pane_a.ui.app).unwrap();
+
+    // Second main pane opens the same session while Pane A still owns it -> demoted to read-only Viewer.
+    let mut pane_b = Pane::ready(sid).await;
+    assert_eq!(pane_b.ui.app.role, PaneRole::Viewer);
+    assert!(pane_b.ui.app.session_owner.is_none());
+    assert!(
+        pane_b.toast().contains("--view") || pane_b.toast().contains("/fork"),
+        "{}",
+        pane_b.toast()
+    );
+
+    // Pane A submits and completes a second prompt.
+    let mut t2 = TurnState::new("t-2".into(), "second prompt".into());
+    t2.append_assistant_delta("a-2", "second answer");
+    t2.completed = true;
+    pane_a.ui.app.turns.push(t2);
+
+    // Order 1: A saves, then B tries to save (viewer cannot write, turn 2 stays intact).
+    persist_session_sync(&mut pane_a.ui.app).unwrap();
+    let _ = persist_session_sync(&mut pane_b.ui.app);
+
+    let (saved, hidden) = history::load_turns_windowed(sid, 10).unwrap();
+    assert_eq!(hidden, 0);
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].id, "t-1");
+    assert_eq!(saved[0].user_prompt, "first prompt");
+    assert_eq!(saved[1].id, "t-2");
+    assert_eq!(saved[1].user_prompt, "second prompt");
+    assert_eq!(saved[1].assistant_items[0].1, "second answer");
+    assert_eq!(history::find_session(sid).unwrap().turn_count, 2);
+
+    // Order 2: A exits/drops (simulating close/crash), then B drops.
+    drop(pane_a);
+    drop(pane_b);
+
+    // Ownership transfers cleanly to a new pane after reloading the latest state from disk.
+    let mut pane_c = Pane::ready(sid).await;
+    assert_eq!(pane_c.ui.app.role, PaneRole::Main);
+    assert!(pane_c.ui.app.session_owner.is_some());
+    let (loaded, hidden) = history::load_turns_windowed(sid, 10).unwrap();
+    pane_c.ui.app.turns = loaded;
+    pane_c.ui.app.hidden_earlier_turns = hidden;
+    pane_c
+        .ui
+        .app
+        .session_owner
+        .as_ref()
+        .unwrap()
+        .note_durable_turns(hidden + pane_c.ui.app.turns.len());
+    let mut t3 = TurnState::new("t-3".into(), "third prompt".into());
+    t3.append_assistant_delta("a-3", "third answer");
+    t3.completed = true;
+    pane_c.ui.app.turns.push(t3);
+    persist_session_sync(&mut pane_c.ui.app).unwrap();
+
+    let (final_turns, _) = history::load_turns_windowed(sid, 10).unwrap();
+    assert_eq!(final_turns.len(), 3);
+    assert_eq!(final_turns[2].id, "t-3");
+    assert_eq!(final_turns[2].assistant_items[0].1, "third answer");
+    assert_eq!(history::find_session(sid).unwrap().turn_count, 3);
+}
+
+#[tokio::test]
+async fn interactive_resume_refuses_session_owned_by_another_pane() {
+    let owned_sid = "flow-b3-resume-owned";
+    let mut owner = Pane::ready(owned_sid).await;
+    let mut t1 = TurnState::new("t-1".into(), "owned turn".into());
+    t1.completed = true;
+    owner.ui.app.turns.push(t1);
+    persist_session_sync(&mut owner.ui.app).unwrap();
+
+    let mut other = Pane::ready("flow-b3-resume-other").await;
+    let entry = history::find_session(owned_sid).unwrap();
+    resume_entry(&mut other.ui.app, entry, &other.ui.client, &other.ui.tx);
+    other.settle().await;
+
+    assert_eq!(other.ui.app.session_id, "flow-b3-resume-other");
+    assert!(other.toast().contains("--view"), "{}", other.toast());
+    assert!(other.toast().contains("fork"), "{}", other.toast());
+}
+
+#[tokio::test]
+async fn switching_sessions_and_reacquiring_with_async_jobs_preserves_all_turns() {
+    let sid1 = "flow-b3-switch-a";
+    let sid2 = "flow-b3-switch-b";
+    let mut pane = Pane::ready(sid1).await;
+    for i in 1..=2 {
+        let mut t = TurnState::new(format!("t-{i}"), format!("prompt {i}"));
+        t.completed = true;
+        pane.ui.app.turns.push(t);
+    }
+    // Queue an async save, then immediately start a new session (which flushes & saves sync).
+    persist_session(&mut pane.ui.app);
+    pane.enter("/new");
+    let create = pane.daemon.expect("session.create").await;
+    pane.daemon.reply(create.id, session(sid2));
+    pane.settle().await;
+    assert_eq!(pane.ui.app.session_id, sid2);
+
+    // Switch back to sid1 via resume_entry: lease is re-acquired and all turns are reloaded.
+    let entry = history::find_session(sid1).unwrap();
+    resume_entry(&mut pane.ui.app, entry, &pane.ui.client, &pane.ui.tx);
+    let attach = pane.daemon.expect("session.attach").await;
+    pane.daemon.reply(
+        attach.id,
+        json!({ "attached": true, "session": session(sid1) }),
+    );
+    pane.settle().await;
+
+    assert_eq!(pane.ui.app.session_id, sid1);
+    assert_eq!(pane.ui.app.turns.len(), 2);
+    assert_eq!(pane.ui.app.turns[1].id, "t-2");
+    assert!(pane
+        .ui
+        .app
+        .session_owner
+        .as_ref()
+        .is_some_and(|l| l.session_id() == sid1));
+}
+
+#[tokio::test]
+async fn failed_save_during_session_change_blocks_new_resume_and_fork() {
+    let sid = "flow-b4-block-switch";
+    let other_sid = "flow-b4-block-switch-target";
+    {
+        let mut target = Pane::ready(other_sid).await;
+        let mut t = TurnState::new("t-other".into(), "other".into());
+        t.completed = true;
+        target.ui.app.turns.push(t);
+        persist_session_sync(&mut target.ui.app).unwrap();
+    }
+
+    let mut pane = Pane::ready(sid).await;
+    let mut t1 = TurnState::new("t-1".into(), "first".into());
+    t1.completed = true;
+    pane.ui.app.turns.push(t1);
+    persist_session_sync(&mut pane.ui.app).unwrap();
+
+    // Corrupt local hidden prefix expectation so sync save fails.
+    pane.ui.app.hidden_earlier_turns = 4;
+    let mut t5 = TurnState::new("t-5".into(), "unsaved".into());
+    t5.completed = true;
+    pane.ui.app.turns = vec![t5];
+
+    // /new refuses to leave and makes no daemon call.
+    pane.enter("/new");
+    pane.settle().await;
+    assert_eq!(pane.ui.app.session_id, sid);
+    assert!(
+        pane.toast().contains("Failed to save session"),
+        "{}",
+        pane.toast()
+    );
+
+    // /resume refuses to leave.
+    let entry = history::find_session(other_sid).unwrap();
+    resume_entry(&mut pane.ui.app, entry, &pane.ui.client, &pane.ui.tx);
+    pane.settle().await;
+    assert_eq!(pane.ui.app.session_id, sid);
+
+    // /fork refuses to leave.
+    pane.enter("/fork");
+    pane.settle().await;
+    assert_eq!(pane.ui.app.session_id, sid);
+    assert_eq!(pane.ui.app.turns.len(), 1);
+    assert_eq!(pane.ui.app.turns[0].user_prompt, "unsaved");
+}
+
+#[tokio::test]
+async fn eviction_waits_for_durable_write_and_recovers_after_async_failure() {
+    let sid = "flow-b4-evict-durable";
+    let mut pane = Pane::ready(sid).await;
+    let app = &mut pane.ui.app;
+    app.settings.resume_window_turns = 12;
+    app.follow_tail = true;
+    for i in 1..=25 {
+        let mut t = TurnState::new(format!("t-{i}"), format!("prompt {i}"));
+        t.completed = true;
+        app.turns.push(t);
+    }
+
+    // Without durability confirmation, eviction refuses and keeps all 25 turns in RAM.
+    assert_eq!(evict_distant_turns_if_safe(app, &None, false), 0);
+    assert_eq!(app.turns.len(), 25);
+
+    // Simulate a failed async save (hidden_earlier = 2 when no file exists yet).
+    app.hidden_earlier_turns = 2;
+    assert_eq!(evict_distant_turns_if_safe(app, &None, true), 0);
+    history::flush_history_writer_checked().unwrap();
+    assert!(app.session_owner.as_ref().unwrap().has_error());
+    // All 25 turns are still preserved in memory despite the failed async save.
+    assert_eq!(app.turns.len(), 25);
+    assert_eq!(evict_distant_turns_if_safe(app, &None, true), 0);
+    assert!(
+        pane.toast().contains("Failed to save session"),
+        "{}",
+        pane.toast()
+    );
+
+    // Recover: fix hidden_earlier_turns back to 0 and save; once durable, eviction succeeds.
+    pane.ui.app.hidden_earlier_turns = 0;
+    persist_session(&mut pane.ui.app);
+    history::flush_history_writer_checked().unwrap();
+    assert!(!pane.ui.app.session_owner.as_ref().unwrap().has_error());
+    let evicted = evict_distant_turns_if_safe(&mut pane.ui.app, &None, true);
+    assert_eq!(evicted, 13);
+    assert_eq!(pane.ui.app.turns.len(), 12);
+    assert_eq!(pane.ui.app.hidden_earlier_turns, 13);
+
+    // All 25 turns are durably on disk.
+    let (on_disk, _) = history::load_turns_windowed(sid, 50).unwrap();
+    assert_eq!(on_disk.len(), 25);
+    assert_eq!(on_disk[0].id, "t-1");
+    assert_eq!(on_disk[24].id, "t-25");
+}
+
+#[tokio::test]
+async fn reload_aborts_and_shutdown_writes_recovery_copy_on_save_failure() {
+    let sid = "flow-b4-reload-shutdown";
+    let mut pane = Pane::ready(sid).await;
+    let mut t1 = TurnState::new("t-1".into(), "first".into());
+    t1.completed = true;
+    pane.ui.app.turns.push(t1);
+    persist_session_sync(&mut pane.ui.app).unwrap();
+
+    // Corrupt local expectation so save will fail with short prefix (file has 1, expects 4).
+    pane.ui.app.hidden_earlier_turns = 4;
+    let mut t5 = TurnState::new("t-5".into(), "unsaved fifth".into());
+    t5.completed = true;
+    pane.ui.app.turns = vec![t5];
+
+    // Hot-reload MUST abort and propagate the error instead of exec'ing with unsaved turns.
+    let exe = std::env::current_exe().unwrap();
+    let reload_err = pane
+        .ui
+        .save_for_reload(Some(&exe), "test reload".into())
+        .unwrap_err();
+    assert!(reload_err.contains("only has 1"), "{reload_err}");
+
+    // Original 1-turn file on disk is untouched.
+    let (on_disk, _) = history::load_turns_windowed(sid, 10).unwrap();
+    assert_eq!(on_disk.len(), 1);
+    assert_eq!(on_disk[0].id, "t-1");
+
+    // Shutdown writes a recovery copy and returns a visible sanitized warning with its path.
+    pane.ui.app.intentional_exit = true;
+    let hint = pane.ui.shut_down(false).await.expect("exit warning");
+    assert!(
+        !hint.contains('\x1b'),
+        "warning must be sanitized: {hint:?}"
+    );
+    assert!(hint.contains("Warning: failed to save session"), "{hint}");
+    assert!(hint.contains("Recovery copy saved to: "), "{hint}");
+    let rec_path = hint
+        .lines()
+        .find_map(|l| l.strip_prefix("Recovery copy saved to: "))
+        .unwrap();
+    let raw = std::fs::read(rec_path).unwrap();
+    let snap: history::RecoverySnapshot = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(snap.meta.session_id, sid);
+    assert_eq!(snap.hidden_earlier_turns, 4);
+    assert_eq!(snap.turns.len(), 1);
+    assert_eq!(snap.turns[0].user_prompt, "unsaved fifth");
+    let _ = std::fs::remove_file(rec_path);
+}
+
+#[tokio::test]
+async fn failed_fork_copy_keeps_original_session_intact() {
+    let sid = "flow-b4-fork-fail-src";
+    let mut pane = Pane::ready(sid).await;
+    for i in 1..=4 {
+        let mut t = TurnState::new(format!("t-{i}"), format!("prompt {i}"));
+        t.completed = true;
+        pane.ui.app.turns.push(t);
+    }
+    persist_session_sync(&mut pane.ui.app).unwrap();
+    pane.ui.app.turns.drain(..3);
+    pane.ui.app.hidden_earlier_turns = 3;
+
+    pane.enter("/fork");
+    let fork = pane.daemon.expect("session.fork").await;
+    // Truncate the source file while session.fork is in flight to simulate a failed fork copy.
+    let src_file = history::sessions_dir().join(format!("{sid}.jsonl"));
+    std::fs::write(&src_file, b"").unwrap();
+    pane.daemon.reply(fork.id, session("flow-b4-fork-fail-dst"));
+    pane.settle().await;
+
+    // Fork copy failed -> stayed on original session and closed the unused forked session.
+    assert_eq!(pane.ui.app.session_id, sid);
+    assert!(
+        pane.toast()
+            .contains("Could not copy session history for fork"),
+        "{}",
+        pane.toast()
+    );
+    let close = pane.daemon.expect("session.close").await;
+    assert_eq!(close.params["sessionId"], "flow-b4-fork-fail-dst");
 }

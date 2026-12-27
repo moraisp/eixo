@@ -569,3 +569,73 @@ test("aside handoff summarizer stays read-only (plan) even when bypassAll is act
   await assert.rejects(turnPromise, /model wanted to use a tool/);
   assert.deepEqual(harness.responses, [], "aside request must never be auto-accepted under bypassAll");
 });
+
+test("startTurn enforces expectedMode before any provider call, including bypassAll and intervening changes", async (t) => {
+  const harness = new FakeHarness("fake");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "fake",
+    cwd: fx.root,
+    interactionMode: "default",
+    runtimeMode: "full-access",
+    headless: true,
+  });
+
+  // Conflicting expectedMode on full-access session rejects before any provider call.
+  await assert.rejects(
+    fx.bridge.startTurn({ sessionId, text: "audit only", expectedMode: "plan" }),
+    /Permission mode is Bypass, expected Plan/,
+  );
+  await assert.rejects(
+    fx.bridge.startTurn({ sessionId, text: "ask first", expectedMode: "ask" }),
+    /Permission mode is Bypass, expected Ask/,
+  );
+  await assert.rejects(
+    fx.bridge.startTurn({ sessionId, text: "bad", expectedMode: "nonsense" }),
+    /Invalid expectedMode/,
+  );
+  assert.deepEqual(harness.prompts, [], "conflicting expectedMode must not reach provider");
+  assert.equal(harness.runtimes.length, 0, "conflicting expectedMode must not even open runtime");
+  assert.deepEqual(fx.of("turn.started"), [], "conflicting expectedMode must not emit turn.started");
+
+  // Matching mode succeeds.
+  await fx.bridge.setMode({ sessionId, interactionMode: "default", runtimeMode: "approval-required" });
+  await fx.turn(harness, sessionId, "allowed in ask", { expectedMode: "ask" } as Record<string, unknown>);
+  assert.equal(harness.prompts.length, 1);
+
+  // Global bypassAll lifts Ask -> Bypass, so expectedMode "ask" is rejected while "bypass" matches.
+  await fx.bridge.setPermissions({ bypassAll: true });
+  await assert.rejects(
+    fx.bridge.startTurn({ sessionId, text: "must not run in bypass", expectedMode: "ask" }),
+    /Bypass \(global bypass is active\), expected Ask/,
+  );
+  assert.equal(harness.prompts.length, 1, "global bypass conflict must not reach provider");
+
+  // Plan is stronger than global bypassAll, so expectedMode "plan" succeeds even with bypassAll on.
+  await fx.bridge.setMode({ sessionId, interactionMode: "plan" });
+  await fx.turn(harness, sessionId, "plan under bypassAll", { expectedMode: "plan" } as Record<string, unknown>);
+  assert.equal(harness.prompts.length, 2);
+
+  // Intervening mode change while startTurn is preparing (e.g. reopening runtime) aborts before provider startTurn.
+  await fx.bridge.setPermissions({ bypassAll: false });
+  await fx.bridge.setMode({ sessionId, interactionMode: "default", runtimeMode: "approval-required" });
+  const { sessionId: gatedId } = await fx.bridge.createSession({
+    driver: "fake",
+    cwd: fx.root,
+    interactionMode: "default",
+    runtimeMode: "approval-required",
+    headless: true,
+  });
+  harness.openStarted = Promise.withResolvers<void>();
+  harness.openGate = Promise.withResolvers<void>();
+  const pending = fx.bridge.startTurn({ sessionId: gatedId, text: "intervening change", expectedMode: "ask" });
+  await harness.openStarted.promise;
+  await fx.bridge.setMode({ sessionId: gatedId, runtimeMode: "full-access" });
+  harness.openGate.resolve();
+  harness.openGate = null;
+  harness.openStarted = null;
+  await assert.rejects(pending, /Permission mode is Bypass, expected Ask/);
+  assert.equal(harness.prompts.length, 2, "intervening mode change must abort before provider startTurn");
+});

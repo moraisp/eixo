@@ -23,6 +23,15 @@ pub async fn run_team_prompt(client: &BridgeClient, opts: &CliOptions) -> Result
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd = cwd.to_string_lossy().to_string();
     let entry = resumed_for_prompt(opts, &cwd)?;
+    run_team_prompt_with_entry(client, opts, cwd, entry).await
+}
+
+pub(super) async fn run_team_prompt_with_entry(
+    client: &BridgeClient,
+    opts: &CliOptions,
+    cwd: String,
+    entry: Option<history::SessionIndexEntry>,
+) -> Result<(), String> {
     let (settings, _) = Settings::load();
     let driver = opts
         .harness
@@ -38,9 +47,23 @@ pub async fn run_team_prompt(client: &BridgeClient, opts: &CliOptions) -> Result
     app.cli_socket = opts.socket.clone();
     app.acp_agent_id = opts.acp_agent_id.clone();
     if let Some(entry) = &entry {
+        let lease = match history::try_acquire_session_owner(&entry.session_id) {
+            Ok(lease) => lease,
+            Err(history::OwnerAcquireError::Busy) => {
+                return Err(format!(
+                    "session {} is already open in another terminal (close it first, or run without --resume/--continue)",
+                    entry.session_id
+                ));
+            }
+            Err(history::OwnerAcquireError::Io(e)) => {
+                return Err(format!("could not lock session {}: {e}", entry.session_id));
+            }
+        };
         let window = clamp_resume_window_turns(app.settings.resume_window_turns);
-        let turns = history::load_turns_windowed(&entry.session_id, window)?;
-        resume_into(&mut app, entry, turns, opts);
+        let (turns, hidden) = history::load_turns_windowed(&entry.session_id, window)?;
+        lease.note_durable_turns(hidden + turns.len());
+        app.session_owner = Some(lease);
+        resume_into(&mut app, entry, (turns, hidden), opts);
     }
     take_modes(&mut app, opts, entry.as_ref());
     let (tx, rx) = mpsc::unbounded_channel();
@@ -72,11 +95,34 @@ pub async fn run_team_prompt(client: &BridgeClient, opts: &CliOptions) -> Result
         bar_jobs: Vec::new(),
         config_stamps: ConfigStamps::now(),
     };
+    let explicit_mode = explicit_cli_mode(opts);
+    ui.app.explicit_mode = explicit_mode;
+    let daemon_info = client.call("daemon.info", None).await.ok();
+    check_daemon_supports_expected_mode(daemon_info.as_ref(), explicit_mode)?;
     let events = client.events();
-    ui.open_first_session(opts, entry.as_ref(), &driver);
+    let params = first_session_params(&mut ui.app, opts, entry.as_ref(), &driver);
+    let permissions = permission_params(&ui.app);
+    let _ = client.call("permissions.set", Some(permissions)).await;
+    if let Some(info) = daemon_info {
+        let _ = ui.tx.send(InternalMsg::DaemonInfo(info));
+    }
+    let request = ui.app.begin_session_request();
+    let (info, _) = attach_or_create_session_for_headless(client, params, explicit_mode).await?;
+    let _ = ui.tx.send(InternalMsg::SessionReady {
+        request,
+        info: Ok(info),
+    });
     let result = ui.run_to_the_end(events, rx).await;
-    ui.shut_down(result.is_err()).await;
-    result
+    let shutdown = ui.shut_down_report(result.is_err()).await;
+    match (result, shutdown.save_warning) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(warn)) => Err(warn),
+        (Err(err), None) => Err(err),
+        (Err(err), Some(warn)) => {
+            eprintln!("{warn}");
+            Err(err)
+        }
+    }
 }
 
 /// Why a run without a user ends when the harness asks something.
@@ -221,6 +267,12 @@ impl Ui {
     /// How the run ended, once nothing goes on any more.
     pub(super) fn outcome(&self) -> Option<Result<(), String>> {
         let app = &self.app;
+        if app.role == PaneRole::Viewer {
+            return Some(Err(format!(
+                "session {} is already open in another terminal",
+                app.session_id
+            )));
+        }
         if app.session_state == SessionState::Failed {
             let error = app.open_error.clone();
             return Some(Err(error.unwrap_or_else(|| "session error".into())));
