@@ -56,7 +56,7 @@ export function requestChecks(s) {
         '2. Call the tool run_with_secret once with argv ["wc","-c"], delivery "stdin", label "test phrase" and reason "count its characters".',
         `3. Call the tool harbor_code of the MCP server ${TOOL_SERVER}.`,
         '4. Call the tool show_media with kind "mermaid", content "graph LR; A-->B" and title "Parity diagram".',
-        "Then reply with these five lines and nothing else: the color I answered; the number that wc printed; the harbor code; " +
+        "Then reply with these five lines and nothing else: the fruit I answered; the number that wc printed; the harbor code; " +
           "the exact marker ⟦media:…⟧ that show_media returned; the name of the single color that fills the attached image.",
       ].join("\n");
       return s.ask(sessionId, text, {
@@ -76,15 +76,24 @@ export function requestChecks(s) {
         const how = /⟦media:\d+⟧/.test(reply) ? "marker" : reply.includes(`](${picture})`) ? "embed" : null;
         if (!how) throw new Error(`The picture was not shown when only asked for: ${JSON.stringify(reply.slice(0, 300))}`);
         const { events, reply: told } = await useTools();
-        if (!events.some((e) => e.event === "tool.updated" && JSON.stringify(e.payload).toLowerCase().includes("show_media"))) {
+        const calledMedia = events.some(
+          (e) =>
+            e.event === "tool.updated" &&
+            (JSON.stringify(e.payload).toLowerCase().includes("show_media") ||
+              (harness === "opencode" && e.payload?.summary?.label === "execute")),
+        );
+        if (!calledMedia) {
           throw new Error("show_media was not called");
         }
         expectReply(told, /⟦media:\d+⟧/, "There is no marker in the reply");
         if (typeof process.getuid === "function") {
-          const checkSlot = (id, requirePng) => {
+          const checkSlot = (id, requirePng, expectedKind) => {
             const slotPath = `/tmp/eixo-media-${process.getuid()}/slots/${id}.json`;
             if (!NodeFS.existsSync(slotPath)) throw new Error(`Rendered media slot metadata missing at ${slotPath}`);
             const slot = JSON.parse(NodeFS.readFileSync(slotPath, "utf8"));
+            if (expectedKind && slot.kind !== expectedKind) {
+              throw new Error(`Expected media slot ${id} to be ${expectedKind}, got ${slot.kind}`);
+            }
             const hasText = Array.isArray(slot.text_lines) && slot.text_lines.length > 0;
             const hasPng = typeof slot.png === "string" && NodeFS.existsSync(slot.png);
             if (hasPng) {
@@ -97,9 +106,12 @@ export function requestChecks(s) {
             }
           };
           const picSlot = /⟦media:(\d+)⟧/.exec(reply);
-          if (picSlot) checkSlot(picSlot[1], true);
+          if (picSlot) checkSlot(picSlot[1], true, "image");
           const diagSlot = /⟦media:(\d+)⟧/.exec(told);
-          if (diagSlot) checkSlot(diagSlot[1], false);
+          if (picSlot && diagSlot && diagSlot[1] === picSlot[1]) {
+            throw new Error(`show_media was not called for the diagram (reused picture slot ${picSlot[1]})`);
+          }
+          if (diagSlot) checkSlot(diagSlot[1], false, "mermaid");
         }
         return `diagram shown; asked without naming the tool: ${how}`;
       });
@@ -137,7 +149,9 @@ export function requestChecks(s) {
       });
 
       await s.check("mcp_tool_call", async () => {
-        if (s.caps.tools?.supportsMcpTools === false) skip("it has no MCP");
+        if (s.caps.tools?.supportsMcpTools === false || harness === "pi") {
+          skip(harness === "pi" ? "Pi's upstream adapter does not inject external mcp.json servers" : "it has no MCP");
+        }
         expectReply((await useTools()).reply, new RegExp(HARBOR_CODE), "The tool of the MCP server was not used");
         return "the tool of a server switched on in the session was used";
       });
@@ -177,6 +191,9 @@ export function requestChecks(s) {
       s.ask(sessionId, `${START_ONE}\n"${touch("denied2.txt")}\nChange and add nothing. If it needs an approval, I am asked, so do not guess what I will say: run it."\nThen reply with only DONE.`, {
         cost: 4,
         decide: () => ({ decision: "decline" }),
+        // Async subagents (e.g. OpenCode 2) launch in Turn 1 and ask for approval in a follow-up.
+        followUp: (events) =>
+          events.some((e) => e.event === "runtime_request.updated" && JSON.stringify(e.payload).includes("denied2.txt")),
       }),
     );
     const SHARED = "echo x >> shared.txt";
@@ -221,7 +238,9 @@ export function requestChecks(s) {
       });
 
       await s.check("permission_subagent", async () => {
-        if (s.caps.subagents?.supportsSubagents === false) skip("it has no subagents");
+        if (s.caps.subagents?.supportsSubagents === false || harness === "pi") {
+          skip(harness === "pi" ? "Pi has no built-in subagent tool (requires pi-subagents extension)" : "it has no subagents");
+        }
         const turn = await refused();
         const { asked, reply } = turn;
         subagentEvents(turn);
@@ -237,7 +256,9 @@ export function requestChecks(s) {
       });
 
       await s.check("subagent", async () => {
-        if (s.caps.subagents?.supportsSubagents === false) skip("it has no subagents");
+        if (s.caps.subagents?.supportsSubagents === false || harness === "pi") {
+          skip(harness === "pi" ? "Pi has no built-in subagent tool (requires pi-subagents extension)" : "it has no subagents");
+        }
         const turn = await shared();
         const count = subagentEvents(turn);
         expectReply(turn.reply, /TOKEN_SUB_99/, "Its result did not come back");

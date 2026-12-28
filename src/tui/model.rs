@@ -24,8 +24,12 @@ fn has_cursor_key() -> bool {
         || default_data_dir().join(file).is_file()
 }
 
-fn first_installed(has_program: impl Fn(&str) -> bool, has_cursor_key: bool) -> &'static str {
-    let is_there = |driver: &str| match driver {
+fn driver_is_available(
+    driver: &str,
+    has_program: impl Fn(&str) -> bool,
+    has_cursor_key: bool,
+) -> bool {
+    match driver {
         "antigravity" => has_program("agy"),
         "claudeAgent" => has_program("claude"),
         "cursor" => has_cursor_key,
@@ -33,9 +37,37 @@ fn first_installed(has_program: impl Fn(&str) -> bool, has_cursor_key: bool) -> 
         // This one starts other agents, and nobody said which.
         "acpRegistry" => false,
         name => has_program(name),
-    };
+    }
+}
+
+fn first_installed(has_program: impl Fn(&str) -> bool, has_cursor_key: bool) -> &'static str {
     let mut drivers = HARNESS_LIST.iter().map(|(driver, _, _)| *driver);
-    drivers.find(|d| is_there(d)).unwrap_or("claudeAgent")
+    drivers
+        .find(|d| driver_is_available(d, &has_program, has_cursor_key))
+        .unwrap_or("claudeAgent")
+}
+
+/// Whether a saved `LastConfig`'s harness is known and currently available to run.
+pub(super) fn is_last_config_driver_available(cfg: &LastConfig) -> bool {
+    last_config_driver_available(
+        cfg,
+        |program| find_executable(program).is_some(),
+        has_cursor_key(),
+    )
+}
+
+pub(super) fn last_config_driver_available(
+    cfg: &LastConfig,
+    has_program: impl Fn(&str) -> bool,
+    has_cursor_key: bool,
+) -> bool {
+    if !HARNESS_LIST.iter().any(|(d, _, _)| *d == cfg.driver) {
+        return false;
+    }
+    if cfg.driver == "acpRegistry" {
+        return cfg.acp_agent_id.is_some();
+    }
+    driver_is_available(&cfg.driver, has_program, has_cursor_key)
 }
 
 pub(super) fn send_model_select(
@@ -153,7 +185,8 @@ pub(super) fn cycle_speed(
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
-    let choices = app.catalog().speed_choices(&app.model);
+    let slug = app.effective_model_slug();
+    let choices = app.catalog().speed_choices(&slug);
     let Some(next) = next_speed(choices, app.speed.as_deref()) else {
         app.set_toast("Fast mode is unavailable for this model");
         return;
@@ -499,10 +532,13 @@ pub(super) fn apply_model_picker_selection(
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
-    if let Some(chosen) = resolve_picker_target(app) {
+    let chosen = resolve_picker_target(app);
+    let disambiguating = app.overlay_data.get("ambiguousModels").is_some();
+    let leave_team = chosen.is_some() && !disambiguating;
+    if let Some(chosen) = chosen {
         app.picker.model = Some(chosen);
     }
-    apply_picker(app, client, tx);
+    apply_model_picker(app, leave_team, client, tx);
 }
 
 /// Changes the model of the session.
@@ -588,7 +624,11 @@ pub(super) fn set_default_and_apply_model_picker_selection(
         Ok(()) => format_harness_default_toast(app, &saved),
         Err(e) => format!("Default set (save failed: {e})"),
     };
+    let disambiguating = app.overlay_data.get("ambiguousModels").is_some();
     app.picker.model = Some(chosen);
+    if !disambiguating {
+        app.picker.team_on = Some(false);
+    }
     close_picker(app, Some(toast), client, tx);
 }
 

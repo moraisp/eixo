@@ -5,14 +5,16 @@ use crate::bridge::protocol::{
 use crate::hot_reload::{self, BinaryWatcher, HotReloadSnapshot};
 use crate::plugins::PluginHost;
 use crate::state::app::{
-    is_orchestrator_slug, osc_app_for_driver, read_git_info, ActivityState, AppState, Attachment,
-    BackgroundTaskItem, ClosedBgTaskSnapshot, DocViewerMode, DriverAvailability,
-    MessageActionTarget, MessageRole, ModeChoice, ModelCatalog, Overlay, PaneRole,
-    PendingQuickReturn, PendingRequest, PickerTab, PopupItem, QueuedPrompt, SessionRequest,
-    SessionState, SettingsTab, SkillConfirmKind, SkillConfirmState, SkillScopeTab, StashedDraft,
-    SubagentEntry, SubagentState, TeamRole, TodoItem, ToolItemState, TurnState, UserInputQuestion,
+    is_orchestrator_slug, is_placeholder_model, osc_app_for_driver, read_git_info, ActivityState,
+    AppState, Attachment, BackgroundTaskItem, ClosedBgTaskSnapshot, DocViewerMode,
+    DriverAvailability, MessageActionTarget, MessageRole, ModeChoice, ModelCatalog, Overlay,
+    PaneRole, PendingQuickReturn, PendingRequest, PickerTab, PopupItem, QueuedPrompt,
+    RollbackConfirmState, RollbackConfirmStep, SessionRequest, SessionState, SettingsTab,
+    SkillConfirmKind, SkillConfirmState, SkillScopeTab, StashedDraft, SubagentEntry, SubagentState,
+    TeamRole, TodoItem, ToolItemState, TurnState, UserInputQuestion,
 };
 use crate::state::history::{self, SessionIndexEntry};
+use crate::state::last_config::LastConfig;
 use crate::state::permission::PermissionMode;
 use crate::state::plugins::{CardInput, PluginBoard};
 use crate::state::settings::{
@@ -47,8 +49,8 @@ use crate::ui::overlays::{
     filtered_mcp_servers, filtered_resume_entries, filtered_rules, filtered_settings,
     filtered_shortcut_entries, filtered_skill_views, filtered_skills, filtered_turn_jumps,
     format_tok_short, harness_name, help_item_shortcut_target, look_row_count, model_picker_rows,
-    one_line, setting_value_display, skills_to_dedup, team_driver, team_effort,
-    team_harness_choices, team_model, team_model_choices, team_model_is_current, team_picker_rows,
+    one_line, resolved_team_model, setting_value_display, skills_to_dedup, team_driver,
+    team_effort, team_harness_choices, team_model_choices, team_model_is_current, team_picker_rows,
     ModelPickerRow, SettingId, TeamPickerRow, UiHit, HARNESS_LIST, MODE_ROWS, SETTINGS_ITEMS,
 };
 use crate::ui::terminal_proto::{BlockedKind, OscState, TerminalProto};
@@ -239,6 +241,7 @@ pub(crate) enum InternalMsg {
         request: SessionRequest,
         turns: usize,
         restore_prompt: bool,
+        rollback_files: bool,
         result: Result<Value, String>,
     },
     McpList(Result<Value, String>),
@@ -299,6 +302,11 @@ pub(crate) enum InternalMsg {
         id: String,
         is_subagent: bool,
         error: String,
+    },
+    /// Whether a subagent's external hook currently shows a side pane (`open` / `closed`).
+    SubagentPaneState {
+        id: String,
+        open: bool,
     },
     /// The changes in the folder, for the diff viewer. Dropped if the viewer was closed meanwhile.
     DiffReady(String),
@@ -440,13 +448,17 @@ pub async fn run_tui(
             }
         }
     }
-    let initial_driver = reload_snapshot
-        .as_ref()
-        .map(|s| s.driver.clone())
-        .filter(|d| !d.is_empty())
-        .or_else(|| opts.harness.clone())
-        .or_else(|| resumed_entry.as_ref().map(|e| e.harness.clone()))
-        .unwrap_or_else(default_driver);
+    let last_config = LastConfig::load();
+    let reload_driver = reload_snapshot.as_ref().map(|s| s.driver.as_str());
+    let (initial_driver, initial_acp_agent_id, active_last_config) = resolve_startup_config(
+        &opts,
+        resumed_entry.as_ref(),
+        reload_snapshot.is_some(),
+        reload_driver,
+        last_config.as_ref(),
+        is_last_config_driver_available,
+        default_driver,
+    );
     let mut app = AppState::new(
         cwd.clone(),
         initial_driver.clone(),
@@ -454,10 +466,7 @@ pub async fn run_tui(
     );
     app.use_settings(settings.clone());
     app.cli_socket = opts.socket.clone();
-    app.acp_agent_id = opts
-        .acp_agent_id
-        .clone()
-        .or_else(|| resumed_entry.as_ref().and_then(|e| e.acp_agent_id.clone()));
+    app.acp_agent_id = initial_acp_agent_id;
     let mut kitty = KittyMediaManager::new(detect_kitty_support());
     if let Some(ref snap) = reload_snapshot {
         snap.restore_into(&mut app);
@@ -500,7 +509,13 @@ pub async fn run_tui(
 
     let saved_team = crate::team::saved::load(&app.session_id);
     let team_on = saved_team.as_ref().map_or_else(
-        || app.settings.team_default_on && app.turns.is_empty(),
+        || {
+            if let Some(lc) = active_last_config {
+                lc.team_on
+            } else {
+                app.settings.team_default_on && app.turns.is_empty()
+            }
+        },
         |team| team.on,
     );
     set_team_on(&mut app, team_on || opts.team);
@@ -658,7 +673,12 @@ pub async fn run_tui(
         let params = session_params(&ui.app);
         ui.connect(params);
     } else {
-        ui.open_first_session(&opts, resumed_entry.as_ref(), &initial_driver);
+        ui.open_first_session(
+            &opts,
+            resumed_entry.as_ref(),
+            &initial_driver,
+            active_last_config,
+        );
     }
 
     while !ui.app.should_quit {
@@ -882,10 +902,16 @@ pub(super) fn first_session_params(
     opts: &CliOptions,
     resumed: Option<&history::SessionIndexEntry>,
     driver: &str,
+    last_config: Option<&LastConfig>,
 ) -> SessionCreateParams {
     let mut params = session_params(app);
-    let (model, effort, speed, orchestrator) =
-        resolve_startup_model_selection(opts, resumed, &app.settings, driver);
+    let (model, effort, speed, orchestrator) = resolve_startup_model_selection_with_last(
+        opts,
+        resumed,
+        &app.settings,
+        driver,
+        last_config,
+    );
     if let Some(orchestrator) = &orchestrator {
         app.orchestrator = orchestrator.clone();
     }
@@ -903,8 +929,9 @@ impl Ui {
         opts: &CliOptions,
         resumed: Option<&history::SessionIndexEntry>,
         driver: &str,
+        last_config: Option<&LastConfig>,
     ) {
-        let params = first_session_params(&mut self.app, opts, resumed, driver);
+        let params = first_session_params(&mut self.app, opts, resumed, driver, last_config);
         self.connect(params);
     }
 

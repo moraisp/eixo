@@ -13,7 +13,7 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::state::app::{
-    ActivityState, AppState, Attachment, AttachmentKind, MessageRole, TimelineAnchor,
+    ActivityState, AppState, Attachment, AttachmentKind, MessageRole, Overlay, TimelineAnchor,
     ToolItemState, TurnState, WorkSegment, WorkTimelineEntry,
 };
 use crate::ui::attachments::{
@@ -30,8 +30,9 @@ use crate::ui::markdown::{
 };
 use crate::ui::overlays::{HitRegion, UiHit};
 use crate::ui::text::{
-    char_columns, command_row, one_line, path_in, path_tail, plain_tool_label,
-    sanitize_terminal_output, sanitize_terminal_text, truncate_display, wrap_hanging,
+    apply_col_highlights_to_spans, char_columns, command_row, find_query_col_ranges, one_line,
+    path_in, path_tail, plain_tool_label, sanitize_terminal_output, sanitize_terminal_text,
+    truncate_display, wrap_hanging,
 };
 use crate::ui::theme::Theme;
 
@@ -407,6 +408,7 @@ pub struct LogicalMediaAnchor {
 /// Some lines of the timeline that are drawn, and kept, together.
 struct Segment {
     start: usize,
+    turn_idx: Option<usize>,
     block: Arc<CachedTurnRender>,
 }
 
@@ -418,10 +420,14 @@ struct TimelineLayout {
 }
 
 impl TimelineLayout {
-    fn push(&mut self, block: Arc<CachedTurnRender>) {
+    fn push(&mut self, turn_idx: Option<usize>, block: Arc<CachedTurnRender>) {
         let start = self.total_lines;
         self.total_lines += block.lines.len();
-        self.segments.push(Segment { start, block });
+        self.segments.push(Segment {
+            start,
+            turn_idx,
+            block,
+        });
     }
 
     fn push_text(&mut self, text: Vec<Line<'static>>, width: u16, hit: Option<TimelineHit>) {
@@ -434,12 +440,15 @@ impl TimelineLayout {
         let hit_rows = hit
             .map(|h| (0..clickable_rows).map(|r| (r, None, h.clone())).collect())
             .unwrap_or_default();
-        self.push(Arc::new(CachedTurnRender {
-            lines,
-            prompt_lines_count: 0,
-            hit_rows,
-            media_anchors: Vec::new(),
-        }));
+        self.push(
+            None,
+            Arc::new(CachedTurnRender {
+                lines,
+                prompt_lines_count: 0,
+                hit_rows,
+                media_anchors: Vec::new(),
+            }),
+        );
     }
 }
 
@@ -497,7 +506,7 @@ fn layout_timeline(app: &AppState, width: u16, kitty: &mut KittyMediaManager) ->
         layout
             .prompt_ranges
             .push((start, start + block.prompt_lines_count));
-        layout.push(block);
+        layout.push(Some(t_idx), block);
     }
     if let Some(error) = open_error {
         let bold = Style::default().fg(t.red).add_modifier(Modifier::BOLD);
@@ -533,7 +542,7 @@ pub fn build_timeline_lines(
     let mut lines = Vec::new();
     let mut hit_rows = Vec::new();
     let mut anchors = Vec::new();
-    for Segment { start, block } in &layout.segments {
+    for Segment { start, block, .. } in &layout.segments {
         lines.extend(block.lines.iter().cloned());
         for (row, cols, hit) in &block.hit_rows {
             hit_rows.push((start + row, *cols, hit.clone()));
@@ -3825,13 +3834,69 @@ pub fn render_timeline(
 
     app.timeline_total_lines = total_usize;
     let max_scroll = app.max_timeline_scroll();
+    let find_query = (app.overlay == Overlay::Find)
+        .then(|| app.overlay_query.trim().to_lowercase())
+        .filter(|q| !q.is_empty());
+
+    // When timeline Find is open, locate all rendered matches for minimap markers and resolve the
+    // exact active match occurrence so we can highlight it distinctly and scroll right to it.
+    let mut find_match_rows: Vec<usize> = Vec::new();
+    let mut active_find_match: Option<(usize, usize, usize)> = None;
+    if let Some(ref q) = find_query {
+        let active_turn = app.find_matches.get(app.find_idx).map(|&(idx, _)| idx);
+        let target_occ_in_turn = active_turn.map(|t_idx| {
+            app.find_matches[..app.find_idx.min(app.find_matches.len())]
+                .iter()
+                .filter(|&&(idx, _)| idx == t_idx)
+                .count()
+        });
+        let mut seen_in_active_turn = 0usize;
+        let mut last_in_active_turn: Option<(usize, usize, usize)> = None;
+        for seg in &segments {
+            let is_active_turn = active_turn.is_some() && seg.turn_idx == active_turn;
+            for (rel_idx, line) in seg.block.lines.iter().enumerate() {
+                let plain = line_plain_text(line);
+                let ranges = find_query_col_ranges(&plain, q);
+                if ranges.is_empty() {
+                    continue;
+                }
+                let doc_row = seg.start + rel_idx;
+                find_match_rows.push(doc_row);
+                if is_active_turn {
+                    for (sc, ec) in ranges {
+                        if Some(seen_in_active_turn) == target_occ_in_turn {
+                            active_find_match = Some((doc_row, sc, ec));
+                        }
+                        last_in_active_turn = Some((doc_row, sc, ec));
+                        seen_in_active_turn += 1;
+                    }
+                }
+            }
+        }
+        if active_find_match.is_none() {
+            active_find_match = last_in_active_turn;
+        }
+    }
+
     let from_bottom = max_scroll.saturating_sub(app.scroll_offset);
-    let vp_start = match app.follow_tail {
+    let mut vp_start = match app.follow_tail {
         true => max_scroll,
         false => anchored_start(app, &prompt_indices, content_width)
             .unwrap_or(from_bottom)
             .min(max_scroll),
     };
+    if app.find_scroll_pending {
+        app.find_scroll_pending = false;
+        if let Some((active_row, _, _)) = active_find_match {
+            let vp_h = height as usize;
+            let comfort_top = vp_start.saturating_add(1);
+            let comfort_bot = vp_start.saturating_add(vp_h.saturating_sub(2));
+            if active_row < comfort_top || active_row >= comfort_bot || app.follow_tail {
+                vp_start = active_row.saturating_sub(vp_h / 3).min(max_scroll);
+                app.follow_tail = false;
+            }
+        }
+    }
     app.scroll_offset = max_scroll - vp_start;
     app.timeline_top = anchor_at(app, &prompt_indices, vp_start, content_width);
     let vp_end = (vp_start + height as usize).min(total_usize);
@@ -3839,6 +3904,8 @@ pub fn render_timeline(
     let sel_style = Style::default()
         .bg(app.theme.accent)
         .fg(app.theme.accent_fg);
+    let find_match_style = app.theme.find_match_style();
+    let find_active_style = app.theme.find_active_style();
 
     // Slice ONLY the visible viewport lines for Ratatui — O(viewport height), never O(total lines).
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(vp_end.saturating_sub(vp_start));
@@ -3875,6 +3942,24 @@ pub fn render_timeline(
         for (rel_idx, line) in seg.block.lines[lo..hi].iter().enumerate() {
             let doc_row = seg_start + lo + rel_idx;
             let mut owned = line.clone();
+            if let Some(ref q) = find_query {
+                let plain = line_plain_text(&owned);
+                let ranges = find_query_col_ranges(&plain, q);
+                if !ranges.is_empty() {
+                    let styled: Vec<(usize, usize, Style)> = ranges
+                        .into_iter()
+                        .map(|(sc, ec)| {
+                            let st = if active_find_match == Some((doc_row, sc, ec)) {
+                                find_active_style
+                            } else {
+                                find_match_style
+                            };
+                            (sc, ec, st)
+                        })
+                        .collect();
+                    owned = Line::from(apply_col_highlights_to_spans(owned.spans, &styled));
+                }
+            }
             if let Some(((r0, c0), (r1, c1))) = sel_range {
                 if doc_row >= r0 && doc_row <= r1 {
                     let sc = if doc_row == r0 { c0 } else { 0 };
@@ -3925,7 +4010,7 @@ pub fn render_timeline(
                     height: 1,
                 };
                 frame.render_widget(Clear, top_rect);
-                let line = build_sticky_prompt_line(
+                let mut line = build_sticky_prompt_line(
                     hidden + turn_idx,
                     total_turns,
                     turn,
@@ -3933,6 +4018,17 @@ pub fn render_timeline(
                     content_width,
                     &app.theme,
                 );
+                if let Some(ref q) = find_query {
+                    let plain = line_plain_text(&line);
+                    let ranges = find_query_col_ranges(&plain, q);
+                    if !ranges.is_empty() {
+                        let styled: Vec<(usize, usize, Style)> = ranges
+                            .into_iter()
+                            .map(|(sc, ec)| (sc, ec, find_match_style))
+                            .collect();
+                        line = Line::from(apply_col_highlights_to_spans(line.spans, &styled));
+                    }
+                }
                 frame.render_widget(
                     Paragraph::new(line).style(Style::default().bg(app.theme.surface)),
                     top_rect,
@@ -3952,7 +4048,7 @@ pub fn render_timeline(
                     height: 1,
                 };
                 frame.render_widget(Clear, bot_rect);
-                let line = build_sticky_prompt_line(
+                let mut line = build_sticky_prompt_line(
                     hidden + turn_idx,
                     total_turns,
                     turn,
@@ -3960,6 +4056,17 @@ pub fn render_timeline(
                     content_width,
                     &app.theme,
                 );
+                if let Some(ref q) = find_query {
+                    let plain = line_plain_text(&line);
+                    let ranges = find_query_col_ranges(&plain, q);
+                    if !ranges.is_empty() {
+                        let styled: Vec<(usize, usize, Style)> = ranges
+                            .into_iter()
+                            .map(|(sc, ec)| (sc, ec, find_match_style))
+                            .collect();
+                        line = Line::from(apply_col_highlights_to_spans(line.spans, &styled));
+                    }
+                }
                 frame.render_widget(
                     Paragraph::new(line).style(Style::default().bg(app.theme.surface)),
                     bot_rect,
@@ -4008,20 +4115,32 @@ pub fn render_timeline(
     if area.width >= 4 {
         let rail_x = area.x + area.width - 1;
         let denom = total_usize.max(1) as f32;
+        let active_match_row = active_find_match.map(|(r, _, _)| r);
+        let match_marker_fg = app.theme.find_match_bg();
         for row in 0..height {
             let line_start = (row as f32 / height.max(1) as f32) * denom;
             let line_end = ((row + 1) as f32 / height.max(1) as f32) * denom;
+            let has_active_match =
+                active_match_row.is_some_and(|r| (r as f32) >= line_start && (r as f32) < line_end);
+            let has_match = !find_match_rows.is_empty()
+                && find_match_rows
+                    .iter()
+                    .any(|&idx| (idx as f32) >= line_start && (idx as f32) < line_end);
             let has_prompt = prompt_indices
                 .iter()
                 .any(|&idx| (idx as f32) >= line_start && (idx as f32) < line_end);
             let in_viewport =
                 line_end >= vp_start as f32 && line_start <= (vp_start + height as usize) as f32;
-            let (ch, fg) = if has_prompt {
-                ("●", app.theme.accent)
+            let (ch, fg, bold) = if has_active_match {
+                ("◆", app.theme.orange, true)
+            } else if has_match {
+                ("▪", match_marker_fg, true)
+            } else if has_prompt {
+                ("●", app.theme.accent, false)
             } else if in_viewport {
-                ("┃", app.theme.border)
+                ("┃", app.theme.border, false)
             } else {
-                ("│", app.theme.empty_bar)
+                ("│", app.theme.empty_bar, false)
             };
             let cell_area = Rect {
                 x: rail_x,
@@ -4029,10 +4148,12 @@ pub fn render_timeline(
                 width: 1,
                 height: 1,
             };
-            frame.render_widget(
-                Paragraph::new(Span::styled(ch, Style::default().fg(fg))),
-                cell_area,
-            );
+            let style = if bold {
+                Style::default().fg(fg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(fg)
+            };
+            frame.render_widget(Paragraph::new(Span::styled(ch, style)), cell_area);
         }
     }
 

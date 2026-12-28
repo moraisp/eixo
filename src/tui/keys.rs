@@ -376,7 +376,7 @@ impl Ui {
             Action::OpenHarness => {
                 open_harness_switcher(app, client, tx);
             }
-            Action::OpenModel => open_model_picker(app),
+            Action::OpenModel => open_model_or_team_picker(app, client, tx),
             Action::OpenHelp => {
                 app.overlay = Overlay::Help;
                 app.overlay_query.clear();

@@ -137,6 +137,13 @@ pub(super) const BUILTIN_SLASH_SPECS: &[BuiltinSlashSpec] = &[
         immediate: false,
     },
     BuiltinSlashSpec {
+        name: "rollback",
+        aliases: &[],
+        description: "Roll back last N turns and workspace files (2-step confirm)",
+        tier: 1,
+        immediate: false,
+    },
+    BuiltinSlashSpec {
         name: "continue",
         aliases: &["retry"],
         description: "Continue interrupted or failed turn in-place",
@@ -603,7 +610,7 @@ pub(super) fn try_handle_local_slash(
         }
         "/model" => {
             if arg.is_empty() {
-                open_model_picker(app);
+                open_model_or_team_picker(app, client, tx);
             } else {
                 let (model, effort) = crate::team::tools::split_effort(arg);
                 send_model_select(
@@ -623,6 +630,7 @@ pub(super) fn try_handle_local_slash(
         "/copy" => handle_copy_command(arg, app, proto),
         "/export" => handle_export_command(arg, app),
         "/rewind" | "/undo" => trigger_rewind(app, arg, client, tx),
+        "/rollback" => trigger_rollback_command(app, arg),
         "/resume" => {
             if arg.is_empty() {
                 open_resume_overlay(app);
@@ -819,7 +827,7 @@ pub(super) fn execute_help_item(
 ) {
     match id {
         "harness" => open_harness_switcher(app, client, tx),
-        "model" => open_model_picker(app),
+        "model" => open_model_or_team_picker(app, client, tx),
         "effort" => cycle_effort(app, client, tx),
         "fast" => cycle_speed(app, client, tx),
         "mode" => open_mode_picker(app),
@@ -870,6 +878,7 @@ pub(super) fn execute_help_item(
         "copy-reply" => handle_copy_command("", app, proto),
         "export" => handle_export_command("", app),
         "rewind" => trigger_rewind(app, "", client, tx),
+        "rollback" => trigger_rollback_command(app, ""),
         "mcp" => request_mcp(app, client, tx),
         "skills" => request_skills(app, client, tx),
         "rules" => request_rules(app, client, tx),

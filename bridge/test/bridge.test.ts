@@ -1,6 +1,8 @@
 // Turn lifecycle of the bridge against a fake harness: starting, stopping, losing and rewinding turns.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import test, { type TestContext } from "node:test";
 
@@ -1011,6 +1013,65 @@ test("Pi prepared fallback keeps its copy installed without discarding or forcin
   assert.deepEqual(harness.prompts, ["u1", "u2"], "bridge must not force a blocking /compact on Pi");
 });
 
+test("Pi honors an explicit user auto-compaction threshold by compacting between turns", async (t) => {
+  const harness = new FakeHarness("pi");
+  harness.canCompact = true;
+  harness.prepare = async () => COPY;
+  harness.noApply = true;
+  harness.compactionPoint = 367_000;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const created = await fx.bridge.createSession({
+    driver: "pi",
+    cwd: "/tmp",
+    headless: true,
+    backgroundCompactionEnabled: true,
+  });
+  await fx.bridge.setCompactionConfig({ sessionId: created.sessionId, autoCompactTokens: 20_000 });
+  await fx.turn(harness, created.sessionId, "u1", { usage: usage(25_000) });
+  await until("Pi compacts at explicit threshold", () => harness.prompts.includes("/compact"));
+  assert.deepEqual(harness.prompts, ["u1", "/compact"]);
+});
+
+test("OpenCode 2 leaves Auto native but honors an explicit user compaction threshold", async (t) => {
+  const harness = new FakeHarness("opencode");
+  harness.canCompact = true;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const created = await fx.bridge.createSession({
+    driver: "opencode",
+    cwd: "/tmp",
+    headless: true,
+    backgroundCompactionEnabled: true,
+  });
+  assert.equal(created.compactionMode, "native_background");
+  await fx.turn(harness, created.sessionId, "u1", { usage: usage(100_000) });
+  await settle();
+  assert.deepEqual(harness.prompts, ["u1"], "default Auto leaves OpenCode 2 native background compaction alone");
+  await fx.bridge.setCompactionConfig({ sessionId: created.sessionId, autoCompactTokens: 20_000 });
+  await fx.turn(harness, created.sessionId, "u2", { usage: usage(25_000) });
+  await until("OpenCode 2 compacts at explicit threshold", () => harness.prompts.includes("/compact"));
+  assert.deepEqual(harness.prompts, ["u1", "u2", "/compact"]);
+  await harness.runtime.finish("completed", { tokenUsage: usage(25_000) });
+  await until("completed OpenCode 2 compact turn reports compaction", () => compactions(fx) === 1);
+  assert.equal(shownSize(fx), null, "pre-compaction input size is cleared until next turn");
+});
+
+test("reopening the same sessionId uses a fresh runNonce so prompt IDs never collide", async (t) => {
+  const harness = new FakeHarness("opencode");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  await fx.bridge.createSession({ sessionId: "same-sid", driver: "opencode", cwd: "/tmp", headless: true });
+  await fx.turn(harness, "same-sid", "first");
+  const firstRunId = fx.of("turn.started").at(-1)?.runId;
+  await fx.bridge.closeSession("same-sid");
+  await fx.bridge.createSession({ sessionId: "same-sid", driver: "opencode", cwd: "/tmp", headless: true });
+  await fx.turn(harness, "same-sid", "second");
+  const secondRunId = fx.of("turn.started").at(-1)?.runId;
+  assert.ok(firstRunId && secondRunId);
+  assert.notEqual(firstRunId, secondRunId, "reopened session must not reuse the earlier runId/attemptId");
+});
+
 test("native_auto_only harness with default Auto threshold leaves native auto-compaction untouched", async (t) => {
   const harness = new FakeHarness("cursor");
   harness.canCompact = true;
@@ -1151,4 +1212,174 @@ test("ItemDetails.clear() resets internal character accounting", () => {
   cache.set("b", { id: "b", text: "small" } as any);
   cache.set("c", { id: "c", text: "small2" } as any);
   assert.equal(cache.size, 2, "items must not be prematurely evicted after clear()");
+});
+
+function initTempGitRepo(t: TestContext): string {
+  const repo = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-bridge-rb-"));
+  t.after(() => NodeFS.rmSync(repo, { recursive: true, force: true }));
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  execFileSync("git", ["init", "-q"], { cwd: repo, env });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, env });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, env });
+  NodeFS.writeFileSync(NodePath.join(repo, "app.txt"), "base\n");
+  execFileSync("git", ["add", "."], { cwd: repo, env });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, env });
+  return repo;
+}
+
+test("session.rewind without rollbackFiles preserves files; rollbackFiles: true restores workspace and conversation", async (t) => {
+  const repo = initTempGitRepo(t);
+  // Pre-turn uncommitted edit
+  NodeFS.writeFileSync(NodePath.join(repo, "app.txt"), "uncommitted-before-t1\n");
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, { cwd: repo });
+
+  // Turn 1 modifies app.txt and creates t1.txt
+  await bridge.startTurn({ sessionId, text: "turn 1", uiTurn: 1 });
+  NodeFS.writeFileSync(NodePath.join(repo, "app.txt"), "after-t1\n");
+  NodeFS.writeFileSync(NodePath.join(repo, "t1.txt"), "from-t1\n");
+  await harness.runtime.finish("completed");
+  await until("t1 done", () => fx.of("turn.completed").length === 1);
+
+  // Turn 2 modifies app.txt and creates t2.txt
+  await bridge.startTurn({ sessionId, text: "turn 2", uiTurn: 2 });
+  NodeFS.writeFileSync(NodePath.join(repo, "app.txt"), "after-t2\n");
+  NodeFS.writeFileSync(NodePath.join(repo, "t2.txt"), "from-t2\n");
+  await harness.runtime.finish("completed");
+  await until("t2 done", () => fx.of("turn.completed").length === 2);
+
+  // Conversation-only rewind (default) leaves files completely untouched
+  const convOnly = await bridge.rewindSession({ sessionId, turns: 1, totalVisibleTurns: 2 });
+  assert.equal(convOnly.ok, true);
+  assert.equal(convOnly.message, undefined);
+  assert.equal(NodeFS.readFileSync(NodePath.join(repo, "app.txt"), "utf8"), "after-t2\n");
+  assert.equal(NodeFS.existsSync(NodePath.join(repo, "t2.txt")), true);
+
+  // Now rollbackFiles: true to before turn 1 restores uncommitted pre-turn app.txt and removes t1.txt + t2.txt
+  const full = await bridge.rewindSession({
+    sessionId,
+    turns: 1,
+    totalVisibleTurns: 1,
+    rollbackFiles: true,
+    includeOutsideRepo: false,
+  });
+  assert.equal(full.ok, true);
+  assert.equal(full.remainingTurns, 0);
+  assert.match(full.message ?? "", /Rolled back 3 files/i);
+  assert.equal(NodeFS.readFileSync(NodePath.join(repo, "app.txt"), "utf8"), "uncommitted-before-t1\n");
+  assert.equal(NodeFS.existsSync(NodePath.join(repo, "t1.txt")), false);
+  assert.equal(NodeFS.existsSync(NodePath.join(repo, "t2.txt")), false);
+});
+
+test("session.rewind with rollbackFiles: true fails preflight without mutating conversation when snapshot is missing", async (t) => {
+  const repo = initTempGitRepo(t);
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, {
+    cwd: repo,
+    nativeThreadId: "from-disk",
+  });
+  // Daemon only observed turn 3, not turn 1 or 2
+  await fx.turn(harness, sessionId, "u3", { uiTurn: 3 });
+  NodeFS.writeFileSync(NodePath.join(repo, "app.txt"), "edited-in-t3\n");
+
+  const res = await bridge.rewindSession({
+    sessionId,
+    turns: 2,
+    totalVisibleTurns: 3,
+    rollbackFiles: true,
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.message ?? "", /no pre-turn snapshot/i);
+  assert.equal(harness.rollbacks.length, 0, "conversation must not be rewound on preflight failure");
+  assert.equal(harness.closed, 0, "harness must not be reseeded on preflight failure");
+  assert.equal(NodeFS.readFileSync(NodePath.join(repo, "app.txt"), "utf8"), "edited-in-t3\n");
+});
+
+test("session.rewind with rollbackFiles: true refuses while a turn is active", async (t) => {
+  const repo = initTempGitRepo(t);
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, { cwd: repo });
+  await bridge.startTurn({ sessionId, text: "busy", uiTurn: 1 });
+  NodeFS.writeFileSync(NodePath.join(repo, "app.txt"), "mid-turn\n");
+
+  const res = await bridge.rewindSession({
+    sessionId,
+    turns: 1,
+    totalVisibleTurns: 1,
+    rollbackFiles: true,
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.message ?? "", /active turn/i);
+  assert.equal(NodeFS.readFileSync(NodePath.join(repo, "app.txt"), "utf8"), "mid-turn\n");
+
+  await harness.runtime.finish("completed");
+  await until("busy turn done", () => fx.of("turn.completed").length === 1);
+});
+
+test("session.rewind with rollbackFiles: true respects includeOutsideRepo for observed file_change items", async (t) => {
+  const repo = initTempGitRepo(t);
+  const outsideDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-bridge-out-"));
+  t.after(() => NodeFS.rmSync(outsideDir, { recursive: true, force: true }));
+  const outsideFile = NodePath.join(outsideDir, "ext.txt");
+  NodeFS.writeFileSync(outsideFile, "outside-before\n");
+
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, { cwd: repo });
+
+  // Turn 1 edits outsideFile and emits a file_change item with oldStr/newStr
+  await bridge.startTurn({ sessionId, text: "edit outside", uiTurn: 1 });
+  const threadId = harness.runtime.active!.input.threadId;
+  NodeFS.writeFileSync(outsideFile, "outside-after\n");
+  await harness.runtime.emit({
+    type: "turn_item.updated",
+    threadId,
+    turnItem: {
+      id: "fc-out-1",
+      threadId,
+      type: "file_change",
+      status: "completed",
+      fileName: outsideFile,
+      oldStr: "outside-before",
+      newStr: "outside-after",
+    },
+  });
+  await harness.runtime.finish("completed");
+  await until("out turn done", () => fx.of("turn.completed").length === 1);
+
+  const res = await bridge.rewindSession({
+    sessionId,
+    turns: 1,
+    totalVisibleTurns: 1,
+    rollbackFiles: true,
+    includeOutsideRepo: true,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.filesOk, true);
+  assert.equal(NodeFS.readFileSync(outsideFile, "utf8"), "outside-before\n");
+  assert.match(res.message ?? "", /outside repo/i);
+});
+
+test("session.rewind with rollbackFiles: true surfaces partial file errors with ok: true, filesOk: false, and Warning prefix", async (t) => {
+  const repo = initTempGitRepo(t);
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, { cwd: repo });
+
+  await bridge.startTurn({ sessionId, text: "replace file with dir", uiTurn: 1 });
+  NodeFS.unlinkSync(NodePath.join(repo, "app.txt"));
+  NodeFS.mkdirSync(NodePath.join(repo, "app.txt"));
+  NodeFS.writeFileSync(NodePath.join(repo, "app.txt", "nested.txt"), "keep\n");
+  await harness.runtime.finish("completed");
+  await until("turn done", () => fx.of("turn.completed").length === 1);
+
+  const res = await bridge.rewindSession({
+    sessionId,
+    turns: 1,
+    totalVisibleTurns: 1,
+    rollbackFiles: true,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.filesOk, false);
+  assert.match(res.message ?? "", /^Warning: conversation rewound, but 1 file failed to roll back/i);
+  assert.equal(NodeFS.readFileSync(NodePath.join(repo, "app.txt", "nested.txt"), "utf8"), "keep\n");
 });

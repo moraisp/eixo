@@ -15,7 +15,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::ui::kitty_media::{harness_icon_png, inline_icon_cols};
 use crate::ui::layout::harness_icon;
-use crate::ui::text::{end_that_fits, truncate_display};
+use crate::ui::text::{
+    apply_col_highlights_to_spans, end_that_fits, find_query_col_ranges, truncate_display,
+};
 use crate::ui::theme::Theme;
 use crate::ui::timeline::{VisibleMediaKind, VisibleMediaSlot};
 
@@ -410,6 +412,33 @@ pub fn render_padded_row(frame: &mut Frame, area: Rect, mut spans: Vec<Span<'sta
         Paragraph::new(Line::from(spans)),
         Rect { height: 1, ..area },
     );
+}
+
+/// Highlights every case-insensitive occurrence of `query` in `spans`, skipping the first
+/// `skip_spans` chrome spans (such as the left rail or harness icon).
+pub fn highlight_modal_spans(
+    spans: Vec<Span<'static>>,
+    skip_spans: usize,
+    query: &str,
+    t: &Theme,
+) -> Vec<Span<'static>> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || spans.len() <= skip_spans {
+        return spans;
+    }
+    let mut head = spans;
+    let tail = head.split_off(skip_spans);
+    let plain: String = tail.iter().map(|s| s.content.as_ref()).collect();
+    let ranges = find_query_col_ranges(&plain, &q);
+    if ranges.is_empty() {
+        head.extend(tail);
+        return head;
+    }
+    let style = t.modal_search_match_style();
+    let styled: Vec<(usize, usize, Style)> =
+        ranges.into_iter().map(|(s, e)| (s, e, style)).collect();
+    head.extend(apply_col_highlights_to_spans(tail, &styled));
+    head
 }
 
 /// Controls how a harness icon is placed inside a modal row/card.

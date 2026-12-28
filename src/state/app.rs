@@ -1399,6 +1399,29 @@ impl MessageActionTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackConfirmStep {
+    /// Step 1: review turns & scope, with per-operation outside-repo toggle (default off).
+    Review,
+    /// Step 2: explicit destructive confirmation warning uncommitted changes will be lost.
+    ConfirmDestructive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackConfirmState {
+    pub session_id: String,
+    pub total_turns: usize,
+    pub turns_to_drop: usize,
+    pub restore_prompt: bool,
+    /// ID of the first turn that will be dropped, to reject stale confirmations.
+    pub first_dropped_turn_id: Option<String>,
+    pub target_label: String,
+    pub target_preview: String,
+    /// Per-operation toggle: include recoverable changes outside repository (default false).
+    pub include_outside_repo: bool,
+    pub step: RollbackConfirmStep,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackgroundCompactionState {
@@ -1632,6 +1655,7 @@ pub enum Overlay {
     Settings,
     Help,
     MessageActions,
+    RollbackConfirm,
     Mode,
     /// The card of a plugin, which is in `AppState::plugins`.
     Plugin,
@@ -1891,6 +1915,7 @@ pub struct AppState {
     pub bg_terminal_viewport_height: u16,
     pub subagents: Vec<SubagentState>,
     pub active_subagent_hooks: HashSet<String>,
+    pub open_subagent_panes: HashSet<String>,
     pub active_bg_hooks: HashSet<String>,
     pub hook_runner: HookRunner,
     pub pending_requests: Vec<PendingRequest>,
@@ -1984,6 +2009,7 @@ pub struct AppState {
     pub skills_confirm: Option<SkillConfirmState>,
     pub skills_busy: Option<String>,
     pub message_action_target: Option<MessageActionTarget>,
+    pub rollback_confirm: Option<RollbackConfirmState>,
     pub resume_cache: Vec<crate::state::history::SessionIndexEntry>,
     pub harness_carry_context: bool,
     pub picker_effort: Option<String>,
@@ -1995,6 +2021,7 @@ pub struct AppState {
     pub harness_models_loading: HashSet<String>,
     pub find_matches: Vec<(usize, String)>, // (turn_idx, snippet)
     pub find_idx: usize,
+    pub find_scroll_pending: bool,
     pub doc_title: String,
     pub doc_path: Option<String>,
     pub doc_content: String,
@@ -2025,6 +2052,15 @@ pub fn is_orchestrator_slug(slug: &str) -> bool {
     slug.to_ascii_lowercase().contains("orchestrator")
 }
 
+/// Whether a model slug or display name is a synthetic placeholder rather than a real model.
+pub fn is_placeholder_model(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("[default]")
+        || trimmed.eq_ignore_ascii_case("default model")
+}
+
 /// The models of one harness.
 #[derive(Clone, Copy)]
 pub struct ModelCatalog<'a> {
@@ -2036,6 +2072,14 @@ pub struct ModelCatalog<'a> {
 }
 
 impl<'a> ModelCatalog<'a> {
+    /// The harness's default concrete model (marked `is_default`, or first non-placeholder model).
+    pub fn default_model(&self) -> Option<&'a ModelInfo> {
+        self.models
+            .iter()
+            .find(|m| m.is_default && !is_placeholder_model(&m.slug))
+            .or_else(|| self.models.iter().find(|m| !is_placeholder_model(&m.slug)))
+    }
+
     pub fn has_orchestrator_models(&self) -> bool {
         self.driver == "antigravity" && self.models.iter().any(|m| is_orchestrator_slug(&m.slug))
     }
@@ -2582,7 +2626,7 @@ impl AppState {
             driver,
             osc_app,
             display_name: "Connecting...".into(),
-            model: "default".into(),
+            model: String::new(),
             model_name: None,
             effort: None,
             speed: None,
@@ -2639,6 +2683,7 @@ impl AppState {
             bg_terminal_viewport_height: 0,
             subagents: Vec::new(),
             active_subagent_hooks: HashSet::new(),
+            open_subagent_panes: HashSet::new(),
             active_bg_hooks: HashSet::new(),
             hook_runner: HookRunner::new(),
             pending_requests: Vec::new(),
@@ -2720,6 +2765,7 @@ impl AppState {
             skills_confirm: None,
             skills_busy: None,
             message_action_target: None,
+            rollback_confirm: None,
             resume_cache: Vec::new(),
             harness_carry_context: true,
             picker_effort: None,
@@ -2730,6 +2776,7 @@ impl AppState {
             harness_models_loading: HashSet::new(),
             find_matches: Vec::new(),
             find_idx: 0,
+            find_scroll_pending: false,
             doc_title: String::new(),
             doc_path: None,
             doc_content: String::new(),
@@ -2969,12 +3016,14 @@ impl AppState {
         self.overlay_query.clear();
         self.picker = PickerDraft::default();
         self.message_action_target = None;
+        self.rollback_confirm = None;
         self.settings_capturing_shortcut = None;
         self.settings_editing_text = None;
         self.settings_edit = SettingsEdit::default();
         self.skills_filter_mode = false;
         self.rules_filter_mode = false;
         self.skills_confirm = None;
+        self.find_scroll_pending = false;
     }
 
     pub fn begin_session_request(&mut self) -> SessionRequest {
@@ -3814,18 +3863,81 @@ impl AppState {
         })
     }
 
-    /// The model the session uses now.
+    /// The concrete model slug in use, resolving placeholders from saved defaults or catalog.
+    /// Returns an empty string when no concrete model is known yet (never `"default"`).
+    pub fn effective_model_slug(&self) -> String {
+        if !is_placeholder_model(&self.model) {
+            return self.model.clone();
+        }
+        if let Some(saved) = self
+            .settings
+            .default_model_for(&self.driver, self.acp_agent_id.as_deref())
+            .filter(|d| !is_placeholder_model(&d.model))
+        {
+            return saved.model.clone();
+        }
+        self.catalog()
+            .default_model()
+            .or_else(|| {
+                self.catalog_for(&self.driver)
+                    .and_then(|c| c.default_model())
+            })
+            .map(|m| m.slug.clone())
+            .unwrap_or_default()
+    }
+
+    /// The concrete display name of the model in use (never `"[Default]"` or `"default"`).
+    /// Returns an empty string when no concrete model is known yet.
+    pub fn effective_model_name(&self) -> String {
+        if self.is_orchestrator() {
+            let (planner, _, executor, _) = self.resolved_orchestrator_config(&self.orchestrator);
+            return format!(
+                "Orchestrator ({}/{})",
+                self.short_role_model_name(&planner),
+                self.short_role_model_name(&executor)
+            );
+        }
+        if let Some(name) = self
+            .model_name
+            .as_deref()
+            .filter(|n| !is_placeholder_model(n))
+        {
+            return name.to_string();
+        }
+        let slug = self.effective_model_slug();
+        if slug.is_empty() {
+            String::new()
+        } else {
+            self.model_display_name(&slug)
+        }
+    }
+
+    /// The model the session uses now, resolving placeholder values to the underlying model.
     pub fn session_model(&self) -> HarnessDefaultModel {
+        let model = self.effective_model_slug();
+        let saved = if is_placeholder_model(&self.model) && !model.is_empty() {
+            self.settings
+                .default_model_for(&self.driver, self.acp_agent_id.as_deref())
+                .filter(|d| d.model.eq_ignore_ascii_case(&model))
+        } else {
+            None
+        };
         HarnessDefaultModel {
-            model: self.model.clone(),
-            effort: self.effort.clone(),
-            speed: self.speed.clone(),
+            model,
+            effort: self
+                .effort
+                .clone()
+                .or_else(|| saved.and_then(|d| d.effort.clone())),
+            speed: self
+                .speed
+                .clone()
+                .or_else(|| saved.and_then(|d| d.speed.clone())),
             orchestrator: Some(self.orchestrator.clone()),
         }
     }
 
-    /// The model the session has once the picker closes. Its name is empty if only the harness
-    /// knows its default.
+    /// The model the session has once the picker closes, resolving to the underlying concrete
+    /// model from saved harness defaults or the catalog when no explicit model is set.
     pub fn picker_model(&self) -> HarnessDefaultModel {
         if let Some(chosen) = &self.picker.model {
             return chosen.clone();
@@ -3833,11 +3945,14 @@ impl AppState {
         if !self.picker_switches() {
             return self.session_model();
         }
-        if let Some(saved) = self.settings.default_model_for(self.picker_driver(), None) {
+        if let Some(saved) = self
+            .settings
+            .default_model_for(self.picker_driver(), None)
+            .filter(|d| !is_placeholder_model(&d.model))
+        {
             return saved.clone();
         }
-        let models = self.picker_catalog().models;
-        let default = models.iter().find(|m| m.is_default);
+        let default = self.picker_catalog().default_model();
         HarnessDefaultModel {
             model: default.map(|m| m.slug.clone()).unwrap_or_default(),
             ..Default::default()
@@ -3851,67 +3966,125 @@ impl AppState {
     }
 
     pub fn update_find_matches(&mut self) {
+        const MAX_FIND_MATCHES: usize = 2000;
         self.find_matches.clear();
         self.find_idx = 0;
         let q = self.overlay_query.trim().to_lowercase();
         if q.is_empty() {
             return;
         }
-        let make_snippet = |text: &str, needle: &str| -> Option<String> {
-            let lower = text.to_lowercase();
-            let byte_pos = lower.find(needle)?;
-            let char_pos = lower[..byte_pos].chars().count();
-            let start = char_pos.saturating_sub(20);
-            Some(text.chars().skip(start).take(60).collect())
-        };
+        let mut matches: Vec<(usize, String)> = Vec::new();
+        let push_all =
+            |matches: &mut Vec<(usize, String)>, idx: usize, prefix: &str, text: &str| {
+                if matches.len() >= MAX_FIND_MATCHES || text.is_empty() {
+                    return;
+                }
+                let lower = text.to_lowercase();
+                let mut offset = 0usize;
+                while let Some(rel) = lower[offset..].find(&q) {
+                    let byte_pos = offset + rel;
+                    let char_pos = lower[..byte_pos].chars().count();
+                    let start = char_pos.saturating_sub(20);
+                    let snip: String = text.chars().skip(start).take(60).collect();
+                    let entry = if prefix.is_empty() {
+                        snip
+                    } else {
+                        format!("{prefix}{snip}")
+                    };
+                    matches.push((idx, entry));
+                    if matches.len() >= MAX_FIND_MATCHES {
+                        return;
+                    }
+                    offset = byte_pos + q.len();
+                }
+            };
         for (idx, turn) in self.turns.iter().enumerate() {
-            if let Some(snip) = make_snippet(&turn.user_prompt, &q) {
-                self.find_matches.push((idx, snip));
+            if matches.len() >= MAX_FIND_MATCHES {
+                break;
             }
-            for (steer_text, _) in turn.steer_messages() {
-                if let Some(snip) = make_snippet(steer_text, &q) {
-                    self.find_matches.push((idx, format!("Steer: {snip}")));
-                    break;
-                }
-            }
-            let mut matched_thought = false;
-            for entry in &turn.work_timeline {
-                if let WorkTimelineEntry::Thought { text, .. } = entry {
-                    if let Some(snip) = make_snippet(text, &q) {
-                        self.find_matches.push((idx, format!("Thought: {snip}")));
-                        matched_thought = true;
+            push_all(&mut matches, idx, "", &turn.user_prompt);
+            push_all(&mut matches, idx, "Team: ", &turn.team_reports);
+            if !turn.work_timeline.is_empty() {
+                let mut seen_tools: HashSet<&str> = HashSet::new();
+                let mut seen_items: HashSet<&str> = HashSet::new();
+                for entry in &turn.work_timeline {
+                    match entry {
+                        WorkTimelineEntry::Steer { text, .. } => {
+                            push_all(&mut matches, idx, "Steer: ", text)
+                        }
+                        WorkTimelineEntry::Thought { text, .. } => {
+                            push_all(&mut matches, idx, "Thought: ", text)
+                        }
+                        WorkTimelineEntry::Tool { tool_id, .. } => {
+                            seen_tools.insert(tool_id.as_str());
+                            if let Some(tool) = turn.tools.iter().find(|t| t.id == *tool_id) {
+                                push_all(&mut matches, idx, "", &tool.label);
+                                if !tool.live_output.is_empty() {
+                                    push_all(&mut matches, idx, "", &tool.live_output);
+                                } else if let Some(ref diff) = tool.expanded_diff {
+                                    push_all(&mut matches, idx, "", diff);
+                                } else if let Some(ref out) = tool.expanded_output {
+                                    push_all(&mut matches, idx, "", out);
+                                } else if let Some(ref prev) = tool.detail_preview {
+                                    push_all(&mut matches, idx, "", prev);
+                                }
+                            }
+                        }
+                        WorkTimelineEntry::Assistant { item_id, .. } => {
+                            seen_items.insert(item_id.as_str());
+                            if let Some((_, text)) =
+                                turn.assistant_items.iter().find(|(id, _)| id == item_id)
+                            {
+                                push_all(&mut matches, idx, "", text);
+                            }
+                        }
+                    }
+                    if matches.len() >= MAX_FIND_MATCHES {
                         break;
                     }
                 }
-            }
-            if !matched_thought {
-                if let Some(snip) = make_snippet(&turn.reasoning, &q) {
-                    self.find_matches.push((idx, format!("Thought: {snip}")));
-                }
-            }
-            for (_, text) in &turn.assistant_items {
-                if let Some(snip) = make_snippet(text, &q) {
-                    self.find_matches.push((idx, snip));
-                    break;
-                }
-            }
-            for tool in &turn.tools {
-                if let Some(snip) = make_snippet(&tool.label, &q) {
-                    self.find_matches.push((idx, snip));
-                    break;
-                }
-                if let Some(ref out) = tool.expanded_output {
-                    if let Some(snip) = make_snippet(out, &q) {
-                        self.find_matches.push((idx, snip));
-                        break;
+                for tool in &turn.tools {
+                    if !seen_tools.contains(tool.id.as_str()) {
+                        push_all(&mut matches, idx, "", &tool.label);
+                        if !tool.live_output.is_empty() {
+                            push_all(&mut matches, idx, "", &tool.live_output);
+                        } else if let Some(ref diff) = tool.expanded_diff {
+                            push_all(&mut matches, idx, "", diff);
+                        } else if let Some(ref out) = tool.expanded_output {
+                            push_all(&mut matches, idx, "", out);
+                        } else if let Some(ref prev) = tool.detail_preview {
+                            push_all(&mut matches, idx, "", prev);
+                        }
                     }
                 }
-                if let Some(snip) = make_snippet(&tool.live_output, &q) {
-                    self.find_matches.push((idx, snip));
-                    break;
+                for (id, text) in &turn.assistant_items {
+                    if !seen_items.contains(id.as_str()) {
+                        push_all(&mut matches, idx, "", text);
+                    }
+                }
+            } else {
+                for (steer_text, _) in turn.steer_messages() {
+                    push_all(&mut matches, idx, "Steer: ", steer_text);
+                }
+                push_all(&mut matches, idx, "Thought: ", &turn.reasoning);
+                for tool in &turn.tools {
+                    push_all(&mut matches, idx, "", &tool.label);
+                    if !tool.live_output.is_empty() {
+                        push_all(&mut matches, idx, "", &tool.live_output);
+                    } else if let Some(ref diff) = tool.expanded_diff {
+                        push_all(&mut matches, idx, "", diff);
+                    } else if let Some(ref out) = tool.expanded_output {
+                        push_all(&mut matches, idx, "", out);
+                    } else if let Some(ref prev) = tool.detail_preview {
+                        push_all(&mut matches, idx, "", prev);
+                    }
+                }
+                for (_, text) in &turn.assistant_items {
+                    push_all(&mut matches, idx, "", text);
                 }
             }
         }
+        self.find_matches = matches;
     }
 
     /// How far the timeline can be scrolled up.

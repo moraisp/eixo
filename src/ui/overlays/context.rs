@@ -113,7 +113,15 @@ pub(super) fn render_context(frame: &mut Frame, full: Rect, app: &AppState) -> O
     };
 
     // Row 0: Model + Harness
-    let model_disp = truncate_display(&app.model, inner_w.saturating_sub(24).max(10));
+    let model_raw = app.effective_model_name();
+    let model_disp = truncate_display(
+        if model_raw.is_empty() {
+            "—"
+        } else {
+            &model_raw
+        },
+        inner_w.saturating_sub(24).max(10),
+    );
     render_row(
         frame,
         0,

@@ -60,7 +60,13 @@ export function harnessPolicy(driverKind: string, policy: ModePolicy, bypassAll 
       sandboxPolicy: { type: "dangerFullAccess" },
     };
   }
-  if (mode === "plan") return { interactionMode: "plan", runtimeMode: "approval-required" };
+  if (mode === "plan") {
+    // Pi's adapter rejects interactionMode: "plan"; run it supervised so eixo refuses edits and asks on commands.
+    return {
+      interactionMode: driverKind === "pi" ? "default" : "plan",
+      runtimeMode: "approval-required",
+    };
+  }
   if (mode !== "bypass") return { interactionMode: "default", runtimeMode: policy.runtimeMode };
   return {
     interactionMode: "default",

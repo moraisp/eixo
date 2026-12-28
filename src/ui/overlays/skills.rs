@@ -1390,6 +1390,7 @@ pub(super) fn render_skills(frame: &mut Frame, full: Rect, app: &AppState) -> Ov
                 };
                 spans.push(Span::styled(ver_cell, vs));
             }
+            let spans = highlight_modal_spans(spans, 1, &app.overlay_query, t);
             render_padded_row(
                 frame,
                 Rect {

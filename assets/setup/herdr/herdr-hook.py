@@ -5,7 +5,9 @@ Subcommands:
   subagent <started|open|ended>
       Spawns a readonly child terminal nested under HC_TERMINAL_ID and places
       it as a pane to the right of the parent (stacking additional subagents
-      downward on the right column). Kills & closes it on ended.
+      downward on the right column). Clicking/opening (`open`) toggles between
+      a side pane (`terminal.keep`) and the parked/hidden sub-agent under the
+      parent (`terminal.park`). Kills & closes it on ended.
 
   bg <started|open|ended>
       Spawns a readonly child terminal nested under HC_TERMINAL_ID WITHOUT a
@@ -174,6 +176,49 @@ def run_json(cmd: list[str], timeout: float = 5.0) -> tuple[int, Any, str]:
         except json.JSONDecodeError:
             data = None
     return proc.returncode, data, proc.stderr.strip()
+
+
+def recover_live_child(
+    parent_tid: str,
+    prefix: str,
+    seed: str,
+    expected_names: list[str],
+) -> tuple[str, str]:
+    """Recovers a live child terminal under `parent_tid` if the state file lost it."""
+    for name in expected_names:
+        if not name:
+            continue
+        code, data, _ = run_json([HC, "get", "--json", name])
+        if (
+            code == 0
+            and isinstance(data, dict)
+            and data.get("state") == "live"
+            and data.get("parent") == parent_tid
+            and isinstance(data.get("address"), str)
+            and data["address"].strip()
+        ):
+            return data["address"].strip(), str(data.get("name") or name)
+
+    digest = hashlib.sha1(seed.encode("utf-8", errors="replace")).hexdigest()[:6]
+    prefix_clean = re.sub(r"[^a-z0-9]+", "-", prefix.lower()).strip("-") or "eixo"
+    code, data, _ = run_json([HC, "ls", "--json"])
+    if code == 0 and isinstance(data, dict):
+        for term in data.get("terminals") or []:
+            if not isinstance(term, dict):
+                continue
+            if term.get("state") != "live" or term.get("parent") != parent_tid:
+                continue
+            tname = term.get("name")
+            addr = term.get("address")
+            if (
+                isinstance(tname, str)
+                and isinstance(addr, str)
+                and addr.strip()
+                and tname.startswith(f"{prefix_clean}-")
+                and tname.endswith(f"-{digest}")
+            ):
+                return addr.strip(), tname
+    return "", ""
 
 
 def is_live_hc(tid: str) -> bool:
@@ -444,6 +489,42 @@ def retry_herdr_do(args: list[str], retries: int = 10, delay: float = 0.08) -> b
     return False
 
 
+def wait_for_pane_parked(target_tid: str, timeout: float = 1.0) -> bool:
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    while True:
+        ls_data = herdr_app_ls()
+        _, _, pane_id = find_terminal_location(ls_data, target_tid)
+        if not pane_id:
+            log_debug(
+                f"wait_for_pane_parked tid={target_tid} parked after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return True
+        if time.monotonic() >= deadline:
+            log_debug(
+                f"wait_for_pane_parked tid={target_tid} TIMEOUT pane={pane_id} after {(time.monotonic()-t0)*1000:.0f}ms"
+            )
+            return False
+        time.sleep(0.04)
+
+
+def park_subagent_pane(
+    tid: str,
+    parent_pane: str | None,
+    parent_tab: str | None,
+) -> bool:
+    log_debug(f"park_subagent_pane tid={tid} parent_pane={parent_pane} parent_tab={parent_tab}")
+    if not retry_herdr_do(["terminal.park", "--terminal", tid], retries=3, delay=0.05):
+        return False
+    wait_for_pane_parked(tid, timeout=1.0)
+    if parent_pane:
+        status = herdr_app_status()
+        active_tab = status.get("tab") if status else None
+        if not parent_tab or not active_tab or active_tab == parent_tab:
+            retry_herdr_do(["pane.focus", "--pane", parent_pane], retries=3, delay=0.05)
+    return True
+
+
 def place_subagent_pane(
     state: dict[str, dict[str, Any]],
     parent_tid: str,
@@ -597,6 +678,7 @@ def handle_subagent(action: str) -> int:
         if action == "open":
             print("herdr-hook: HC_TERMINAL_ID is unset (not running inside herdr-core)", file=sys.stderr)
             return 1
+        print("closed")
         return 0
 
     item_id = os.environ.get("EIXO_SUBAGENT_ID", "").strip() or os.environ.get("EIXO_BG_TASK_ID", "").strip()
@@ -619,6 +701,24 @@ def handle_subagent(action: str) -> int:
     with state_lock() as state:
         existing = state.get(key)
         existing_tid = existing.get("tid", "") if isinstance(existing, dict) else ""
+        if not (existing_tid and is_live_hc(existing_tid)):
+            seed = f"{parent_tid}:{item_id}"
+            expected_names = [make_hc_name("sa", title, seed)]
+            if is_external and not is_viewer:
+                expected_names.insert(0, item_id.strip())
+            recovered_tid, recovered_name = recover_live_child(
+                parent_tid, "sa", seed, expected_names
+            )
+            if recovered_tid:
+                existing_tid = recovered_tid
+                state[key] = {
+                    "tid": recovered_tid,
+                    "parent": parent_tid,
+                    "mode": "subagent",
+                    "name": recovered_name,
+                    "log_file": log_file,
+                }
+                log_debug(f"subagent {action} recovered live tid={recovered_tid} name={recovered_name}")
 
         def spawn() -> str:
             if is_external and ext_command and not is_viewer:
@@ -654,14 +754,18 @@ def handle_subagent(action: str) -> int:
                 end_child(existing_tid, ls_before)
                 if parent_pane and parent_tab and active_tab == parent_tab:
                     retry_herdr_do(["pane.focus", "--pane", parent_pane], retries=3, delay=0.05)
+            print("closed")
             return 0
 
         if action == "started":
             if is_stale_start_seq(state, key, seq):
                 log_debug(f"subagent started skipped (stale seq={seq}) key={key}")
+                print("closed")
                 return 0
             if existing_tid and is_live_hc(existing_tid):
                 log_debug(f"subagent started skipped (already live) tid={existing_tid}")
+                pane_id = find_terminal_location(herdr_app_ls(), existing_tid)[2]
+                print("open" if pane_id else "closed")
                 return 0
             tid = spawn()
             status = herdr_app_status()
@@ -669,21 +773,39 @@ def handle_subagent(action: str) -> int:
             active_tab = status.get("tab") if status else None
             if active_tab and parent_tab and active_tab == parent_tab:
                 place_subagent_pane(state, parent_tid, tid, restore_focus=True)
+                pane_id = find_terminal_location(herdr_app_ls(), tid)[2]
+                print("open" if pane_id else "closed")
             else:
                 log_debug(
                     f"subagent started NOT placing pane because active_tab={active_tab} != parent_tab={parent_tab}"
                 )
+                print("closed")
             return 0
 
         if action == "open":
-            tid = existing_tid if existing_tid and is_live_hc(existing_tid) else spawn()
+            if existing_tid and is_live_hc(existing_tid):
+                ls_before = herdr_app_ls()
+                _, tid_tab, pane_id = find_terminal_location(ls_before, existing_tid)
+                if pane_id:
+                    _, parent_tab, parent_pane = find_terminal_location(ls_before, parent_tid)
+                    if not parent_tab or tid_tab == parent_tab:
+                        if park_subagent_pane(existing_tid, parent_pane, parent_tab):
+                            print("closed")
+                            return 0
+                        return 1
+                    if retry_herdr_do(["pane.focus", "--pane", pane_id], retries=3, delay=0.05):
+                        print("open")
+                        return 0
+                    return 1
+                tid = existing_tid
+            else:
+                tid = spawn()
+            place_subagent_pane(state, parent_tid, tid, restore_focus=False)
             pane_id = find_terminal_location(herdr_app_ls(), tid)[2]
-            if not pane_id:
-                place_subagent_pane(state, parent_tid, tid, restore_focus=False)
-                pane_id = find_terminal_location(herdr_app_ls(), tid)[2]
             if not pane_id:
                 failure = "Herdr did not open a pane for it"
             elif retry_herdr_do(["pane.focus", "--pane", pane_id], retries=3, delay=0.05):
+                print("open")
                 return 0
             else:
                 return 1
@@ -717,6 +839,22 @@ def handle_bg(action: str) -> int:
     with state_lock() as state:
         existing = state.get(key)
         existing_tid = existing.get("tid", "") if isinstance(existing, dict) else ""
+        if not (existing_tid and is_live_hc(existing_tid)):
+            seed = f"{parent_tid}:{task_id}"
+            expected_names = [make_hc_name("bg", label, seed)]
+            recovered_tid, recovered_name = recover_live_child(
+                parent_tid, "bg", seed, expected_names
+            )
+            if recovered_tid:
+                existing_tid = recovered_tid
+                state[key] = {
+                    "tid": recovered_tid,
+                    "parent": parent_tid,
+                    "mode": "bg",
+                    "name": recovered_name,
+                    "log_file": log_file,
+                }
+                log_debug(f"bg {action} recovered live tid={recovered_tid} name={recovered_name}")
 
         # Hidden until it is opened, so there is no `terminal.keep` or `terminal.peek` here.
         def spawn() -> str:

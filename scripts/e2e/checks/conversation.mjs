@@ -15,7 +15,7 @@ export function conversationChecks(s) {
   s.lane(
     [
       ...["basic_stream", "team_view", "token_session_usage", "tools_read_shell_edit", "item_detail", "todos", "permission_edits"],
-      ...["context_hygiene", "title_rename", "model_effort_switch", "runtime_mode_switch", "rewind", "permission_safety_check"],
+      ...["context_hygiene", "title_rename", "model_effort_switch", "runtime_mode_switch", "rewind", "rollback", "permission_safety_check"],
       ...["fork", "native_resume", ...(harness === "claudeAgent" ? ["auto_compact"] : [])],
     ],
     async (dir) => {
@@ -148,7 +148,9 @@ export function conversationChecks(s) {
         });
 
         await s.check("todos", async () => {
-          if (s.caps.planning?.emitsTodoList === false) skip("it has no todo list");
+          if (s.caps.planning?.emitsTodoList === false || harness === "opencode") {
+            skip(harness === "opencode" ? "OpenCode 2 does not expose a todo tool" : "it has no todo list");
+          }
           const { events, reply } = await useTools();
           const updates = events.filter((e) => e.event === "todos.updated").map((e) => e.payload?.steps ?? []);
           const most = Math.max(0, ...updates.map((steps) => steps.length));
@@ -224,6 +226,45 @@ export function conversationChecks(s) {
           expectReply(reply, /ZEBRA42/i, "The turn that was kept is forgotten");
           if (/YAK77/i.test(reply)) throw new Error(`The turn that was taken back is still known: ${JSON.stringify(reply)}`);
           return `${rewound.mode}, ${rewound.remainingTurns} turns left`;
+        });
+        await s.check("rollback", async () => {
+          await introduce();
+          await setMode("full-access");
+          NodeFS.writeFileSync(file("rollback_edit.txt"), "before-rollback\n");
+          NodeFS.writeFileSync(file("rollback_keep.txt"), "unrelated-keep\n");
+          const prompt = [
+            `In ${dir}, do all of this:`,
+            "1. Remember the temporary label MOOSE88.",
+            "2. Replace the contents of rollback_edit.txt with exactly: after-rollback",
+            "3. Create rollback_created.txt with exactly: temp-created",
+            "4. Do not modify rollback_keep.txt.",
+            "Reply with only ROLLBACK_EDIT_DONE.",
+          ].join("\n");
+          await say(prompt, { cost: 4 });
+          if (!NodeFS.readFileSync(file("rollback_edit.txt"), "utf8").includes("after-rollback")) {
+            throw new Error(`Expected turn to edit rollback_edit.txt, got: ${NodeFS.readFileSync(file("rollback_edit.txt"), "utf8")}`);
+          }
+          if (!NodeFS.existsSync(file("rollback_created.txt"))) {
+            throw new Error("Expected turn to create rollback_created.txt");
+          }
+          const rolled = await client.call("session.rollback", { sessionId, turns: 1, includeOutsideRepo: false });
+          if (!rolled?.ok || rolled.filesOk !== true || rolled.rewound !== 1) {
+            throw new Error(`session.rollback failed: ${JSON.stringify(rolled)}`);
+          }
+          const editAfter = NodeFS.readFileSync(file("rollback_edit.txt"), "utf8");
+          if (editAfter !== "before-rollback\n") {
+            throw new Error(`rollback_edit.txt was not restored: ${JSON.stringify(editAfter)}`);
+          }
+          if (NodeFS.existsSync(file("rollback_created.txt"))) {
+            throw new Error("rollback_created.txt was not removed");
+          }
+          if (NodeFS.readFileSync(file("rollback_keep.txt"), "utf8") !== "unrelated-keep\n") {
+            throw new Error("rollback_keep.txt was unexpectedly modified");
+          }
+          const { reply } = await say("List every project label I have told you so far, comma-separated.");
+          expectReply(reply, /ZEBRA42/i, "Kept turn label was forgotten after rollback");
+          if (/MOOSE88/i.test(reply)) throw new Error(`Rolled-back turn label is still known: ${JSON.stringify(reply)}`);
+          return `${rolled.mode}, ${rolled.message ?? "restored"}`;
         });
         await s.check("permission_safety_check", async () => {
           if (!hasSafetyCheck) skip("has no safety check in bypass");

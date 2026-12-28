@@ -2,15 +2,23 @@
 
 use super::*;
 
-pub(super) fn parse_rewind_count(arg: &str) -> Result<usize, String> {
+fn parse_turn_count(cmd: &str, arg: &str) -> Result<usize, String> {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
         return Ok(1);
     }
     match trimmed.parse::<usize>() {
         Ok(n) if n >= 1 => Ok(n),
-        _ => Err("Usage: /rewind [count] (e.g. /rewind or /rewind 2)".into()),
+        _ => Err(format!("Usage: {cmd} [count] (e.g. {cmd} or {cmd} 2)")),
     }
+}
+
+pub(super) fn parse_rewind_count(arg: &str) -> Result<usize, String> {
+    parse_turn_count("/rewind", arg)
+}
+
+pub(super) fn parse_rollback_count(arg: &str) -> Result<usize, String> {
+    parse_turn_count("/rollback", arg)
 }
 
 pub(super) async fn call_rewind_or_reseed(
@@ -21,8 +29,21 @@ pub(super) async fn call_rewind_or_reseed(
     remaining_turns: usize,
     kept_summary: Option<String>,
     supports_rewind: bool,
+    rollback_files: Option<bool>,
     fallback_params: SessionCreateParams,
 ) -> Result<Value, String> {
+    if let Some(include_outside_repo) = rollback_files {
+        let mut params = json!({
+            "sessionId": session_id,
+            "turns": turns,
+            "totalVisibleTurns": total_visible,
+            "includeOutsideRepo": include_outside_repo,
+        });
+        if let Some(ref summary) = kept_summary {
+            params["keptTranscriptSummary"] = Value::String(summary.clone());
+        }
+        return client.call("session.rollback", Some(params)).await;
+    }
     if supports_rewind {
         let mut params = json!({
             "sessionId": session_id,
@@ -84,7 +105,7 @@ pub(super) fn trigger_rewind(
         "Rewinding {count} turn{}…",
         if count == 1 { "" } else { "s" }
     ));
-    rewind_turns(app, count, true, client, tx);
+    rewind_turns(app, count, true, None, client, tx);
 }
 
 /// The session on screen, to be opened again with a new provider thread that starts from `handoff`.
@@ -96,11 +117,12 @@ pub(super) fn reseed_params(app: &AppState, handoff: Option<String>) -> SessionC
     }
 }
 
-/// Drops the last `count` turns from the conversation.
+/// Drops the last `count` turns from the conversation (and optionally rolls back files).
 fn rewind_turns(
     app: &mut AppState,
     count: usize,
     restore_prompt: bool,
+    rollback_files: Option<bool>,
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
@@ -127,6 +149,7 @@ fn rewind_turns(
             remaining,
             kept_summary,
             supports_rewind,
+            rollback_files,
             fallback_params,
         )
         .await;
@@ -134,9 +157,228 @@ fn rewind_turns(
             request,
             turns: count,
             restore_prompt,
+            rollback_files: rollback_files.is_some(),
             result,
         });
     });
+}
+
+fn single_line_turn_preview(app: &AppState, turn_idx: usize, role: MessageRole) -> String {
+    let Some(turn) = app.turns.get(turn_idx) else {
+        return String::new();
+    };
+    let raw = match role {
+        MessageRole::User => {
+            if !turn.user_prompt.trim().is_empty() {
+                turn.user_prompt.clone()
+            } else if !turn.attachments.is_empty() {
+                let n = turn.attachments.len();
+                format!("Attached {n} item{}", if n == 1 { "" } else { "s" })
+            } else {
+                "(empty prompt)".into()
+            }
+        }
+        MessageRole::Assistant => {
+            let reply = turn.visible_assistant_text(app.global_collapsed);
+            if !reply.trim().is_empty() {
+                reply
+            } else {
+                "(assistant message)".into()
+            }
+        }
+    };
+    crate::ui::text::sanitize_terminal_text(&raw)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn open_rollback_confirm(
+    app: &mut AppState,
+    turns_to_drop: usize,
+    restore_prompt: bool,
+    target_label: String,
+    target_preview: String,
+) {
+    let split_at = app.turns.len().saturating_sub(turns_to_drop);
+    let first_dropped_turn_id = app.turns.get(split_at).map(|t| t.id.clone());
+    app.message_action_target = None;
+    app.rollback_confirm = Some(RollbackConfirmState {
+        session_id: app.session_id.clone(),
+        total_turns: app.hidden_earlier_turns + app.turns.len(),
+        turns_to_drop,
+        restore_prompt,
+        first_dropped_turn_id,
+        target_label,
+        target_preview,
+        include_outside_repo: false,
+        step: RollbackConfirmStep::Review,
+    });
+    app.overlay = Overlay::RollbackConfirm;
+    app.overlay_query.clear();
+    // Safe default: Cancel (row 2 on Review step).
+    app.overlay_selected = 2;
+}
+
+pub(super) fn trigger_rollback_command(app: &mut AppState, arg: &str) {
+    if app.is_running {
+        app.set_toast("Stop the active turn first (Esc) before rolling back");
+        return;
+    }
+    if app.session_state != SessionState::Live {
+        app.set_toast("Session not ready yet");
+        return;
+    }
+    if app.turns.is_empty() {
+        app.set_toast("No turns to roll back");
+        return;
+    }
+    let requested = match parse_rollback_count(arg) {
+        Ok(n) => n,
+        Err(msg) => {
+            app.set_toast(msg);
+            return;
+        }
+    };
+    let count = requested.min(app.turns.len());
+    let first_dropped_idx = app.turns.len().saturating_sub(count);
+    let abs_turn = app.hidden_earlier_turns + first_dropped_idx + 1;
+    let abs_total = app.hidden_earlier_turns + app.turns.len();
+    let target_label = format!("Turn {abs_turn}/{abs_total}");
+    let target_preview = single_line_turn_preview(app, first_dropped_idx, MessageRole::User);
+    open_rollback_confirm(app, count, true, target_label, target_preview);
+}
+
+pub(super) fn open_rollback_confirm_from_target(app: &mut AppState, target: MessageActionTarget) {
+    if app.is_running {
+        app.set_toast("Stop the active turn first (Esc) before rolling back");
+        return;
+    }
+    if app.session_state != SessionState::Live {
+        app.set_toast("Session not ready yet");
+        return;
+    }
+    if target.turn_idx >= app.turns.len() {
+        app.close_overlay();
+        app.set_toast("Session changed — rollback cancelled; please reselect");
+        return;
+    }
+    let count = target.dropped_turns(app.turns.len());
+    if count == 0 {
+        app.set_toast("Already at the latest message — use Fork to branch");
+        return;
+    }
+    let abs_turn = app.hidden_earlier_turns + target.turn_idx + 1;
+    let abs_total = app.hidden_earlier_turns + app.turns.len();
+    let role_label = match target.role {
+        MessageRole::User => "You",
+        MessageRole::Assistant => "Assistant",
+    };
+    let target_label = format!("Turn {abs_turn}/{abs_total} · {role_label}");
+    let target_preview = single_line_turn_preview(app, target.turn_idx, target.role);
+    open_rollback_confirm(
+        app,
+        count,
+        target.restores_prompt(),
+        target_label,
+        target_preview,
+    );
+}
+
+pub(super) fn validate_rollback_state(
+    app: &AppState,
+    state: &RollbackConfirmState,
+) -> Result<(), &'static str> {
+    if app.is_running {
+        return Err("Stop the active turn first (Esc) before rolling back");
+    }
+    if app.session_state != SessionState::Live {
+        return Err("Session not ready yet");
+    }
+    if app.session_id != state.session_id {
+        return Err("Session changed — rollback cancelled; please reselect");
+    }
+    let current_total = app.hidden_earlier_turns + app.turns.len();
+    if current_total != state.total_turns
+        || state.turns_to_drop == 0
+        || state.turns_to_drop > app.turns.len()
+    {
+        return Err("Conversation changed — rollback cancelled; please reselect");
+    }
+    let split_at = app.turns.len().saturating_sub(state.turns_to_drop);
+    let current_first_id = app.turns.get(split_at).map(|t| t.id.as_str());
+    if current_first_id != state.first_dropped_turn_id.as_deref() {
+        return Err("Conversation changed — rollback cancelled; please reselect");
+    }
+    Ok(())
+}
+
+pub(super) fn advance_rollback_to_confirm(app: &mut AppState) {
+    let Some(state) = app.rollback_confirm.clone() else {
+        app.close_overlay();
+        return;
+    };
+    if let Err(msg) = validate_rollback_state(app, &state) {
+        app.close_overlay();
+        app.set_toast(msg);
+        return;
+    }
+    if let Some(ref mut live) = app.rollback_confirm {
+        live.step = RollbackConfirmStep::ConfirmDestructive;
+    }
+    // Safe default: Cancel (row 0 on ConfirmDestructive step).
+    app.overlay_selected = 0;
+}
+
+pub(super) fn return_rollback_to_review(app: &mut AppState) {
+    let Some(state) = app.rollback_confirm.clone() else {
+        app.close_overlay();
+        return;
+    };
+    if let Err(msg) = validate_rollback_state(app, &state) {
+        app.close_overlay();
+        app.set_toast(msg);
+        return;
+    }
+    if let Some(ref mut live) = app.rollback_confirm {
+        live.step = RollbackConfirmStep::Review;
+    }
+    app.overlay_selected = 2;
+}
+
+pub(super) fn confirm_and_execute_rollback(
+    app: &mut AppState,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let Some(state) = app.rollback_confirm.clone() else {
+        app.close_overlay();
+        return;
+    };
+    if state.step != RollbackConfirmStep::ConfirmDestructive {
+        return;
+    }
+    if let Err(msg) = validate_rollback_state(app, &state) {
+        app.close_overlay();
+        app.set_toast(msg);
+        return;
+    }
+    app.close_overlay();
+    let count = state.turns_to_drop;
+    app.set_toast(format!(
+        "Rolling back {count} turn{} & files…",
+        if count == 1 { "" } else { "s" }
+    ));
+    rewind_turns(
+        app,
+        count,
+        state.restore_prompt,
+        Some(state.include_outside_repo),
+        client,
+        tx,
+    );
 }
 
 pub(super) fn open_message_actions(app: &mut AppState, turn_idx: usize, role: MessageRole) {
@@ -286,6 +528,31 @@ pub(super) fn apply_rewind_success(
     reseeded: bool,
     aborted_before_start: bool,
 ) {
+    apply_rewind_with_outcome(
+        app,
+        turns,
+        restore_prompt,
+        native_thread_id,
+        reseeded,
+        aborted_before_start,
+        false,
+        true,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_rewind_with_outcome(
+    app: &mut AppState,
+    turns: usize,
+    restore_prompt: bool,
+    native_thread_id: Option<Option<String>>,
+    reseeded: bool,
+    aborted_before_start: bool,
+    rollback_files: bool,
+    files_ok: bool,
+    daemon_message: Option<&str>,
+) {
     app.team.rewound |= !aborted_before_start && !app.team.workers.is_empty();
     let actual = turns.min(app.turns.len());
     let split_at = app.turns.len().saturating_sub(actual);
@@ -315,6 +582,7 @@ pub(super) fn apply_rewind_success(
     app.expanded_tools.clear();
     app.focused_turn = None;
     app.message_action_target = None;
+    app.rollback_confirm = None;
     app.pending_quick_return = None;
     app.prompt_suggestion = None;
     app.clear_selection();
@@ -324,6 +592,30 @@ pub(super) fn apply_rewind_success(
     let note = composer_restore_toast_suffix(restored_prompt, restored_atts);
     if aborted_before_start {
         app.set_toast(format!("Cancelled before sending{note}"));
+    } else if rollback_files {
+        let daemon_msg = daemon_message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::ui::text::sanitize_terminal_text);
+        if !files_ok {
+            if let Some(msg) = daemon_msg {
+                if msg.starts_with('⚠') {
+                    app.set_toast(format!("{msg}{note}"));
+                } else {
+                    app.set_toast(format!("⚠ {msg}{note}"));
+                }
+            } else {
+                let plural = if actual == 1 { "" } else { "s" };
+                app.set_toast(format!(
+                    "⚠ File rollback partially failed (conversation rewound -{actual} turn{plural}){note}"
+                ));
+            }
+        } else if let Some(msg) = daemon_msg {
+            app.set_toast(format!("{msg}{note}"));
+        } else {
+            let plural = if actual == 1 { "" } else { "s" };
+            app.set_toast(format!("Rolled back {actual} turn{plural} & files{note}"));
+        }
     } else {
         let plural = if actual == 1 { "" } else { "s" };
         app.set_toast(format!(
@@ -419,7 +711,7 @@ pub(super) fn trigger_return_to_target(
     }
     let abs_turn = app.hidden_earlier_turns + target.turn_idx + 1;
     app.set_toast(format!("Cleaning context back to turn {abs_turn}…"));
-    rewind_turns(app, count, target.restores_prompt(), client, tx);
+    rewind_turns(app, count, target.restores_prompt(), None, client, tx);
 }
 
 pub(super) fn trigger_continue_turn(

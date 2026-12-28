@@ -115,7 +115,7 @@ fn render_header(
     let on_bar = |fg: Color| Style::default().fg(fg).bg(bg);
     let width = area.width as usize;
     // Until the session answered, its harness is not known here.
-    let known = !app.model.is_empty() || app.role == PaneRole::Worker;
+    let known = !app.effective_model_slug().is_empty() || app.role == PaneRole::Worker;
     let mut left = vec![Span::styled(" ", on_bar(t.fg))];
     let mut used = 1;
     if known {
@@ -145,13 +145,15 @@ fn render_header(
         // The first to go when there is no room for all.
         let mut parts = Vec::new();
         if known && width >= 60 {
-            let model = app.model_name.as_deref().unwrap_or(&app.model);
-            let effort = app.effort.as_deref().map(|e| format!(" ◐ {e}"));
-            let model = format!("{model}{}", effort.unwrap_or_default());
-            parts.push(Span::styled(
-                sanitize_terminal_text(&model),
-                on_bar(t.orange),
-            ));
+            let model = app.effective_model_name();
+            if !model.is_empty() {
+                let effort = app.effort.as_deref().map(|e| format!(" ◐ {e}"));
+                let model = format!("{model}{}", effort.unwrap_or_default());
+                parts.push(Span::styled(
+                    sanitize_terminal_text(&model),
+                    on_bar(t.orange),
+                ));
+            }
         }
         if let (Some(used), Some(window)) = (app.used_tokens, app.context_window) {
             if window > 0 && width >= 40 {

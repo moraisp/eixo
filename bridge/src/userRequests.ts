@@ -52,7 +52,7 @@ export class UserRequests {
   }
 }
 
-/** Cursor has no tool of its own to ask the user something. */
+/** Cursor and Pi have no built-in tool of their own to ask the user something. */
 export const ASK_USER_TOOL = {
   name: "ask_user",
   description: "Ask the user up to 4 questions and wait. They pick an option or write their own answer.",

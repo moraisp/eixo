@@ -751,6 +751,11 @@ pub(super) fn render_look(frame: &mut Frame, full: Rect, app: &AppState) -> Over
             }
             span
         }));
+        let row = if app.settings_tab == SettingsTab::Colors {
+            highlight_modal_spans(row, 1, &app.overlay_query, t)
+        } else {
+            row
+        };
         let place = Rect::new(list.x, y, list.width, 1);
         render_padded_row(frame, place, row, chrome.bg);
     }

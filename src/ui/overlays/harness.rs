@@ -202,6 +202,7 @@ pub(super) fn render_harness_switcher(
                 spans.push(Span::styled(" ".repeat(gap), chrome.bg_style));
             }
             spans.extend(right_spans);
+            let spans = highlight_modal_spans(spans, 3, &app.overlay_query, t);
             render_padded_row(
                 frame,
                 Rect {

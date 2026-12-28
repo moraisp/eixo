@@ -31,7 +31,8 @@ pub(super) fn overlay_item_count(app: &AppState) -> Option<usize> {
             }
             _ => Some(look_row_count(app)),
         },
-        Overlay::MessageActions => Some(2),
+        Overlay::MessageActions => Some(3),
+        Overlay::RollbackConfirm => Some(3),
         Overlay::Mode => Some(MODE_ROWS),
         Overlay::Plugin => {
             let picks = app.plugins.card.as_ref().map(|card| card.picks.len());
@@ -54,12 +55,9 @@ pub(super) fn activate_overlay_item(
     match app.overlay.clone() {
         Overlay::Picker(PickerTab::Harness) => choose_selected_harness(app, client, tx),
         Overlay::Picker(PickerTab::Model) => sync_picker_selection(app),
-        // Harness and effort change by a click on their value.
+        // Form values change by a click on their value; filtered model choices pick on click.
         Overlay::Picker(PickerTab::Team) => {
-            if matches!(
-                selected_team_row(app),
-                Some(TeamPickerRow::Model(_) | TeamPickerRow::Choice(_))
-            ) {
+            if matches!(selected_team_row(app), Some(TeamPickerRow::Choice(_))) {
                 choose_team_row(app, client, tx);
             }
         }
@@ -139,6 +137,11 @@ pub(super) fn activate_overlay_item(
                 app.close_overlay();
                 return;
             };
+            if target.turn_idx >= app.turns.len() {
+                app.close_overlay();
+                app.set_toast("Conversation changed — action cancelled; please reselect");
+                return;
+            }
             match idx {
                 0 => {
                     app.close_overlay();
@@ -152,6 +155,44 @@ pub(super) fn activate_overlay_item(
                         app.set_toast("Already at the latest message — use Fork to branch");
                     }
                 }
+                2 => {
+                    if target.can_return(app.turns.len()) {
+                        open_rollback_confirm_from_target(app, target);
+                    } else {
+                        app.set_toast("Already at the latest message — use Fork to branch");
+                    }
+                }
+                _ => {}
+            }
+        }
+        Overlay::RollbackConfirm => {
+            let Some(step) = app.rollback_confirm.as_ref().map(|s| s.step) else {
+                app.close_overlay();
+                return;
+            };
+            match (step, idx) {
+                (RollbackConfirmStep::Review, 0) => {
+                    if let Some(ref mut state) = app.rollback_confirm {
+                        state.include_outside_repo = !state.include_outside_repo;
+                    }
+                }
+                (RollbackConfirmStep::Review, 1) => {
+                    advance_rollback_to_confirm(app);
+                }
+                (RollbackConfirmStep::Review, 2) => {
+                    app.close_overlay();
+                    app.set_toast("Rollback cancelled");
+                }
+                (RollbackConfirmStep::ConfirmDestructive, 0) => {
+                    app.close_overlay();
+                    app.set_toast("Rollback cancelled");
+                }
+                (RollbackConfirmStep::ConfirmDestructive, 1) => {
+                    return_rollback_to_review(app);
+                }
+                (RollbackConfirmStep::ConfirmDestructive, 2) => {
+                    confirm_and_execute_rollback(app, client, tx);
+                }
                 _ => {}
             }
         }
@@ -162,17 +203,43 @@ pub(super) fn activate_overlay_item(
 pub(super) fn jump_and_expand_find(app: &mut AppState, last_areas: &Option<LayoutAreas>) {
     if let Some(&(turn_idx, _)) = app.find_matches.get(app.find_idx) {
         let q = app.overlay_query.trim().to_lowercase();
+        let mut expand_tools = Vec::new();
         if let Some(t) = app.turns.get_mut(turn_idx) {
             t.expanded_override = Some(true);
             t.expanded_batches.clear();
-            if !q.is_empty() && t.user_prompt.to_lowercase().contains(&q) {
-                t.user_prompt_expanded = true;
+            if !q.is_empty() {
+                if t.user_prompt.to_lowercase().contains(&q) {
+                    t.user_prompt_expanded = true;
+                }
+                if t.team_reports.to_lowercase().contains(&q) {
+                    t.team_reports_expanded = true;
+                }
+                for tool in &t.tools {
+                    let body_matches = tool
+                        .expanded_output
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&q))
+                        || tool
+                            .expanded_diff
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(&q))
+                        || tool.live_output.to_lowercase().contains(&q);
+                    if body_matches {
+                        expand_tools.push(tool.id.clone());
+                    }
+                }
             }
         }
-        let ln = last_areas
-            .as_ref()
-            .and_then(|a| a.prompt_indices.get(turn_idx).copied());
-        app.jump_to_turn_at_line(turn_idx, ln);
+        for tool_id in expand_tools {
+            app.expanded_tools.insert(tool_id);
+        }
+        if app.focused_turn != Some(turn_idx) || app.follow_tail {
+            let ln = last_areas
+                .as_ref()
+                .and_then(|a| a.prompt_indices.get(turn_idx).copied());
+            app.jump_to_turn_at_line(turn_idx, ln);
+        }
+        app.find_scroll_pending = true;
     }
 }
 
@@ -597,6 +664,7 @@ pub(super) fn handle_overlay_key(
             KeyCode::Backspace => {
                 app.overlay_query.pop();
                 app.update_find_matches();
+                jump_and_expand_find(app, last_areas);
             }
             KeyCode::Char(c) if is_plain_char(c) => {
                 app.overlay_query.push(c);
@@ -919,17 +987,20 @@ pub(super) fn handle_overlay_key(
         }
         Overlay::MessageActions => match ev.code {
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
-                app.overlay_selected = 0;
+                app.overlay_selected = step_index(app.overlay_selected, 3, -1);
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
-                app.overlay_selected = 1;
+                app.overlay_selected = step_index(app.overlay_selected, 3, 1);
             }
-            KeyCode::Tab | KeyCode::BackTab => {
-                app.overlay_selected = 1usize.saturating_sub(app.overlay_selected.min(1));
+            KeyCode::Tab => {
+                app.overlay_selected = (app.overlay_selected.min(2) + 1) % 3;
+            }
+            KeyCode::BackTab => {
+                app.overlay_selected = (app.overlay_selected.min(2) + 2) % 3;
             }
             KeyCode::Enter => {
                 activate_overlay_item(
-                    app.overlay_selected.min(1),
+                    app.overlay_selected.min(2),
                     app,
                     client,
                     tx,
@@ -943,8 +1014,58 @@ pub(super) fn handle_overlay_key(
             KeyCode::Char('r') | KeyCode::Char('R') if is_plain_char('r') => {
                 activate_overlay_item(1, app, client, tx, proto, last_areas);
             }
+            KeyCode::Char('b') | KeyCode::Char('B') if is_plain_char('b') => {
+                activate_overlay_item(2, app, client, tx, proto, last_areas);
+            }
             _ => {}
         },
+        Overlay::RollbackConfirm => {
+            let step = app.rollback_confirm.as_ref().map(|s| s.step);
+            match ev.code {
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                    app.overlay_selected = step_index(app.overlay_selected, 3, -1);
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                    app.overlay_selected = step_index(app.overlay_selected, 3, 1);
+                }
+                KeyCode::Tab => {
+                    app.overlay_selected = (app.overlay_selected.min(2) + 1) % 3;
+                }
+                KeyCode::BackTab => {
+                    app.overlay_selected = (app.overlay_selected.min(2) + 2) % 3;
+                }
+                KeyCode::Enter => {
+                    activate_overlay_item(
+                        app.overlay_selected.min(2),
+                        app,
+                        client,
+                        tx,
+                        proto,
+                        last_areas,
+                    );
+                }
+                KeyCode::Char(' ') if step == Some(RollbackConfirmStep::Review) => {
+                    if let Some(ref mut state) = app.rollback_confirm {
+                        state.include_outside_repo = !state.include_outside_repo;
+                    }
+                }
+                KeyCode::Char('o') | KeyCode::Char('O')
+                    if step == Some(RollbackConfirmStep::Review) && is_plain_char('o') =>
+                {
+                    if let Some(ref mut state) = app.rollback_confirm {
+                        state.include_outside_repo = !state.include_outside_repo;
+                    }
+                }
+                KeyCode::Backspace if step == Some(RollbackConfirmStep::ConfirmDestructive) => {
+                    return_rollback_to_review(app);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if is_plain_char('n') => {
+                    app.close_overlay();
+                    app.set_toast("Rollback cancelled");
+                }
+                _ => {}
+            }
+        }
         Overlay::DocDiff => match ev.code {
             KeyCode::Up | KeyCode::Char('k') => app.doc_scroll = app.doc_scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => app.doc_scroll = app.doc_scroll.saturating_add(1),

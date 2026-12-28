@@ -167,11 +167,24 @@ fn strip_effort_suffix(label: &str, effort: Option<&str>) -> String {
 
 /// The effort of the model, if it has one.
 pub fn shown_effort(app: &AppState) -> Option<String> {
-    if app.effort_levels_for_model(Some(&app.model)).is_empty() {
+    let slug = app.effective_model_slug();
+    let own = app.effort.clone().filter(|e| !e.is_empty());
+    if slug.is_empty() {
+        return own;
+    }
+    let saved_effort = if crate::state::app::is_placeholder_model(&app.model) {
+        app.settings
+            .default_model_for(&app.driver, app.acp_agent_id.as_deref())
+            .filter(|d| d.model.eq_ignore_ascii_case(&slug))
+            .and_then(|d| d.effort.clone())
+    } else {
+        None
+    };
+    if app.effort_levels_for_model(Some(&slug)).is_empty() {
         return None;
     }
-    let own = app.effort.clone().filter(|e| !e.is_empty());
-    own.or_else(|| app.default_effort_for_model(Some(&app.model)))
+    own.or(saved_effort)
+        .or_else(|| app.default_effort_for_model(Some(&slug)))
 }
 
 /// The icon of a harness, as a PNG or as a character.
@@ -228,9 +241,22 @@ impl Items<'_> {
             }
             "model" => {
                 let style = bold(t.orange).add_modifier(Modifier::UNDERLINED);
-                Chip::new(&self.model_name(), style).on_click(UiHit::OpenModel)
+                let name = self.model_name();
+                let label = if name.is_empty() {
+                    "…"
+                } else {
+                    name.as_str()
+                };
+                Chip::new(label, style).on_click(UiHit::OpenModel)
             }
-            "model.id" => Chip::new(&app.model, link(t.orange)).on_click(UiHit::OpenModel),
+            "model.id" => {
+                let slug = app.effective_model_slug();
+                if slug.is_empty() {
+                    Chip::default()
+                } else {
+                    Chip::new(&slug, link(t.orange)).on_click(UiHit::OpenModel)
+                }
+            }
             "effort" => match shown_effort(app) {
                 Some(effort) => {
                     Chip::new(&format!("◐ {effort}"), link(t.magenta)).on_click(UiHit::CycleEffort)
@@ -238,7 +264,8 @@ impl Items<'_> {
                 None => Chip::default(),
             },
             "speed" => {
-                let choices = app.catalog().speed_choices(&app.model);
+                let slug = app.effective_model_slug();
+                let choices = app.catalog().speed_choices(&slug);
                 match speed_badge(choices, app.speed.as_deref(), false, t) {
                     Some(badge) => {
                         Chip::new(&badge.content, badge.style).on_click(UiHit::ToggleFast)
@@ -322,16 +349,11 @@ impl Items<'_> {
 
     fn model_name(&self) -> String {
         let app = self.app;
-        if app.is_orchestrator() {
-            let (planner, _, executor, _) = app.resolved_orchestrator_config(&app.orchestrator);
-            return format!(
-                "Orchestrator ({}/{})",
-                app.short_role_model_name(&planner),
-                app.short_role_model_name(&executor)
-            );
+        let name = app.effective_model_name();
+        if app.is_orchestrator() || name.is_empty() {
+            return name;
         }
-        let name = app.model_name.as_deref().unwrap_or(&app.model);
-        strip_effort_suffix(name, shown_effort(app).as_deref())
+        strip_effort_suffix(&name, shown_effort(app).as_deref())
     }
 
     /// The keys of a shortcut, or its command if it has none.
@@ -377,7 +399,7 @@ impl Items<'_> {
         let (osc_app, model, effort) = crate::team::executor_label(app);
         let mut chip = Chip::new("→ ", fg(t.muted));
         chip.append(icon_chip(&osc_app, t, self.kitty_enabled));
-        if self.wide {
+        if self.wide && !model.is_empty() {
             chip.push(" [", fg(t.orange));
             let name = fg(t.orange).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
             chip.push(&model, name);
@@ -1205,5 +1227,66 @@ mod tests {
         let bar = bar_layout(&app, 80, false);
         let shown = bar.lines[0].to_string();
         assert!(!shown.contains(char::is_control), "{shown:?}");
+    }
+
+    #[test]
+    fn bottom_bar_never_shows_default_model() {
+        let mut app = AppState::new("/tmp/eixo".into(), "codex".into(), "codex".into());
+        // Before any model catalog or saved default is known, never show [Default]/[default]/[].
+        let empty = row(&app, 160);
+        assert!(
+            !empty.to_ascii_lowercase().contains("default"),
+            "unexpected default in bar: {empty:?}"
+        );
+        assert!(
+            empty.contains("[…]"),
+            "expected placeholder ellipsis: {empty:?}"
+        );
+
+        // Placeholder model & modelName resolve from saved default.
+        app.model = "default".into();
+        app.model_name = Some("[Default]".into());
+        app.settings.set_default_model(
+            "codex",
+            None,
+            crate::state::settings::HarnessDefaultModel {
+                model: "gpt-6-luna".into(),
+                effort: Some("high".into()),
+                speed: None,
+                orchestrator: None,
+            },
+        );
+        let from_saved = row(&app, 160);
+        assert!(
+            from_saved.contains("[gpt-6-luna ◐ high]"),
+            "expected saved default slug and effort: {from_saved:?}"
+        );
+        assert!(!from_saved.to_ascii_lowercase().contains("default"));
+
+        // Catalog default wins when no saved default exists.
+        app.settings.clear_default_model("codex", None);
+        app.models = serde_json::from_value(json!([
+            { "slug": "plain", "name": "Plain" },
+            { "slug": "deep", "name": "Deep", "isDefault": true, "optionDescriptors": [{
+                "id": "effort", "label": "Effort", "type": "select", "role": "reasoning",
+                "options": [{ "id": "low", "label": "Low", "isDefault": true }]
+            }]}
+        ]))
+        .unwrap();
+        let from_catalog = row(&app, 160);
+        assert!(
+            from_catalog.starts_with("◈ [Deep ◐ low]"),
+            "expected catalog default: {from_catalog:?}"
+        );
+        assert!(!from_catalog.to_ascii_lowercase().contains("default"));
+
+        // Team executor chip also resolves concrete model instead of [default].
+        app.team.on = true;
+        let with_team = row(&app, 160);
+        assert!(
+            with_team.contains("→ ◈ [Deep ◐ low]"),
+            "expected resolved executor model: {with_team:?}"
+        );
+        assert!(!with_team.to_ascii_lowercase().contains("default"));
     }
 }

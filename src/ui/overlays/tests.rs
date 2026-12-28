@@ -615,12 +615,17 @@ fn message_actions_overlay_renders_fork_and_return_hits_within_bounds() {
             "missing Return option at w={w}"
         );
         assert!(
-            text.contains("Context only")
-                && (text.contains("not rolled back") || text.contains("files stay untouched")),
-            "missing context-only notice at w={w}"
+            text.contains("Rollback files"),
+            "missing Rollback option at w={w}"
+        );
+        assert!(
+            (text.contains("Return keeps files") && text.contains("Rollback reverts files"))
+                || (text.contains("Return: context") && text.contains("Rollback: files")),
+            "missing rollback/return distinction notice at w={w}"
         );
         assert!(ol.hits.iter().any(|h| h.hit == UiHit::OverlayItem(0)));
         assert!(ol.hits.iter().any(|h| h.hit == UiHit::OverlayItem(1)));
+        assert!(ol.hits.iter().any(|h| h.hit == UiHit::OverlayItem(2)));
         let inner_r = ol.modal.x + ol.modal.width.saturating_sub(1);
         let inner_b = ol.modal.y + ol.modal.height.saturating_sub(1);
         for h in &ol.hits {
@@ -647,6 +652,146 @@ fn message_actions_overlay_renders_fork_and_return_hits_within_bounds() {
         .map(|c| c.symbol())
         .collect();
     assert!(text.contains("Already at latest message"));
+}
+
+#[test]
+fn rollback_confirm_overlay_renders_both_steps_at_compact_and_wide_sizes() {
+    use crate::state::app::{RollbackConfirmState, RollbackConfirmStep};
+
+    let mut app = AppState::new(
+        "/tmp/proj".into(),
+        "antigravity".into(),
+        "antigravity".into(),
+    );
+    app.overlay = Overlay::RollbackConfirm;
+
+    for (step, include_outside, expected_title, expected_snippet) in [
+        (
+            RollbackConfirmStep::Review,
+            false,
+            "Rollback Files & Conversation",
+            "[ ] Include recoverable files",
+        ),
+        (
+            RollbackConfirmStep::Review,
+            true,
+            "Rollback Files & Conversation",
+            "[x] Include recoverable files",
+        ),
+        (
+            RollbackConfirmStep::ConfirmDestructive,
+            false,
+            "Confirm Destructive Rollback",
+            "Uncommitted",
+        ),
+        (
+            RollbackConfirmStep::ConfirmDestructive,
+            true,
+            "Confirm Destructive Rollback",
+            "outside",
+        ),
+    ] {
+        app.rollback_confirm = Some(RollbackConfirmState {
+            session_id: "s1".into(),
+            total_turns: 4,
+            turns_to_drop: 2,
+            restore_prompt: true,
+            first_dropped_turn_id: Some("t3".into()),
+            target_label: "Turn 3/4 · You".into(),
+            target_preview: "Refactor the parser".into(),
+            include_outside_repo: include_outside,
+            step,
+        });
+        for (w, h) in [(40u16, 24u16), (160, 50)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut ol = OverlayLayout::default();
+            term.draw(|f| {
+                ol = render_overlay(f, f.area(), &app);
+            })
+            .unwrap();
+            let text: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.contains(expected_title) || w == 40,
+                "missing title {expected_title:?} at {w}x{h}"
+            );
+            assert!(
+                text.contains(expected_snippet),
+                "missing {expected_snippet:?} for {step:?} (outside={include_outside}) at {w}x{h}: {text}"
+            );
+            if step == RollbackConfirmStep::ConfirmDestructive {
+                assert!(
+                    text.contains("Uncommitted")
+                        && text.contains("user edits")
+                        && (text.contains("new files") || text.contains("New files")),
+                    "final warning must mention uncommitted loss, user edits, and new files at {w}x{h}: {text}"
+                );
+            }
+            assert!(ol.hits.iter().any(|hit| hit.hit == UiHit::OverlayItem(0)));
+            assert!(ol.hits.iter().any(|hit| hit.hit == UiHit::OverlayItem(1)));
+            assert!(ol.hits.iter().any(|hit| hit.hit == UiHit::OverlayItem(2)));
+            let inner_r = ol.modal.x + ol.modal.width.saturating_sub(1);
+            let inner_b = ol.modal.y + ol.modal.height.saturating_sub(1);
+            for hit in &ol.hits {
+                assert!(
+                    hit.area.x > ol.modal.x && hit.area.x + hit.area.width <= inner_r,
+                    "hit horizontal overflow at {w}x{h}: {hit:?} vs {:?}",
+                    ol.modal
+                );
+                assert!(
+                    hit.area.y > ol.modal.y && hit.area.y + hit.area.height <= inner_b,
+                    "hit vertical overflow at {w}x{h}: {hit:?} vs {:?}",
+                    ol.modal
+                );
+            }
+        }
+    }
+
+    // Step 1's "Continue" (item 1) must not overlap Step 2's destructive confirm (item 2)
+    // at either width, preventing accidental double-click confirmation.
+    for (w, h) in [(40u16, 24u16), (160, 50)] {
+        app.rollback_confirm.as_mut().unwrap().step = RollbackConfirmStep::Review;
+        let mut term1 = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut ol1 = OverlayLayout::default();
+        term1
+            .draw(|f| {
+                ol1 = render_overlay(f, f.area(), &app);
+            })
+            .unwrap();
+        let step1_continue = ol1
+            .hits
+            .iter()
+            .find(|hit| hit.hit == UiHit::OverlayItem(1))
+            .unwrap()
+            .area;
+
+        app.rollback_confirm.as_mut().unwrap().step = RollbackConfirmStep::ConfirmDestructive;
+        let mut term2 = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut ol2 = OverlayLayout::default();
+        term2
+            .draw(|f| {
+                ol2 = render_overlay(f, f.area(), &app);
+            })
+            .unwrap();
+        let step2_confirm = ol2
+            .hits
+            .iter()
+            .find(|hit| hit.hit == UiHit::OverlayItem(2))
+            .unwrap()
+            .area;
+
+        let overlaps_y = step1_continue.y < step2_confirm.y.saturating_add(step2_confirm.height)
+            && step2_confirm.y < step1_continue.y.saturating_add(step1_continue.height);
+        assert!(
+            !overlaps_y,
+            "Step 1 Continue ({step1_continue:?}) overlaps Step 2 Confirm ({step2_confirm:?}) at {w}x{h}"
+        );
+    }
 }
 
 #[test]
@@ -1023,7 +1168,7 @@ fn all_modals_size_compactly_with_margin_and_keep_hits_in_bounds() {
     assert!(skills_txt.contains("godot-master") && skills_txt.contains("→.agents"));
     render_at(&app, 40, 24);
 
-    // 11. MessageActions: compact width & 13-row height (with dividers).
+    // 11. MessageActions: compact width & 15-row height (with dividers and 3 options).
     app.overlay = Overlay::MessageActions;
     app.message_action_target = Some(MessageActionTarget {
         turn_idx: 1,
@@ -1031,12 +1176,47 @@ fn all_modals_size_compactly_with_margin_and_keep_hits_in_bounds() {
     });
     let (ol, _) = render_at(&app, 160, 50);
     assert!(
-        ol.modal.width <= 64,
+        ol.modal.width <= 72,
         "message actions width too large: {}",
         ol.modal.width
     );
-    assert_eq!(ol.modal.height, 13, "message actions should be 13 rows");
+    assert!(
+        ol.modal.height <= 17,
+        "message actions height too large: {}",
+        ol.modal.height
+    );
     render_at(&app, 40, 24);
+
+    // 11b. RollbackConfirm: both steps compact at 160x50 and 40x24.
+    app.overlay = Overlay::RollbackConfirm;
+    for step in [
+        crate::state::app::RollbackConfirmStep::Review,
+        crate::state::app::RollbackConfirmStep::ConfirmDestructive,
+    ] {
+        app.rollback_confirm = Some(crate::state::app::RollbackConfirmState {
+            session_id: "s1".into(),
+            total_turns: 3,
+            turns_to_drop: 1,
+            restore_prompt: true,
+            first_dropped_turn_id: Some("t3".into()),
+            target_label: "Turn 3/3 · You".into(),
+            target_preview: "Edit files".into(),
+            include_outside_repo: false,
+            step,
+        });
+        let (ol, _) = render_at(&app, 160, 50);
+        assert!(
+            ol.modal.width <= 74,
+            "rollback confirm width too large: {}",
+            ol.modal.width
+        );
+        assert!(
+            ol.modal.height <= 18,
+            "rollback confirm height too large: {}",
+            ol.modal.height
+        );
+        render_at(&app, 40, 24);
+    }
 
     // 12. DocDiff: small diff stays small; large diff expands up to 88%x86%.
     app.overlay = Overlay::DocDiff;
@@ -2877,4 +3057,69 @@ fn a_long_description_of_a_setting_is_whole_on_a_narrow_screen() {
     let screen = terminal.backend().to_string();
     let end = format!("({})", longest.1.key);
     assert!(screen.contains(&end), "{screen}");
+}
+
+#[test]
+fn modal_search_highlights_matching_query_text_in_filtered_rows() {
+    let mut app = AppState::new("/tmp".into(), "codex".into(), "codex".into());
+    let hi_bg = app.theme.modal_search_match_style().bg;
+
+    // /help filtered by "Resume" highlights "Resume" in the row.
+    app.overlay = Overlay::Help;
+    app.overlay_query = "Resume".into();
+    for (w, h) in [(160u16, 50u16), (40, 24)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| {
+                render_overlay(f, f.area(), &app);
+            })
+            .unwrap();
+        let highlighted: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|c| Some(c.bg) == hi_bg)
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            highlighted.to_lowercase().contains("resume"),
+            "expected highlighted 'resume' at {w}x{h}, got {highlighted:?}"
+        );
+    }
+
+    // Find bar shows placeholder when empty and match count when populated.
+    app.overlay = Overlay::Find;
+    app.overlay_query.clear();
+    app.find_matches.clear();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|f| {
+            render_overlay(f, f.area(), &app);
+        })
+        .unwrap();
+    let empty_screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(empty_screen.contains("Type to search…"), "{empty_screen}");
+    assert!(!empty_screen.contains("0 matches"), "{empty_screen}");
+
+    app.overlay_query = "missing".into();
+    terminal
+        .draw(|f| {
+            render_overlay(f, f.area(), &app);
+        })
+        .unwrap();
+    let miss_screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(miss_screen.contains("0 matches"), "{miss_screen}");
 }

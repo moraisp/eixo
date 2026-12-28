@@ -65,8 +65,8 @@ leave it and say it in `/rules`. Its summary may even quote an old rule. `/new` 
 | Claude | System prompt (`systemPrompt.append`) | stays |
 | Codex | Developer context (`additionalContext` of each turn) | stays |
 | Antigravity | System prompt; with the prompt on versions that cannot | stays |
-| Pi | `--append-system-prompt`, as a file | not tested |
-| OpenCode | Context entry or `system`, by version | not tested |
+| Pi | `--append-system-prompt`, as a file | stays |
+| OpenCode | Context entry or `system`, by version | stays |
 | Cursor, ACP agents | With the prompt | sent again |
 
 - Where the text goes with the prompt, `buildRuntimeInstructions` adds it. The adapters call that again after a compaction,

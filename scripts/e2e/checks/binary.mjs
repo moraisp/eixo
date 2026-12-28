@@ -103,11 +103,15 @@ export function binaryChecks(s) {
         "import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_bill(self):\n" +
           "        self.assertEqual(app.bill([1, 2]), [2, 4])\n",
       );
+      // OpenCode 2's shell tool auto-backgrounds a single command longer than ~4-5s, which would end
+      // w1's turn before it updates callers; split into short foreground sleeps there.
+      const w1Pause = harness === "opencode" ? "run two separate foreground commands `sleep 3` then `sleep 3`" : "run the command: sleep 15";
+      const w2Pause = harness === "opencode" ? "sleep 2" : "sleep 6";
       const team = await runTeam(
         "Delegate two tasks in one call, without worktrees, with exactly these texts. " +
-          "w1: 'Rename the function price in core.py to cost. Work in this order: first edit core.py, then run the " +
-          "command: sleep 15, then update every caller, then run python3 -m unittest.' " +
-          "w2: 'Run the command sleep 6 first. Then add util.py with total(xs), which returns the sum, and " +
+          `w1: 'Rename the function price in core.py to cost. Work in this order: first edit core.py, then ${w1Pause}, ` +
+          "then update every caller, then run python3 -m unittest.' " +
+          `w2: 'Run the command ${w2Pause} first. Then add util.py with total(xs), which returns the sum, and ` +
           "test_util.py. All tests of the project have to pass: python3 -m unittest.' Then reply with only PEERS_DONE.",
         { executor: harness, cwd: dir, cost: 14 },
       );
@@ -152,8 +156,8 @@ export function binaryChecks(s) {
           { decide, cost: 8, timeoutMs: s.opts.timeoutMs * 2 },
         );
         const steps = events.filter((e) => e.event === "tool.updated").map((e) => JSON.stringify(e.payload));
-        // Claude's own tool for skills does not say which one.
-        if (!steps.some((step) => step.includes(CUSTOMIZE_SKILL) || step.includes('"label":"Skill"'))) {
+        // Claude's own tool for skills (`Skill`) and OpenCode 2's (`skill`) do not name which one in the summary.
+        if (!steps.some((step) => step.includes(CUSTOMIZE_SKILL) || /"label":"skill"/i.test(step))) {
           throw new Error(`The skill was not read; ${reply.slice(-300)}`);
         }
         const said = `${refused.length > 0 ? `refused: ${refused.join(" | ").slice(0, 200)}; ` : ""}${reply.slice(-300)}`;

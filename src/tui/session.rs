@@ -432,6 +432,17 @@ pub(super) fn apply_session_info(
 ) {
     let is_other =
         reset_transient || app.session_id != info.session_id || app.driver != info.driver;
+    if is_other
+        && matches!(
+            app.overlay,
+            Overlay::MessageActions | Overlay::RollbackConfirm
+        )
+    {
+        app.close_overlay();
+    } else if is_other {
+        app.message_action_target = None;
+        app.rollback_confirm = None;
+    }
     app.session_state = SessionState::Live;
     app.open_error = None;
     app.session_id = info.session_id.clone();
@@ -584,6 +595,7 @@ pub(super) fn apply_session_info(
         apply_runtime_request(request, app);
     }
     sync_herdr_resume(app, proto);
+    persist_last_config(app);
 }
 
 /// The session on screen, as the daemon needs it to open it again.
@@ -856,11 +868,99 @@ pub(super) fn trigger_reload_command(
     }
 }
 
+pub(super) fn should_save_last_config(app: &AppState) -> bool {
+    app.role == PaneRole::Main && !app.team.without_user && !app.driver.trim().is_empty()
+}
+
+pub(super) fn last_config_from_app(app: &AppState) -> Option<LastConfig> {
+    let slug = app.effective_model_slug();
+    let model = (!slug.is_empty()).then_some(slug);
+    let orchestrator = app.is_orchestrator().then(|| app.orchestrator.clone());
+    let effort = if orchestrator.is_some() {
+        None
+    } else {
+        app.effort.clone()
+    };
+    LastConfig {
+        driver: app.driver.clone(),
+        acp_agent_id: app.acp_agent_id.clone(),
+        model,
+        effort,
+        speed: app.speed.clone(),
+        orchestrator,
+        team_on: app.team.on,
+    }
+    .normalized()
+}
+
+pub(super) fn persist_last_config(app: &AppState) {
+    if !should_save_last_config(app) {
+        return;
+    }
+    let Some(cfg) = last_config_from_app(app) else {
+        return;
+    };
+    let _ = cfg.save();
+}
+
+/// Decides the harness, ACP agent ID, and whether to restore `last_config` on startup.
+/// `last_config` is only used on bare interactive launch (no explicit harness, no resume/continue,
+/// no `--view`, not hot-reload) when its harness is still installed/available.
+pub(crate) fn resolve_startup_config<'a>(
+    opts: &CliOptions,
+    resumed_entry: Option<&SessionIndexEntry>,
+    is_reload: bool,
+    reload_driver: Option<&str>,
+    last_config: Option<&'a LastConfig>,
+    driver_available: impl Fn(&LastConfig) -> bool,
+    fallback_driver: impl FnOnce() -> String,
+) -> (String, Option<String>, Option<&'a LastConfig>) {
+    let can_use_last = !is_reload
+        && opts.harness.is_none()
+        && resumed_entry.is_none()
+        && opts.resume_id.is_none()
+        && !opts.continue_last
+        && opts.view.is_none();
+    let active_last = if can_use_last {
+        last_config.filter(|cfg| driver_available(cfg))
+    } else {
+        None
+    };
+    let driver = reload_driver
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+        .or_else(|| opts.harness.clone())
+        .or_else(|| resumed_entry.map(|e| e.harness.clone()))
+        .or_else(|| active_last.map(|cfg| cfg.driver.clone()))
+        .unwrap_or_else(fallback_driver);
+    let acp_agent_id = opts
+        .acp_agent_id
+        .clone()
+        .or_else(|| resumed_entry.and_then(|e| e.acp_agent_id.clone()))
+        .or_else(|| active_last.and_then(|cfg| cfg.acp_agent_id.clone()));
+    (driver, acp_agent_id, active_last)
+}
+
 pub(crate) fn resolve_startup_model_selection(
     opts: &CliOptions,
     resumed_entry: Option<&SessionIndexEntry>,
     settings: &Settings,
     driver: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<OrchestratorConfig>,
+) {
+    resolve_startup_model_selection_with_last(opts, resumed_entry, settings, driver, None)
+}
+
+pub(crate) fn resolve_startup_model_selection_with_last(
+    opts: &CliOptions,
+    resumed_entry: Option<&SessionIndexEntry>,
+    settings: &Settings,
+    driver: &str,
+    last_config: Option<&LastConfig>,
 ) -> (
     Option<String>,
     Option<String>,
@@ -887,7 +987,26 @@ pub(crate) fn resolve_startup_model_selection(
             None,
         );
     }
-    if let Some(saved) = settings.default_model_for(driver, opts.acp_agent_id.as_deref()) {
+    if let Some(last) = last_config {
+        if let Some(ref model) = last.model {
+            if !is_placeholder_model(model) {
+                return (
+                    Some(model.clone()),
+                    opts.effort.clone().or_else(|| last.effort.clone()),
+                    opts.speed.clone().or_else(|| last.speed.clone()),
+                    last.orchestrator.clone(),
+                );
+            }
+        }
+    }
+    let acp_agent_id = opts
+        .acp_agent_id
+        .as_deref()
+        .or_else(|| last_config.and_then(|c| c.acp_agent_id.as_deref()));
+    if let Some(saved) = settings
+        .default_model_for(driver, acp_agent_id)
+        .filter(|d| !is_placeholder_model(&d.model))
+    {
         return (
             Some(saved.model.clone()),
             opts.effort.clone().or_else(|| saved.effort.clone()),
@@ -903,9 +1022,30 @@ pub(super) fn saved_default_for_harness_switch(
     driver: &str,
 ) -> Option<HarnessDefaultModel> {
     if Settings::config_path().exists() {
-        return Settings::load().0.default_model_for(driver, None).cloned();
+        return Settings::load()
+            .0
+            .default_model_for(driver, None)
+            .filter(|d| !is_placeholder_model(&d.model))
+            .cloned();
     }
-    app.settings.default_model_for(driver, None).cloned()
+    app.settings
+        .default_model_for(driver, None)
+        .filter(|d| !is_placeholder_model(&d.model))
+        .cloned()
+}
+
+pub(super) fn catalog_default_for_harness_switch(
+    app: &AppState,
+    driver: &str,
+) -> Option<HarnessDefaultModel> {
+    let catalog = app.catalog_for(driver)?;
+    let model = catalog.default_model()?;
+    Some(HarnessDefaultModel {
+        model: model.slug.clone(),
+        effort: catalog.default_effort_for(Some(&model.slug)),
+        speed: None,
+        orchestrator: None,
+    })
 }
 
 /// Whether the session on screen can be replaced now. Tells the user what to do if not.
@@ -935,6 +1075,7 @@ fn open_on_other_harness(
     }
     let chosen = model
         .or_else(|| saved_default_for_harness_switch(app, &driver))
+        .or_else(|| catalog_default_for_harness_switch(app, &driver))
         .unwrap_or_default();
     app.osc_app = osc_app_for_driver(&driver);
     app.driver = driver;
@@ -991,7 +1132,9 @@ pub(super) fn trigger_switch_harness(
     let old_sid_for_state = sid.clone();
     let txc = tx.clone();
     let target_compaction = app.settings.compaction_for(&driver);
-    let chosen = model.or_else(|| saved_default_for_harness_switch(app, &driver));
+    let chosen = model
+        .or_else(|| saved_default_for_harness_switch(app, &driver))
+        .or_else(|| catalog_default_for_harness_switch(app, &driver));
     let label = format!(
         "Switched to {driver}{}",
         if carry_context { " (with context)" } else { "" }

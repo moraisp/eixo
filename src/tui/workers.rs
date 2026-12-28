@@ -122,6 +122,14 @@ fn follow_own_turn(app: &mut AppState) {
         return;
     }
     if let Some(ended) = std::mem::replace(&mut app.team.led_turn, running) {
+        if app.driver == "opencode" && !app.team.labels.is_empty() {
+            let labels = std::mem::take(&mut app.team.labels);
+            if let Some(turn) = app.turns.iter_mut().rev().find(|t| t.id == ended) {
+                for (name, label) in labels {
+                    record_team_step(turn, &name, label);
+                }
+            }
+        }
         // Nobody waits for these any more. The reports come with a wake instead.
         app.team.calls.clear();
         app.team.labels.clear();
@@ -195,6 +203,7 @@ pub(super) fn switch_team_mode(app: &mut AppState, on: bool, client: &BridgeClie
         };
     }
     set_team_on(app, on);
+    persist_last_config(app);
     sync_team_tools(app, (!on).then(|| TEAM_OFF_NOTICE.into()), client);
     warm_executor(app, client, tx);
     let has_turns = !app.turns.is_empty();
@@ -317,17 +326,51 @@ fn is_call_of(step: &ToolItemState, tool: &str) -> bool {
         && words.next() == Some(tool)
 }
 
+fn record_team_step(turn: &mut TurnState, name: &str, label: String) {
+    let id = format!("team:{}:{name}:{}", turn.id, turn.tools.len());
+    turn.tools.push(ToolItemState {
+        id: id.clone(),
+        item_type: "dynamic_tool".into(),
+        status: "completed".into(),
+        label,
+        action_kind: TEAM_ACTION.into(),
+        file_path: None,
+        command: None,
+        exit_code: None,
+        viewed_image_path: None,
+        viewed_image_size: None,
+        has_detail: false,
+        detail_preview: None,
+        expanded_input: None,
+        expanded_output: None,
+        expanded_diff: None,
+        live_output: String::new(),
+        live_running: false,
+        truncated: false,
+    });
+    turn.record_tool_in_timeline(&id, None);
+}
+
 /// Says in the timeline what the calls do. A call and its step can come in any order.
 pub(super) fn label_calls(labels: &mut Vec<(String, String)>, app: &mut AppState) {
     let Some(turn) = app.turns.last_mut() else {
         return;
     };
+    let is_opencode_code_mode = app.driver == "opencode"
+        && turn
+            .tools
+            .iter()
+            .any(|t| t.action_kind != TEAM_ACTION && t.label == "execute");
     labels.retain(|(name, label)| {
         let mut steps = turn.tools.iter_mut();
         let step = steps.find(|t| is_call_of(t, name));
         if let Some(step) = step {
             step.action_kind = TEAM_ACTION.into();
             step.label = label.clone();
+            return false;
+        }
+        if is_opencode_code_mode {
+            record_team_step(turn, name, label.clone());
             return false;
         }
         true
@@ -1545,6 +1588,7 @@ fn end_row(app: &mut AppState, session_id: &str, tx: &Tx) {
     let mut row = app.subagents.remove(at);
     row.status = "completed".into();
     app.team.ended_rows.push(row.id.clone());
+    app.open_subagent_panes.remove(&row.id);
     if app.active_subagent_hooks.remove(&row.id) {
         spawn_subagent_hook(app, &row, "ended", tx, false);
     }
@@ -1997,5 +2041,50 @@ pub(super) fn save_team(app: &mut AppState) {
     }
     if let Err(e) = crate::team::saved::save(&app.session_id, &mut app.team) {
         app.set_toast(format!("Could not save the team: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_calls_records_team_steps_under_opencode_execute() {
+        let mut app = AppState::new("/tmp".into(), "opencode".into(), "opencode".into());
+        let mut turn = TurnState::new("t1".into(), "work".into());
+        turn.tools.push(ToolItemState {
+            id: "exec-1".into(),
+            item_type: "dynamic_tool".into(),
+            status: "running".into(),
+            label: "execute".into(),
+            action_kind: "tool".into(),
+            file_path: None,
+            command: None,
+            exit_code: None,
+            viewed_image_path: None,
+            viewed_image_size: None,
+            has_detail: true,
+            detail_preview: None,
+            expanded_input: None,
+            expanded_output: None,
+            expanded_diff: None,
+            live_output: String::new(),
+            live_running: false,
+            truncated: false,
+        });
+        app.turns.push(turn);
+        let mut labels = vec![
+            ("delegate".into(), "Delegated w1".into()),
+            ("message".into(), "Asked w1 · build id?".into()),
+        ];
+        label_calls(&mut labels, &mut app);
+        assert!(labels.is_empty());
+        let team_labels: Vec<&str> = app.turns[0]
+            .tools
+            .iter()
+            .filter(|t| t.action_kind == TEAM_ACTION)
+            .map(|t| t.label.as_str())
+            .collect();
+        assert_eq!(team_labels, vec!["Delegated w1", "Asked w1 · build id?"]);
     }
 }

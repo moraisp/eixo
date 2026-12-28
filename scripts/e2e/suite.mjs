@@ -59,7 +59,7 @@ class Pacer {
   }
 }
 
-export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, opts }) {
+export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, opts, runPrefix = "" }) {
   const { client, socketPath, root } = daemon;
   const results = new Map();
   const lanes = [];
@@ -92,7 +92,7 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
     const index = lanes.length + 1;
     lanes.push(async () => {
       // A name that says nothing, or a model takes it for an answer.
-      const dir = NodePath.join(root, "work", `w${index}`);
+      const dir = NodePath.join(root, "work", `${runPrefix}w${index}`);
       NodeFS.mkdirSync(dir, { recursive: true });
       const t0 = Date.now();
       let error = "its lane never got to it";

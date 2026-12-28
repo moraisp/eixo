@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Opens the Model tab, or the Team tab when the session is already in team mode.
+pub(super) fn open_model_or_team_picker(
+    app: &mut AppState,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let tab = if app.team.on {
+        PickerTab::Team
+    } else {
+        PickerTab::Model
+    };
+    open_picker(app, tab, client, tx);
+}
+
 pub(super) fn open_picker(
     app: &mut AppState,
     tab: PickerTab,
@@ -86,6 +100,33 @@ pub(super) fn apply_picker(
     }
 }
 
+/// Applies the Model tab and leaves team mode so the session runs as a single model.
+pub(super) fn apply_model_picker(
+    app: &mut AppState,
+    leave_team: bool,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if !picker_changes_session(app) || picker_can_apply(app) {
+        if leave_team {
+            app.picker.team_on = Some(false);
+        }
+        close_picker(app, None, client, tx);
+    }
+}
+
+/// Applies the Team tab and turns team mode on unless the user explicitly chose off.
+pub(super) fn apply_team_picker(
+    app: &mut AppState,
+    client: &BridgeClient,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if !picker_changes_session(app) || picker_can_apply(app) {
+        app.picker.team_on.get_or_insert(true);
+        close_picker(app, None, client, tx);
+    }
+}
+
 /// Closes the picker by a click next to it, which also takes the highlighted model.
 pub(super) fn dismiss_picker(
     app: &mut AppState,
@@ -112,11 +153,15 @@ pub(super) fn close_picker(
             set_team_executor(app, Some(executor));
         }
     }
-    if let Some(ref toast) = toast {
-        app.set_toast(toast.clone());
-    }
+    let mut team_blocked = false;
     if let Some(on) = chosen.team_on.filter(|on| *on != app.team.on) {
         switch_team_mode(app, on, client, tx);
+        team_blocked = app.team.on != on;
+    }
+    if !team_blocked {
+        if let Some(ref toast) = toast {
+            app.set_toast(toast.clone());
+        }
     }
     if !changes_session {
         return;
@@ -380,7 +425,7 @@ pub(super) fn cycle_team_effort(app: &mut AppState, forward: bool) {
         Some(TeamPickerRow::Model(role) | TeamPickerRow::Effort(role)) => role,
         _ => return,
     };
-    let Some(slug) = team_model(app, role) else {
+    let Some(slug) = resolved_team_model(app, role) else {
         return;
     };
     let driver = team_driver(app, role);
@@ -480,10 +525,7 @@ pub(super) fn choose_team_row(
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
     let Some(role) = app.picker.listing else {
-        match selected_team_row(app) {
-            Some(TeamPickerRow::Model(_)) => list_team_models(app),
-            _ => apply_picker(app, client, tx),
-        }
+        apply_team_picker(app, client, tx);
         return;
     };
     let typed = app.overlay_query.trim().to_string();

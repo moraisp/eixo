@@ -34,6 +34,7 @@ export const LANES = [
       model_effort_switch: "/model, /effort (model.select)",
       runtime_mode_switch: "/mode, with the mode Auto (mode.set)",
       rewind: "/rewind, /undo (session.rewind)",
+      rollback: "/rollback: files and conversation rollback (session.rollback)",
       permission_safety_check: "what still asks in the mode Bypass",
       fork: "/fork (session.fork)",
       native_resume: "/resume",

@@ -2,6 +2,7 @@ pub mod app;
 pub mod bar;
 pub mod files;
 pub mod history;
+pub mod last_config;
 pub mod permission;
 pub mod plugins;
 pub mod requests;

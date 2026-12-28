@@ -54,6 +54,11 @@ export interface ClaudeQueryRunnerHooks {
   /** Folders that Claude loads as plugins, for this session only. A skill's own folder is one, too. */
   readonly getPlugins?: (threadId: string) => ReadonlyArray<string>;
   readonly getNativeSettings?: (threadId: string) => ClaudeNativeSettingsInput | null;
+  readonly onPreToolUse?: (
+    threadId: string,
+    toolName: string,
+    input: Record<string, unknown>,
+  ) => ((allowed: boolean) => void) | void;
   readonly onQueryOpened?: (
     threadId: string,
     query: ClaudeAdapterSupport.ClaudeAgentSdkQuerySession,
@@ -94,7 +99,24 @@ export function makeClaudeQueryRunnerLayer(hooks: ClaudeQueryRunnerHooks = {}) {
                         ...plugins.map((path) => ({ type: "local" as const, path })),
                       ],
                     }),
-                ...(canUseTool === undefined ? {} : { canUseTool: surfaceSafetyPrompts(canUseTool) }),
+                ...(canUseTool === undefined
+                  ? {}
+                  : {
+                      canUseTool: async (toolName, toolInput, options) => {
+                        const finish =
+                          !input.untracked && toolInput && typeof toolInput === "object"
+                            ? hooks.onPreToolUse?.(input.threadId, toolName, toolInput as Record<string, unknown>)
+                            : undefined;
+                        try {
+                          const decision = await surfaceSafetyPrompts(canUseTool)(toolName, toolInput, options);
+                          finish?.(decision?.behavior === "allow");
+                          return decision;
+                        } catch (err) {
+                          finish?.(false);
+                          throw err;
+                        }
+                      },
+                    }),
               },
             })
             .pipe(

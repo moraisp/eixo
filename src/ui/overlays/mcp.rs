@@ -202,6 +202,7 @@ pub(super) fn render_mcp(frame: &mut Frame, full: Rect, app: &AppState) -> Overl
                     Style::default().fg(t.muted).bg(chrome.bg),
                 ));
             }
+            let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
             render_padded_row(
                 frame,
                 Rect {

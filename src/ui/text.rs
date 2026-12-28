@@ -349,6 +349,114 @@ fn styled_chars_to_spans(chars: Vec<(char, usize, Style)>) -> Vec<Span<'static>>
     spans
 }
 
+/// Display-column half-open ranges `[start, end)` of every non-overlapping
+/// case-insensitive occurrence of `needle_lower` (already lowercase) in `plain`.
+pub fn find_query_col_ranges(plain: &str, needle_lower: &str) -> Vec<(usize, usize)> {
+    if needle_lower.is_empty() || plain.is_empty() {
+        return Vec::new();
+    }
+    if plain.bytes().all(|b| (0x20..=0x7e).contains(&b)) && needle_lower.is_ascii() {
+        let lower = plain.to_ascii_lowercase();
+        let needle_len = needle_lower.len();
+        let mut ranges = Vec::new();
+        let mut offset = 0usize;
+        while let Some(pos) = lower[offset..].find(needle_lower) {
+            let start = offset + pos;
+            let end = start + needle_len;
+            ranges.push((start, end));
+            offset = end;
+        }
+        return ranges;
+    }
+    let mut lower = String::with_capacity(plain.len());
+    let mut byte_to_col_start: Vec<usize> = Vec::with_capacity(plain.len() + 1);
+    let mut byte_to_col_end: Vec<usize> = Vec::with_capacity(plain.len() + 1);
+    let mut col = 0usize;
+    for (_, ch, cw) in char_columns(plain) {
+        let next_col = col.saturating_add(cw);
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let s = lc.encode_utf8(&mut buf);
+            for _ in s.bytes() {
+                byte_to_col_start.push(col);
+                byte_to_col_end.push(next_col);
+            }
+            lower.push_str(s);
+        }
+        col = next_col;
+    }
+    let mut ranges = Vec::new();
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(needle_lower) {
+        let start_b = offset + pos;
+        let end_b = start_b + needle_lower.len();
+        if end_b > start_b && end_b <= byte_to_col_end.len() {
+            let sc = byte_to_col_start[start_b];
+            let ec = byte_to_col_end[end_b - 1];
+            if ec > sc {
+                ranges.push((sc, ec));
+            }
+        }
+        offset = end_b;
+    }
+    ranges
+}
+
+/// Patches styles onto `spans` for sorted, non-overlapping display-column ranges
+/// `(start_col, end_col, style)`.
+pub fn apply_col_highlights_to_spans(
+    spans: Vec<Span<'static>>,
+    ranges: &[(usize, usize, Style)],
+) -> Vec<Span<'static>> {
+    if ranges.is_empty() || spans.is_empty() {
+        return spans;
+    }
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len() + ranges.len() * 2);
+    let mut col = 0usize;
+    let mut r_idx = 0usize;
+    for span in spans {
+        let txt = span.content.as_ref();
+        if txt.is_empty() {
+            continue;
+        }
+        let mut seg_start = 0usize;
+        let mut seg_patch: Option<Option<Style>> = None;
+        for (idx, _, cw) in char_columns(txt) {
+            let next_col = col.saturating_add(cw);
+            while r_idx < ranges.len() && ranges[r_idx].1 <= col {
+                r_idx += 1;
+            }
+            let ch_patch = if cw == 0 {
+                seg_patch.flatten()
+            } else if r_idx < ranges.len() && col < ranges[r_idx].1 && next_col > ranges[r_idx].0 {
+                Some(ranges[r_idx].2)
+            } else {
+                None
+            };
+            if seg_patch.is_some() && seg_patch != Some(ch_patch) {
+                let piece = txt[seg_start..idx].to_string();
+                let style = match seg_patch.flatten() {
+                    Some(p) => span.style.patch(p),
+                    None => span.style,
+                };
+                out.push(Span::styled(piece, style));
+                seg_start = idx;
+            }
+            seg_patch = Some(ch_patch);
+            col = next_col;
+        }
+        if seg_start < txt.len() {
+            let piece = txt[seg_start..].to_string();
+            let style = match seg_patch.flatten() {
+                Some(p) => span.style.patch(p),
+                None => span.style,
+            };
+            out.push(Span::styled(piece, style));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +614,72 @@ mod tests {
             assert!(truncate_display(text, width).width() <= width);
             assert!(end_that_fits(text, width).width() <= width);
         }
+    }
+
+    #[test]
+    fn search_highlight_matches_across_spans_and_unicode() {
+        use ratatui::style::{Color, Modifier};
+
+        // Case-insensitive ASCII across multiple styled spans.
+        let spans = vec![
+            Span::styled("fn ", Style::default().fg(Color::Magenta)),
+            Span::styled("FooBar", Style::default().fg(Color::Blue)),
+            Span::raw("() // foo"),
+        ];
+        let plain: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        let ranges = find_query_col_ranges(&plain, "foo");
+        assert_eq!(ranges, vec![(3, 6), (15, 18)]);
+
+        let active = Style::default()
+            .bg(Color::Yellow)
+            .fg(Color::Black)
+            .add_modifier(Modifier::BOLD);
+        let other = Style::default().bg(Color::Cyan).fg(Color::Black);
+        let out = apply_col_highlights_to_spans(
+            spans,
+            &[
+                (ranges[0].0, ranges[0].1, active),
+                (ranges[1].0, ranges[1].1, other),
+            ],
+        );
+        let reconstructed: String = out.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(reconstructed, plain);
+        assert!(out
+            .iter()
+            .any(|s| s.content.as_ref() == "Foo" && s.style.bg == Some(Color::Yellow)));
+        assert!(out
+            .iter()
+            .any(|s| s.content.as_ref() == "foo" && s.style.bg == Some(Color::Cyan)));
+
+        // Match crossing a span boundary ("n Fo").
+        let spans2 = vec![
+            Span::styled("fn ", Style::default().fg(Color::Magenta)),
+            Span::styled("Foo", Style::default().fg(Color::Blue)),
+        ];
+        let cross = find_query_col_ranges("fn Foo", "n fo");
+        assert_eq!(cross, vec![(1, 5)]);
+        let out2 = apply_col_highlights_to_spans(spans2, &[(1, 5, active)]);
+        let hi_text: String = out2
+            .iter()
+            .filter(|s| s.style.bg == Some(Color::Yellow))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(hi_text, "n Fo");
+
+        // Wide CJK characters and Unicode case-folding (Turkish dotted İ) never panic.
+        let wide = "日本語 Alpha İndex alpha";
+        let wr = find_query_col_ranges(wide, "alpha");
+        assert_eq!(wr, vec![(7, 12), (19, 24)]);
+        let out_wide = apply_col_highlights_to_spans(
+            vec![Span::raw(wide)],
+            &[(wr[0].0, wr[0].1, active), (wr[1].0, wr[1].1, other)],
+        );
+        assert_eq!(
+            out_wide
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>(),
+            wide
+        );
     }
 }

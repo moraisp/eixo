@@ -482,6 +482,37 @@ impl Theme {
         }
     }
 
+    /// Highlight for the active search match in the timeline.
+    pub fn find_active_style(&self) -> Style {
+        Style::default()
+            .bg(self.orange)
+            .fg(self.contrast_fg(self.orange))
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    }
+
+    /// Color role for non-active search matches (distinct from the active orange highlight).
+    pub fn find_match_bg(&self) -> Color {
+        if self.yellow != self.orange {
+            self.yellow
+        } else {
+            self.cyan
+        }
+    }
+
+    /// Highlight for non-active search matches in the timeline.
+    pub fn find_match_style(&self) -> Style {
+        let bg = self.find_match_bg();
+        Style::default().bg(bg).fg(self.contrast_fg(bg))
+    }
+
+    /// Highlight for matching query text inside filterable modal rows.
+    pub fn modal_search_match_style(&self) -> Style {
+        Style::default()
+            .bg(self.orange)
+            .fg(self.contrast_fg(self.orange))
+            .add_modifier(Modifier::BOLD)
+    }
+
     pub fn parse_omarchy_colors_toml(raw: &str, name: String, generation: String) -> Option<Self> {
         let mut map = std::collections::HashMap::<String, String>::new();
         for line in raw.lines() {

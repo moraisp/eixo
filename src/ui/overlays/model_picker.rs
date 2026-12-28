@@ -107,7 +107,7 @@ pub fn model_picker_rows(app: &AppState) -> Vec<ModelPickerRow> {
         return catalog
             .models
             .iter()
-            .filter(|m| model_matches(m, &q))
+            .filter(|m| !is_placeholder_model(&m.slug) && model_matches(m, &q))
             .map(|m| ModelPickerRow::Model {
                 slug: m.slug.clone(),
                 name: m.name.clone(),
@@ -144,7 +144,7 @@ pub fn model_picker_rows(app: &AppState) -> Vec<ModelPickerRow> {
             }
             continue;
         }
-        if model_matches(m, &q) {
+        if !is_placeholder_model(&m.slug) && model_matches(m, &q) {
             rows.push(ModelPickerRow::Model {
                 slug: m.slug.clone(),
                 name: m.name.clone(),
@@ -202,6 +202,11 @@ pub(super) fn render_model_picker(frame: &mut Frame, full: Rect, app: &AppState)
     let saved_default = app
         .settings
         .default_model_for(catalog.driver, app.acp_agent_id.as_deref());
+    let effective_active = if app.picker_switches() {
+        String::new()
+    } else {
+        app.effective_model_slug()
+    };
 
     let (sel_levels, eff_display) = match sel_row {
         Some(ModelPickerRow::Orchestrator { .. }) => {
@@ -278,7 +283,8 @@ pub(super) fn render_model_picker(frame: &mut Frame, full: Rect, app: &AppState)
 
             match row {
                 ModelPickerRow::Model { slug, name, .. } => {
-                    let active = slug == catalog.active_model;
+                    let active = !effective_active.is_empty()
+                        && slug.eq_ignore_ascii_case(&effective_active);
                     let chrome = modal_row_chrome(is_sel, active, t.magenta, t);
                     let display = if name.trim().is_empty() {
                         slug.as_str()
@@ -378,6 +384,7 @@ pub(super) fn render_model_picker(frame: &mut Frame, full: Rect, app: &AppState)
                             ));
                         }
                     }
+                    let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
                     render_padded_row(frame, row_rect, spans, chrome.bg);
                 }
                 ModelPickerRow::Orchestrator { .. } => {
@@ -523,6 +530,7 @@ pub(super) fn render_model_picker(frame: &mut Frame, full: Rect, app: &AppState)
                             ));
                         }
                     }
+                    let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
                     render_padded_row(frame, row_rect, spans, chrome.bg);
                 }
                 ModelPickerRow::OrchestratorExecutor { .. } => {
@@ -620,6 +628,7 @@ pub(super) fn render_model_picker(frame: &mut Frame, full: Rect, app: &AppState)
                         spans.push(Span::styled("  ", chrome.bg_style));
                         spans.push(Span::styled(summary, detail_style));
                     }
+                    let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
                     render_padded_row(frame, row_rect, spans, chrome.bg);
                 }
             }

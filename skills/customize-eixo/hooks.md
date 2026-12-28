@@ -17,7 +17,7 @@ says if a hook cannot start.
 
 1. Find out which one eixo runs in: `$TMUX`, `$ZELLIJ`, `$WEZTERM_PANE`, `$KITTY_WINDOW_ID`, `$HC_TERMINAL_ID` (Herdr).
    If the shell of the agent has none of them, ask.
-2. **Herdr:** `eixo --setup=herdr` does all of it. It says which hooks of the user it replaces.
+2. **Herdr:** `eixo --setup=herdr` does all of it (hooks, the `eixo_viewer` mod, and an `eixo` entry in Herdr's `programs.json` dropdown). It says which hooks or entries of the user it replaces.
 3. **tmux** (3.1 or newer): copy [tmux.sh](tmux.sh) to `~/.config/eixo/hooks/tmux.sh`, keep it executable, and set the
    hooks as below. Panes open to the right of eixo and close by themselves.
 4. **Another one:** write the same script with its commands. `tmux.sh` shows what has to be there; what to replace is
@@ -91,7 +91,8 @@ shell, and as a variable. Take the variables in a script.
 
 **How it ends counts.** 0, or still running after 5 seconds (`open_hook_timeout_ms` for `open_hook`), means that it is
 shown. Anything else means that it is not: eixo then shows it itself, so a hook should fail for what it does not want. The
-first line on stderr is shown to the user.
+first line on stderr is shown to the user. A `subagent_hook` may also print `open` or `closed` on stdout so eixo's bar
+reflects whether its side pane is currently visible.
 
 ## Examples
 

@@ -100,7 +100,7 @@ pub(super) async fn run_team_prompt_with_entry(
     let daemon_info = client.call("daemon.info", None).await.ok();
     check_daemon_supports_expected_mode(daemon_info.as_ref(), explicit_mode)?;
     let events = client.events();
-    let params = first_session_params(&mut ui.app, opts, entry.as_ref(), &driver);
+    let params = first_session_params(&mut ui.app, opts, entry.as_ref(), &driver, None);
     let permissions = permission_params(&ui.app);
     let _ = client.call("permissions.set", Some(permissions)).await;
     if let Some(info) = daemon_info {

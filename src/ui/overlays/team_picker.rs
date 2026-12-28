@@ -47,12 +47,50 @@ pub fn team_model(app: &AppState, role: TeamRole) -> Option<String> {
     }
 }
 
+/// The model a role resolves to: explicit choice, else saved default, else catalog default.
+pub fn resolved_team_model(app: &AppState, role: TeamRole) -> Option<String> {
+    if let Some(slug) = team_model(app, role).filter(|m| !is_placeholder_model(m)) {
+        return Some(slug);
+    }
+    let driver = team_driver(app, role);
+    let acp = app.acp_agent_id.as_deref().filter(|_| driver == app.driver);
+    if let Some(saved) = app
+        .settings
+        .default_model_for(&driver, acp)
+        .filter(|d| !is_placeholder_model(&d.model))
+        .filter(|d| role == TeamRole::Orchestrator || !is_orchestrator_slug(&d.model))
+    {
+        return Some(saved.model.clone());
+    }
+    if let Some(catalog) = app.catalog_for(&driver) {
+        if let Some(def) = catalog.default_model() {
+            if role == TeamRole::Orchestrator || !is_orchestrator_slug(&def.slug) {
+                return Some(def.slug.clone());
+            }
+        }
+        if let Some(first) = catalog
+            .models
+            .iter()
+            .find(|m| !is_placeholder_model(&m.slug) && !is_orchestrator_slug(&m.slug))
+        {
+            return Some(first.slug.clone());
+        }
+    }
+    if driver == app.driver {
+        let slug = app.effective_model_slug();
+        if !slug.is_empty() && (role == TeamRole::Orchestrator || !is_orchestrator_slug(&slug)) {
+            return Some(slug);
+        }
+    }
+    None
+}
+
 pub fn team_effort(app: &AppState, role: TeamRole) -> Option<String> {
     let wanted = match role {
         TeamRole::Orchestrator => app.picker_model().effort,
         TeamRole::Executor => app.picker_executor().effort,
     };
-    let slug = team_model(app, role)?;
+    let slug = resolved_team_model(app, role)?;
     let driver = team_driver(app, role);
     let Some(catalog) = app.catalog_for(&driver) else {
         return wanted;
@@ -67,7 +105,7 @@ pub fn team_effort(app: &AppState, role: TeamRole) -> Option<String> {
 }
 
 pub fn team_model_is_current(app: &AppState, role: TeamRole, slug: Option<&str>) -> bool {
-    let current = team_model(app, role);
+    let current = resolved_team_model(app, role);
     match (current.as_deref(), slug) {
         (Some(a), Some(b)) => {
             a.eq_ignore_ascii_case(b) || (is_orchestrator_slug(a) && is_orchestrator_slug(b))
@@ -76,17 +114,10 @@ pub fn team_model_is_current(app: &AppState, role: TeamRole, slug: Option<&str>)
     }
 }
 
-/// Models to choose from. The session has a model, so its default is offered only for another
-/// harness.
+/// Models to choose from (only concrete models from the harness catalog).
 pub fn team_model_choices(app: &AppState, role: TeamRole, query: &str) -> Vec<TeamModelChoice> {
     let query = query.trim().to_lowercase();
     let mut choices = Vec::new();
-    if query.is_empty() && (role == TeamRole::Executor || app.picker_switches()) {
-        choices.push(TeamModelChoice {
-            slug: None,
-            name: "Default model".into(),
-        });
-    }
     let driver = team_driver(app, role);
     let Some(catalog) = app.catalog_for(&driver) else {
         return choices;
@@ -104,10 +135,9 @@ pub fn team_model_choices(app: &AppState, role: TeamRole, query: &str) -> Vec<Te
             });
         }
     }
-    let models = catalog
-        .models
-        .iter()
-        .filter(|m| !is_orchestrator_slug(&m.slug) && model_matches(m, &query));
+    let models = catalog.models.iter().filter(|m| {
+        !is_placeholder_model(&m.slug) && !is_orchestrator_slug(&m.slug) && model_matches(m, &query)
+    });
     choices.extend(models.map(|m| TeamModelChoice {
         slug: Some(m.slug.clone()),
         name: model_label(m).to_string(),
@@ -162,23 +192,56 @@ pub fn harness_name(driver: &str) -> &str {
 
 pub fn team_executor_label(app: &AppState, executor: Option<&TeamExecutor>) -> String {
     let Some(executor) = executor else {
-        return "Same harness, default model".into();
+        let slug = app.effective_model_slug();
+        if slug.is_empty() {
+            return "Same harness".into();
+        }
+        let model = team_model_name(app, &app.driver, &slug);
+        return format!("Same harness · {model}");
     };
     let harness = harness_short_label(&executor.driver);
-    let Some(slug) = executor.model.as_deref() else {
-        return format!("{harness} · default model");
+    let resolved = executor
+        .model
+        .as_deref()
+        .filter(|m| !is_placeholder_model(m))
+        .map(String::from)
+        .or_else(|| {
+            app.settings
+                .default_model_for(&executor.driver, None)
+                .filter(|d| !is_placeholder_model(&d.model) && !is_orchestrator_slug(&d.model))
+                .map(|d| d.model.clone())
+        })
+        .or_else(|| {
+            app.catalog_for(&executor.driver)
+                .and_then(|c| c.default_model())
+                .filter(|m| !is_orchestrator_slug(&m.slug))
+                .map(|m| m.slug.clone())
+        })
+        .or_else(|| {
+            (executor.driver == app.driver)
+                .then(|| app.effective_model_slug())
+                .filter(|s| !s.is_empty() && !is_orchestrator_slug(s))
+        });
+    let Some(slug) = resolved else {
+        return harness.to_string();
     };
-    let model = team_model_name(app, &executor.driver, slug);
-    match executor.effort.as_deref() {
+    let model = team_model_name(app, &executor.driver, &slug);
+    let effort = executor.effort.as_deref().or_else(|| {
+        app.settings
+            .default_model_for(&executor.driver, None)
+            .filter(|d| d.model.eq_ignore_ascii_case(&slug))
+            .and_then(|d| d.effort.as_deref())
+    });
+    match effort {
         Some(effort) => format!("{harness} · {model} · {effort}"),
         None => format!("{harness} · {model}"),
     }
 }
 
-/// What the default model of a harness is, as far as we know.
+/// Detail shown alongside an auto-selected harness default model.
 fn default_model_detail(app: &AppState, driver: &str) -> String {
     let Some(saved) = app.settings.default_model_for(driver, None) else {
-        return "picked by the harness".into();
+        return "harness default".into();
     };
     let model = team_model_name(app, driver, &saved.model);
     match saved.effort.as_deref() {
@@ -341,6 +404,7 @@ fn render_choice(
             on_row(t.muted),
         ));
     }
+    let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
     render_padded_row(frame, area, spans, chrome.bg);
 }
 
@@ -411,22 +475,30 @@ fn render_form_row(
         }
         TeamPickerRow::Model(role) => {
             let driver = team_driver(app, *role);
-            match team_model(app, *role) {
+            let explicit = team_model(app, *role);
+            match resolved_team_model(app, *role) {
                 Some(slug) => {
                     let name = team_model_name(app, &driver, &slug);
-                    (Some(name), String::new(), t.cyan)
+                    let detail = if explicit.is_none() {
+                        default_model_detail(app, &driver)
+                    } else {
+                        String::new()
+                    };
+                    (Some(name), detail, t.cyan)
                 }
                 None => {
-                    let detail = default_model_detail(app, &driver);
-                    (Some("Default model".into()), detail, t.cyan)
+                    let detail = if app.harness_models_loading.contains(&driver) {
+                        "loading…".into()
+                    } else {
+                        "pick a model".into()
+                    };
+                    (None, detail, t.muted)
                 }
             }
         }
         TeamPickerRow::Effort(role) => match team_effort(app, *role) {
             Some(effort) => (Some(effort), String::new(), t.magenta),
-            None if team_model(app, *role).is_none() => {
-                (None, "comes with the default model".into(), t.muted)
-            }
+            None if resolved_team_model(app, *role).is_none() => (None, String::new(), t.muted),
             None => (None, "none for this model".into(), t.muted),
         },
         TeamPickerRow::Choice(_) => return,
@@ -435,15 +507,12 @@ fn render_form_row(
         let value = truncate_display(&value, row_w.saturating_sub(used + 4));
         let pill = format!("‹ {value} ›");
         let pill_w = pill.width();
-        // A click on a model opens the list instead.
-        if !matches!(row, TeamPickerRow::Model(_)) {
-            let pill_area = Rect {
-                x: area.x + used as u16,
-                width: pill_w as u16,
-                ..area
-            };
-            push_clamped_hit(hits, area, pill_area, UiHit::OverlayCycleTeamRow(idx));
-        }
+        let pill_area = Rect {
+            x: area.x + used as u16,
+            width: pill_w as u16,
+            ..area
+        };
+        push_clamped_hit(hits, area, pill_area, UiHit::OverlayCycleTeamRow(idx));
         spans.push(Span::styled(
             pill,
             on_row(color).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -455,6 +524,7 @@ fn render_form_row(
         truncate_display(&detail, row_w.saturating_sub(used)),
         on_row(t.muted),
     ));
+    let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
     render_padded_row(frame, area, spans, chrome.bg);
 }
 
@@ -470,7 +540,7 @@ fn render_team_footer(
     let line = Rect { height: 1, ..foot };
     // In the list, a row is chosen first.
     let done = if app.picker.listing.is_none() {
-        " Done "
+        " Apply "
     } else {
         ""
     };
@@ -527,10 +597,10 @@ fn render_team_footer(
         let hint = match rows.get(selected) {
             Some(TeamPickerRow::Choice(_)) | None if narrow => " Tab · Enter · Esc back",
             Some(_) if narrow => " Tab · ←/→ · Enter · Esc",
-            Some(TeamPickerRow::Mode) => " Tab · ←/→ on or off · Enter done · Esc",
-            Some(TeamPickerRow::Harness(_)) => " Tab · ←/→ harness · Enter done · Esc",
-            Some(TeamPickerRow::Model(_)) => " Tab · ←/→ model · Enter list · Esc",
-            Some(TeamPickerRow::Effort(_)) => " Tab · ←/→ effort · Enter done · Esc",
+            Some(TeamPickerRow::Mode) => " Tab · ←/→ on or off · Enter apply · Esc",
+            Some(TeamPickerRow::Harness(_)) => " Tab · ←/→ harness · Enter apply · Esc",
+            Some(TeamPickerRow::Model(_)) => " Tab · ←/→ model · Enter apply · Esc",
+            Some(TeamPickerRow::Effort(_)) => " Tab · ←/→ effort · Enter apply · Esc",
             _ => " Tab · ↑/↓ · Enter choose · Esc back",
         };
         render_modal_footer_hint(

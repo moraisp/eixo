@@ -111,7 +111,7 @@ into the user's own folders. Each harness gets it in a way of its own (`bridge/s
 | Codex | `skills/extraRoots/set`, for the app-server that all sessions share |
 | Antigravity | as a plugin in the profile that eixo keeps for it |
 | Pi | `--skill` |
-| OpenCode | `OPENCODE_CONFIG_DIR`, a config folder on top of the user's. It goes without if the user has set that variable |
+| OpenCode | `OPENCODE_CONFIG_DIR`, mirroring `~/.config/opencode` via symlinks and merging `skills/` with `customize-eixo` (OpenCode 2 replaces `~/.config/opencode` when `OPENCODE_CONFIG_DIR` is set). Goes without if the user has set that variable |
 | Cursor | its SDK has no option and reads fixed folders only, so inside eixo's worker `~/.cursor/skills` lists as if the skill were in it. That holds while eixo is somewhere in the home folder: the SDK drops skills from elsewhere |
 
 OpenCode also has `skills.paths`, but what we pass there would replace the paths of the user.

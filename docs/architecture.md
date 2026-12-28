@@ -81,7 +81,70 @@ If the harness does not have the conversation (after a switch, or a fork or rewi
 writes it out (`transcript.rs`), and it goes along with the next prompt. `handoff.ts` has the older part summed up only
 if the new model cannot hold all of it.
 
+### File rollback (`/rollback` and Message Actions → Rollback)
+
+`/rewind` (`/undo`) and Message Actions → **Return** only trim conversation context and leave workspace files untouched.
+`/rollback [n]` and Message Actions → **Rollback files & conversation** open a two-step confirmation (review with an
+optional **Include recoverable files outside repo** toggle, off by default, followed by an explicit destructive
+confirmation) and send `session.rollback` with `includeOutsideRepo` (failing closed on older daemons with no fallback).
+
+Because none of the vendored provider drivers perform safe per-turn file rollback in `rollbackThread`, the bridge keeps
+a bounded per-turn workspace snapshot store (`bridge/src/fileRollback.ts`):
+
+- **Workspace snapshot scope:** restoration rolls the workspace back to the pre-turn snapshot. Any uncommitted edits made
+  by the user or other sessions since the target turn can also be lost, and new files created since then will be removed.
+  Git index and commits (`HEAD`) are unaffected (it never runs `git reset`, `git clean`, or `git checkout`).
+- **Git repositories:** snapshots dirty, staged, untracked, and deleted files before each turn (capped at 10 MiB/file,
+  50 MiB/turn, 150 MiB/session deduplicated, 64 turns) and restores clean tracked files from pre-turn `HEAD` using
+  read-only git commands. Pre-turn uncommitted edits and untouched ignored files are preserved. If `HEAD` moved during
+  rolled-back turns, working-tree files are still restored and the status message notes that `git reset` was not run.
+- **Non-git folders:** takes a bounded workspace snapshot (up to 2,000 files, skipping `.git`, `node_modules`, `target`,
+  `.venv`, `dist`, `build`, etc.) and refuses full capture on `/` or the home directory (or when caps are exceeded).
+- **Outside-repo files (`includeOutsideRepo`, default off):** never scans the filesystem broadly; only restores tracked
+  outside-repo edits captured via pre-edit hooks (Cursor, Antigravity, Claude `canUseTool`) or unambiguous `file_change`
+  inverses. Unobserved shell or external edits outside the repo may go unreported and unrecovered; observed but
+  unrecoverable edits (e.g. externally modified files) are skipped and reported in the daemon's result message.
+- **Limits & partial failures:** turns from earlier/resumed daemon sessions or evicted past 64 turns have no snapshot;
+  `session.rollback` fails preflight (`ok: false`) and leaves both conversation and files untouched. Busy or closing
+  sessions are refused. If the conversation was already rewound but file restoration partially failed (`filesOk: false`),
+  the TUI updates the conversation and surfaces the daemon's warning first.
+
 A prompt that starts with `//` goes to the harness as its own command, without anything added.
+
+## Harness parity and local models
+
+eixo proxies each harness's native capabilities through unmodified `vendor/t3code` drivers and adds lightweight
+bridge fallbacks only where a harness lacks a core primitive (such as `ask_user` and supervised Plan enforcement on
+Pi, or explicit lower compaction thresholds on Pi and OpenCode 2). Capabilities that belong to the harness itself
+or require cloud APIs are intentionally left unsupported rather than reinvented:
+
+- **Pi:**
+  - *Subagents:* no built-in subagent tool; upstream bridges subagents only when the user installs the third-party
+    `pi-subagents` extension. Use `/team` for delegation otherwise.
+  - *External MCP servers:* upstream `provider-pi` only injects eixo's own `t3-code` MCP endpoint (`show_media`,
+    `run_with_secret`, `ask_user`, team tools), not external servers from `~/.config/eixo/mcp.json`. Configure
+    additional MCP servers natively with `pi mcp`.
+  - *Todos & background tasks:* Pi exposes neither native todo lists nor background-task tracking.
+  - *Compaction floor:* Pi retains its last `keepRecentTokens` (default 20,000 estimated tokens at ~4 chars/token)
+    verbatim and rejects `/compact` with `"Nothing to compact (session too small)"` until earlier history sits
+    before that cut point.
+  - *Extension-defined models & title generation:* upstream `PiTextGeneration` runs `pi --no-extensions`, so models
+    registered only via `~/.pi/agent/extensions/*.ts` (such as Omarchy's `omarchy-local/*`) fall back to heuristic
+    titles unless also defined in `~/.pi/agent/models.json`.
+- **OpenCode 2:**
+  - *Dynamic MCP injection:* upstream `OpenCode2ProviderCapabilities` marks `supportsMcpTools: false`; static MCP
+    servers and custom providers in `~/.config/opencode/opencode.json` remain available via eixo's mirrored
+    `OPENCODE_CONFIG_DIR`.
+  - *Todos:* OpenCode 2.6+ does not expose a todo/task-list tool to sessions.
+  - *Compaction:* default `auto` leaves OpenCode 2's native background compaction untouched; an explicit user
+    threshold triggers `/compact` between turns.
+- **Local models (Pi, OpenCode, Ollama, `omarchy-local`):**
+  - *Quota / spend limits:* built-in `/usage` quota limits only query official cloud APIs (Antigravity, Codex,
+    Claude, Cursor) and report `unsupported` for Pi and local providers.
+  - *Single-GPU concurrency & small-model limits:* single-slot local servers (e.g., `llama-server --parallel 1`)
+    serialize concurrent turns (background helpers, parallel teammates), and smaller local models may occasionally
+    skip steps in multi-tool prompts or ignore mid-turn steers. Heuristic titles (`title_generation_mode: "heuristic"`)
+    and low concurrency are recommended.
 
 ## Hot reload
 

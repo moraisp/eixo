@@ -137,6 +137,7 @@ pub(super) fn render_turn_jump(frame: &mut Frame, full: Rect, app: &AppState) ->
                     Style::default().fg(t.muted).bg(chrome.bg),
                 ));
             }
+            let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
             render_padded_row(
                 frame,
                 Rect {
@@ -264,13 +265,27 @@ pub(super) fn render_message_actions(
         )
     };
 
-    let notice_full = if app.is_running {
-        " ⚠ Stop the active turn (Esc) first before forking or returning."
+    let rollback_desc = if !can_return {
+        "Already at latest message — no later turns to roll back".into()
+    } else if target.restores_prompt() {
+        format!(
+            "Revert {dropped} turn{} & files · 2-step confirm · edit prompt",
+            plural(dropped)
+        )
     } else {
-        " Context only — workspace files are not rolled back."
+        format!(
+            "Revert {dropped} later turn{} & files · 2-step confirm",
+            plural(dropped)
+        )
+    };
+
+    let notice_full = if app.is_running {
+        " ⚠ Stop the active turn (Esc) first."
+    } else {
+        " Return keeps files · Rollback reverts files (2-step confirm)"
     };
     let full_hint = if can_return {
-        " ↑↓ select · Click/Enter confirm · F fork · R return · Esc"
+        " ↑↓ select · Enter · F fork · R return · B rollback · Esc"
     } else {
         " Click/Enter confirm · F fork · Esc close"
     };
@@ -278,12 +293,14 @@ pub(super) fn render_message_actions(
         .width()
         .max(6 + single_line_preview.width().min(56))
         .max(" ▸ Return to this message (clean context)".width())
+        .max(" ▸ Rollback files & conversation".width())
         .max(3 + fork_desc.width())
         .max(3 + return_desc.width())
+        .max(3 + rollback_desc.width())
         .max(notice_full.width())
         .max(full_hint.width());
     let w = compact_modal_width(full, content_w, 40, 72);
-    let h = compact_modal_height(full, 11, 10, 14);
+    let h = compact_modal_height(full, 15, 11, 17);
     let area = centered_fixed_rect(full, w, h);
 
     let badge_txt = format!("Turn {abs_turn}/{abs_total} · {role_label}");
@@ -329,45 +346,57 @@ pub(super) fn render_message_actions(
     let options_area = shell.body;
     let mut hits = Vec::new();
     let max_opt_w = (options_area.width as usize).saturating_sub(4).max(8);
-    let selected = app.overlay_selected.min(1);
+    let selected = app.overlay_selected.min(2);
 
-    let options: [(&str, &str, bool); 2] = [
-        ("Fork from this message", &fork_desc, true),
+    let options: [(&str, &str, bool, bool); 3] = [
+        ("Fork from this message", &fork_desc, true, false),
         (
             "Return to this message (clean context)",
             &return_desc,
             can_return,
+            false,
+        ),
+        (
+            "Rollback files & conversation",
+            &rollback_desc,
+            can_return,
+            true,
         ),
     ];
 
-    let gap: u16 = if options_area.height >= 5 { 1 } else { 0 };
+    let gap: u16 = if options_area.height >= 8 { 1 } else { 0 };
+    let two_line_rows = options_area.height >= 6;
     let mut cur_y = options_area.y;
-    for (idx, (label, desc, enabled)) in options.iter().enumerate() {
+    for (idx, (label, desc, enabled, destructive)) in options.iter().enumerate() {
         if cur_y >= options_area.y.saturating_add(options_area.height) {
             break;
         }
         let is_sel = selected == idx;
-        let rail_color = if *enabled { t.accent } else { t.muted };
+        let rail_color = if !*enabled {
+            t.muted
+        } else if *destructive {
+            t.red
+        } else {
+            t.accent
+        };
         let chrome = modal_row_chrome(is_sel, false, rail_color, t);
         let title_text = truncate_display(label, (options_area.width as usize).saturating_sub(3));
         let desc_text = truncate_display(desc, max_opt_w);
 
-        let title_style = if is_sel {
-            if *enabled {
-                Style::default()
-                    .fg(t.fg_bright)
-                    .bg(chrome.bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(t.muted)
-                    .bg(chrome.bg)
-                    .add_modifier(Modifier::BOLD)
-            }
-        } else if *enabled {
-            Style::default().fg(t.fg_bright).bg(chrome.bg)
+        let title_fg = if !*enabled {
+            t.muted
+        } else if *destructive {
+            t.red
         } else {
-            Style::default().fg(t.muted).bg(chrome.bg)
+            t.fg_bright
+        };
+        let title_style = if is_sel {
+            Style::default()
+                .fg(title_fg)
+                .bg(chrome.bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(title_fg).bg(chrome.bg)
         };
         let desc_style = if is_sel && *enabled {
             Style::default().fg(t.fg_soft).bg(chrome.bg)
@@ -380,11 +409,12 @@ pub(super) fn render_message_actions(
                 .add_modifier(Modifier::ITALIC)
         };
 
-        let row_h = if cur_y + 1 < options_area.y.saturating_add(options_area.height) {
-            2
-        } else {
-            1
-        };
+        let row_h =
+            if two_line_rows && cur_y + 1 < options_area.y.saturating_add(options_area.height) {
+                2
+            } else {
+                1
+            };
         let card_rect = Rect {
             x: options_area.x,
             y: cur_y,
@@ -426,8 +456,10 @@ pub(super) fn render_message_actions(
                 Style::default().fg(t.yellow),
             ))
         } else {
-            let notice = if foot.width < 54 {
-                " Context only — files stay untouched."
+            let notice = if foot.width < 46 {
+                " Return: context · Rollback: files"
+            } else if foot.width < 60 {
+                " Return keeps files · Rollback reverts files."
             } else {
                 notice_full
             };
@@ -448,8 +480,10 @@ pub(super) fn render_message_actions(
             );
         }
         if foot.height >= 2 {
-            let hint = if foot.width < 46 {
-                " Click/Enter · F fork · R return · Esc"
+            let hint = if !can_return {
+                full_hint
+            } else if foot.width < 56 {
+                " F fork · R return · B rollback · Esc"
             } else {
                 full_hint
             };
@@ -485,13 +519,16 @@ pub(super) fn render_find_bar(frame: &mut Frame, full: Rect, app: &AppState) -> 
         height: h,
     };
     frame.render_widget(Clear, area);
-    let count = if app.find_matches.is_empty() {
+    let empty_query = app.overlay_query.trim().is_empty();
+    let count = if empty_query {
+        String::new()
+    } else if app.find_matches.is_empty() {
         "0 matches".into()
     } else {
         format!("{} / {}", app.find_idx + 1, app.find_matches.len())
     };
     let count_color = if app.find_matches.is_empty() {
-        t.muted
+        t.red
     } else {
         t.cyan
     };
@@ -502,25 +539,43 @@ pub(super) fn render_find_bar(frame: &mut Frame, full: Rect, app: &AppState) -> 
     } else {
         ""
     };
-    let fixed_w = "  ⌕ ".width() + "▏".width() + "   ".width() + count.width() + hint.width();
-    let max_query_w = (area.width.saturating_sub(2) as usize).saturating_sub(fixed_w);
-    let shown_query = end_that_fits(&app.overlay_query, max_query_w);
-    let line = Line::from(vec![
-        Span::styled(
-            "  ⌕ ",
-            Style::default().fg(t.orange).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(shown_query.to_string(), Style::default().fg(t.fg_bright)),
-        Span::styled("▏", Style::default().fg(t.orange)),
-        Span::styled("   ", Style::default()),
-        Span::styled(
-            count,
-            Style::default()
-                .fg(count_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(hint, Style::default().fg(t.muted)),
-    ]);
+    let line = if empty_query {
+        let fixed_w = "  ⌕ ".width() + "▏".width() + hint.width();
+        let max_ph_w = (area.width.saturating_sub(2) as usize).saturating_sub(fixed_w);
+        let ph = truncate_display("Type to search…", max_ph_w);
+        Line::from(vec![
+            Span::styled(
+                "  ⌕ ",
+                Style::default().fg(t.orange).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▏", Style::default().fg(t.orange)),
+            Span::styled(
+                ph,
+                Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+            ),
+            Span::styled(hint, Style::default().fg(t.muted)),
+        ])
+    } else {
+        let fixed_w = "  ⌕ ".width() + "▏".width() + "   ".width() + count.width() + hint.width();
+        let max_query_w = (area.width.saturating_sub(2) as usize).saturating_sub(fixed_w);
+        let shown_query = end_that_fits(&app.overlay_query, max_query_w);
+        Line::from(vec![
+            Span::styled(
+                "  ⌕ ",
+                Style::default().fg(t.orange).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(shown_query.to_string(), Style::default().fg(t.fg_bright)),
+            Span::styled("▏", Style::default().fg(t.orange)),
+            Span::styled("   ", Style::default()),
+            Span::styled(
+                count,
+                Style::default()
+                    .fg(count_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(hint, Style::default().fg(t.muted)),
+        ])
+    };
     frame.render_widget(
         Paragraph::new(line).block(
             Block::default()

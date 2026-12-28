@@ -156,6 +156,17 @@ fn full_app() -> AppState {
         turn_idx: 1,
         role: MessageRole::User,
     });
+    app.rollback_confirm = Some(crate::state::app::RollbackConfirmState {
+        session_id: "s1".into(),
+        total_turns: 2,
+        turns_to_drop: 1,
+        restore_prompt: true,
+        first_dropped_turn_id: Some("t2".into()),
+        target_label: "Turn 2/2 · You".into(),
+        target_preview: WILD.into(),
+        include_outside_repo: false,
+        step: crate::state::app::RollbackConfirmStep::Review,
+    });
     app.find_matches = vec![(1, WILD.into())];
     app.doc_title = WILD.into();
     app.doc_content = markdown();
@@ -401,6 +412,7 @@ fn overlays_can_be_drawn_in_any_size() {
         Find,
         Help,
         MessageActions,
+        RollbackConfirm,
         Mode,
         Plugin,
     ] {

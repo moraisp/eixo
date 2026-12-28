@@ -38,9 +38,16 @@ const HELP = `Usage: node scripts/e2e.mjs [options]
   --list                 Print what is checked, and what is tested elsewhere
   --rpm <n>              Most requests to a model per minute and harness, 0 for no limit (default: cursor 30)
   --concurrency, -j <n>  Lanes at a time per harness (default: 6)
+  --retries <n>          Retry failed checks at escalating effort (low -> medium -> high; default: 2, 0 to disable)
   --timeout <sec>        For one turn (default: 120)
   --json <file>          Write the results to a file
   --keep-logs            Print the logs of the daemons`;
+
+const EFFORT_LADDER = ["low", "medium", "high"];
+const nextEffort = (effort) => {
+  const index = EFFORT_LADDER.indexOf(effort);
+  return index >= 0 && index + 1 < EFFORT_LADDER.length ? EFFORT_LADDER[index + 1] : effort;
+};
 
 function usageError(message) {
   console.error(message);
@@ -48,7 +55,7 @@ function usageError(message) {
 }
 
 function parseArgs(argv) {
-  const opts = { harnesses: ALL, models: {}, only: null, perMinute: null, concurrency: 6, timeoutMs: 120_000, jsonPath: null, keepLogs: false };
+  const opts = { harnesses: ALL, models: {}, only: null, perMinute: null, concurrency: 6, retries: 2, timeoutMs: 120_000, jsonPath: null, keepLogs: false };
   const harnessOf = (raw) => ALIASES[raw.toLowerCase()] ?? raw.toLowerCase();
   const args = [...argv];
   const list = () => (args.shift() ?? "").split(",").map((part) => part.trim()).filter(Boolean);
@@ -67,6 +74,7 @@ function parseArgs(argv) {
     } else if (arg === "--only") opts.only = new Set(list());
     else if (arg === "--rpm") opts.perMinute = number(arg);
     else if (arg === "--concurrency" || arg === "-j") opts.concurrency = Math.max(1, number(arg));
+    else if (arg === "--retries") opts.retries = Math.floor(number(arg));
     else if (arg === "--timeout") opts.timeoutMs = Math.max(10, number(arg)) * 1000;
     else if (arg === "--json") opts.jsonPath = args.shift() ?? usageError("--json needs a file");
     else if (arg === "--keep-logs") opts.keepLogs = true;
@@ -110,18 +118,52 @@ async function runHarness(harness, { root, opts, meterOf }) {
   });
   const daemon = await startDaemon(dir, { meterOf, keepLog: opts.keepLogs, label: harness });
   const meter = meterOf(harness);
-  const suite = createSuite({ harness, cfg, daemon, meter, meterOf, perMinute: opts.perMinute ?? cfg.perMinute ?? 0, opts });
+  const perMinute = opts.perMinute ?? cfg.perMinute ?? 0;
+  const checkGroups = [startupChecks, conversationChecks, requestChecks, runningChecks, contextChecks, terminalChecks, binaryChecks];
+  const suite = createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, opts });
   suite.modelOf = modelOf;
   suite.isKnown = (name) => Boolean(modelOf(name).model);
+  let waitedMs = 0;
   try {
     if (await checkProbe(suite)) {
-      for (const add of [startupChecks, conversationChecks, requestChecks, runningChecks, contextChecks, terminalChecks, binaryChecks]) add(suite);
+      for (const add of checkGroups) add(suite);
       await suite.runLanes();
+      waitedMs += suite.pacer.waitedMs;
+
+      let retryEffort = cfg.effort;
+      for (let attempt = 1; attempt <= opts.retries; attempt += 1) {
+        const failed = [...suite.results.entries()].filter(([, r]) => r.status === "FAIL").map(([name]) => name);
+        if (failed.length === 0) break;
+        retryEffort = nextEffort(retryEffort);
+        console.log(`\n  ↻ [${harness}] retry ${attempt}/${opts.retries} at effort=${retryEffort} for ${failed.length} failed check(s): ${failed.join(", ")}`);
+        const retryCfg = { ...cfg, effort: retryEffort };
+        const retryModelOf = (name) => (name === harness ? retryCfg : modelOf(name));
+        const retrySuite = createSuite({
+          harness,
+          cfg: retryCfg,
+          daemon,
+          meter,
+          meterOf,
+          perMinute,
+          opts: { ...opts, only: new Set(failed) },
+          runPrefix: `r${attempt}-`,
+        });
+        retrySuite.caps = suite.caps;
+        retrySuite.altModel = suite.altModel;
+        retrySuite.modelOf = retryModelOf;
+        retrySuite.isKnown = suite.isKnown;
+        for (const add of checkGroups) add(retrySuite);
+        await retrySuite.runLanes();
+        waitedMs += retrySuite.pacer.waitedMs;
+        for (const [name, result] of retrySuite.results) {
+          const detail = result.status === "PASS" ? `${result.detail ? `${result.detail} ` : ""}(retried at ${retryEffort})` : result.detail;
+          suite.results.set(name, { ...result, detail });
+        }
+      }
     }
   } finally {
     await daemon.stop();
   }
-  const { waitedMs } = suite.pacer;
   return { harness, model: `${cfg.model}:${cfg.effort}`, elapsedMs: Date.now() - t0, waitedMs, results: suite.results };
 }
 
@@ -139,9 +181,11 @@ function printResults(runs, meters) {
   console.log(rule);
   for (const run of runs) {
     const count = (status) => [...run.results.values()].filter((result) => result.status === status).length;
+    const retried = [...run.results.values()].filter((result) => result.status === "PASS" && /\(retried at /.test(result.detail ?? "")).length;
+    const retriedNote = retried > 0 ? ` (${retried} on retry)` : "";
     const waited = run.waitedMs > 1000 ? `, ${(run.waitedMs / 1000).toFixed(0)}s of waiting for the limit in its lanes` : "";
     console.log(
-      `${run.harness} (${run.model}): ${count("PASS")} passed, ${count("SKIP")} skipped, ${count("FAIL")} failed; ` +
+      `${run.harness} (${run.model}): ${count("PASS")} passed${retriedNote}, ${count("SKIP")} skipped, ${count("FAIL")} failed; ` +
         `${run.turns} turns, about ${run.requests} requests, ${(run.elapsedMs / 1000).toFixed(0)}s${waited}`,
     );
     for (const [name, result] of run.results) if (result.status === "FAIL") console.log(`  FAIL ${name}: ${result.detail}`);

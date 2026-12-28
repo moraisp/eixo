@@ -43,6 +43,13 @@ function dirnamePosix(p) {
   return p.slice(0, idx);
 }
 
+function basenamePosix(p) {
+  if (!p) return "";
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
 function resolvePosixPath(baseFile, rel) {
   let clean = rel;
   if (clean.startsWith("file://")) {
@@ -75,28 +82,37 @@ function frameRel(asset, idx) {
   return `${asset.frames_rel_dir}/f_${String(n).padStart(5, "0")}.jpg`;
 }
 
+function parseTerminalRequest(term, fallbackAddr = "") {
+  const raw = term?.labels?.[OPEN_LABEL];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    const rawAddr = term.address || "";
+    const a = rawAddr && (rawAddr.includes("/") || !fallbackAddr.includes("/"))
+      ? rawAddr
+      : (fallbackAddr || rawAddr);
+    const machine = a.includes("/") ? a.split("/")[0] : null;
+    const ack = term?.labels?.[ACK_LABEL] ?? "";
+    return { ...parsed, terminal: a, machine, _ack: String(ack) };
+  } catch {
+    return null;
+  }
+}
+
+function isAlreadyAcked(req) {
+  return Boolean(req && req.seq && req._ack && String(req.seq) === String(req._ack));
+}
+
 function readFocusedRequest() {
   const all = terminals();
   const addr = focused()?.terminal;
-  const parse = (term) => {
-    const raw = term?.labels?.[OPEN_LABEL];
-    if (!raw) return null;
-    try {
-      const parsed = JSON.parse(raw);
-      const a = term.address || "";
-      const machine = a.includes("/") ? a.split("/")[0] : null;
-      return { ...parsed, terminal: a, machine };
-    } catch {
-      return null;
-    }
-  };
   if (addr) {
-    const exact = parse(all.find((t) => t.address === addr));
+    const exact = parseTerminalRequest(all.find((t) => t.address === addr), addr);
     if (exact) return exact;
   }
   let best = null;
   for (const term of all) {
-    const req = parse(term);
+    const req = parseTerminalRequest(term);
     if (req && (!best || Number(req.seq || 0) > Number(best.seq || 0))) best = req;
   }
   return best;
@@ -105,12 +121,20 @@ function readFocusedRequest() {
 export default class EixoViewer extends View {
   init(initialProps, cx) {
     this.handle = cx.focus_handle();
-    const src = initialProps?.path || initialProps?.before || initialProps?.after
+    const hasExplicit = Boolean(initialProps?.path || initialProps?.before || initialProps?.after);
+    const focusedAddr = focused()?.terminal || null;
+    const snapshot = hasExplicit ? null : readFocusedRequest();
+    const needsLiveCheck = !hasExplicit && Boolean(focusedAddr) && (
+      !snapshot || snapshot.terminal !== focusedAddr || isAlreadyAcked(snapshot)
+    );
+    const src = hasExplicit
       ? initialProps
-      : { ...(readFocusedRequest() || {}), ...(initialProps || {}) };
+      : (needsLiveCheck ? (initialProps || {}) : { ...(snapshot || {}), ...(initialProps || {}) });
 
     this.overlayId = src?.overlay ?? null;
-    this.terminal = null;
+    this.terminal = needsLiveCheck ? focusedAddr : null;
+    this.resolvingInitial = false;
+    this.closed = false;
     this.takeRequest(src);
 
     this.asset = null;
@@ -151,15 +175,53 @@ export default class EixoViewer extends View {
 
     if (checking()) return;
 
-    this.acknowledge(src);
-
     this.handle.focus();
+    if (needsLiveCheck) {
+      this.resolvingInitial = true;
+      this.resolveInitialRequest(focusedAddr, snapshot, initialProps, cx);
+      return;
+    }
+
+    this.acknowledge(src);
     if (!this.path && !this.before && !this.after) {
       this.loading = false;
       this.error = "No file selected — open a file or media item from eixo.";
       return;
     }
-    this.loadAsset(cx);
+    this.loadAsset(cx, { notify: false });
+  }
+
+  notifyView(cx) {
+    if (!this.closed && cx?.phase?.() !== "render") {
+      cx.notify();
+    }
+  }
+
+  resolveInitialRequest(focusedAddr, snapshot, initialProps, cx) {
+    cx.spawn(async (cx) => {
+      let fresh = null;
+      try {
+        const res = await hc(["get", "--json", String(focusedAddr)]);
+        const raw = (res?.stdout || "").trim();
+        if (raw) {
+          fresh = parseTerminalRequest(JSON.parse(raw), focusedAddr);
+        }
+      } catch {}
+      if (this.closed || !this.resolvingInitial) return;
+      this.resolvingInitial = false;
+
+      const base = fresh || snapshot;
+      const chosen = base ? { ...base, ...(initialProps || {}) } : (initialProps || {});
+      this.takeRequest(chosen);
+      this.acknowledge(chosen);
+      if (!this.path && !this.before && !this.after) {
+        this.loading = false;
+        this.error = "No file selected — open a file or media item from eixo.";
+        this.notifyView(cx);
+        return;
+      }
+      this.loadAsset(cx);
+    });
   }
 
   takeRequest(src) {
@@ -185,14 +247,16 @@ export default class EixoViewer extends View {
   }
 
   applyLiveRequest(src, cx) {
+    this.resolvingInitial = false;
     this.takeRequest(src);
     this.acknowledge(src);
-    cx.spawn(async (cx) => {
-      this.loadAsset(cx);
-    });
+    // Called from render(cx): update state for this pass without calling cx.notify() during render.
+    this.loadAsset(cx, { notify: false });
   }
 
   close() {
+    this.closed = true;
+    this.resolvingInitial = false;
     this.stopTimers();
     this.releaseEditor();
   }
@@ -572,10 +636,11 @@ export default class EixoViewer extends View {
     }
   }
 
-  loadAsset(cx) {
+  loadAsset(cx, { notify = true } = {}) {
     const seq = ++this.loadSeq;
     this.stopTimers();
     this.releaseEditor();
+    this.asset = null;
     this.loading = true;
     this.pageLoading = false;
     this.error = null;
@@ -586,7 +651,14 @@ export default class EixoViewer extends View {
     this.readyFrames = 1;
     this.estFrames = 1;
     this.videoDone = true;
-    cx.notify();
+    if (notify) this.notifyView(cx);
+
+    if (!this.path && !this.before && !this.after) {
+      this.loading = false;
+      this.error = "No file selected — open a file or media item from eixo.";
+      if (notify) this.notifyView(cx);
+      return;
+    }
 
     const args = [FETCHER, "prepare", "--mode", this.mode];
     if (this.kind) args.push("--kind", this.kind);
@@ -599,13 +671,13 @@ export default class EixoViewer extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await exec("python3", args, { timeout: 60000 });
-        if (seq !== this.loadSeq) return;
+        if (this.closed || seq !== this.loadSeq) return;
         const raw = (res.stdout || "").trim();
         const data = raw ? JSON.parse(raw) : { ok: false, error: res.stderr?.trim() || "fetch failed" };
         if (!data.ok) {
           this.error = data.error || "Could not load file";
           this.loading = false;
-          cx.notify();
+          this.notifyView(cx);
           return;
         }
         this.asset = data;
@@ -631,12 +703,12 @@ export default class EixoViewer extends View {
           if (!this.videoDone) this.startVideoPoll(cx);
         }
         if (this.showsImageCanvas() && this.hasSized) this.applyFit();
-        cx.notify();
+        this.notifyView(cx);
       } catch (err) {
-        if (seq !== this.loadSeq) return;
+        if (this.closed || seq !== this.loadSeq) return;
         this.error = String(err?.message || err);
         this.loading = false;
-        cx.notify();
+        this.notifyView(cx);
       }
     });
   }
@@ -1117,8 +1189,13 @@ export default class EixoViewer extends View {
     if (!checking()) {
       const latest = readFocusedRequest();
       const nextSeq = Number(latest?.seq || 0);
-      if (latest && nextSeq > this.requestSeq && (!this.terminal || latest.terminal === this.terminal)) {
-        this.applyLiveRequest(latest, cx);
+      const sameTerminal = !this.terminal || latest?.terminal === this.terminal;
+      if (latest && sameTerminal) {
+        if (this.resolvingInitial && !isAlreadyAcked(latest)) {
+          this.applyLiveRequest(latest, cx);
+        } else if (!this.resolvingInitial && nextSeq > this.requestSeq) {
+          this.applyLiveRequest(latest, cx);
+        }
       }
       if (this.isVideo() && this.playing && !this.playTimer && window()?.visible !== false) {
         this.startPlayTimer(cx);
@@ -1167,7 +1244,7 @@ export default class EixoViewer extends View {
       ? "Side-by-Side"
       : "";
 
-    const baseHeading = this.title || this.asset?.name || "Eixo Viewer";
+    const baseHeading = this.title || this.asset?.name || basenamePosix(this.path) || "Eixo Viewer";
     const heading = this.line && (this.isCode() || this.isMarkdown() || this.isHtml())
       ? `${baseHeading}:L${this.line}`
       : baseHeading;

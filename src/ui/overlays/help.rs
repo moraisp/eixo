@@ -27,6 +27,11 @@ pub const HELP_MENU_ITEMS: &[(&str, &str, &str)] = &[
     ("export", "/export", "Export conversation to Markdown"),
     ("rewind", "/rewind", "Roll back last N turns (/undo)"),
     (
+        "rollback",
+        "/rollback",
+        "Roll back last N turns and files (2-step confirm)",
+    ),
+    (
         "continue",
         "/continue",
         "Continue interrupted or failed turn (/retry)",
@@ -69,6 +74,10 @@ pub const BINDABLE_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/fork", "Fork current conversation"),
     ("/compact", "Compact thread context"),
     ("/rewind", "Roll back last turn (/undo)"),
+    (
+        "/rollback",
+        "Roll back last turn and files (2-step confirm)",
+    ),
     ("/continue", "Continue interrupted or failed turn (/retry)"),
     ("/copy", "Copy last reply (/copy code | all)"),
     ("/export", "Export conversation to Markdown"),
@@ -112,6 +121,7 @@ pub fn help_item_shortcut_target(id: &str) -> Option<&'static str> {
         "copy-reply" => Some("/copy"),
         "export" => Some("/export"),
         "rewind" => Some("/rewind"),
+        "rollback" => Some("/rollback"),
         "continue" => Some("/continue"),
         "mcp" => Some("/mcp"),
         "skills" => Some("/skills"),
@@ -351,14 +361,7 @@ pub(super) fn render_help(frame: &mut Frame, full: Rect, app: &AppState) -> Over
             } else {
                 Style::default().fg(t.fg).bg(chrome.bg)
             };
-            render_padded_row(
-                frame,
-                Rect {
-                    x: list_area.x,
-                    y: row_y,
-                    width: list_area.width,
-                    height: 1,
-                },
+            let spans = highlight_modal_spans(
                 vec![
                     chrome.rail,
                     Span::styled(
@@ -371,6 +374,19 @@ pub(super) fn render_help(frame: &mut Frame, full: Rect, app: &AppState) -> Over
                     Span::styled(col_gap, chrome.bg_style),
                     Span::styled(label_disp, label_style),
                 ],
+                1,
+                &app.overlay_query,
+                t,
+            );
+            render_padded_row(
+                frame,
+                Rect {
+                    x: list_area.x,
+                    y: row_y,
+                    width: list_area.width,
+                    height: 1,
+                },
+                spans,
                 chrome.bg,
             );
         }

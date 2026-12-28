@@ -321,6 +321,7 @@ pub(super) fn render_resume(
                 line1_spans.push(Span::styled(" ".repeat(gap_w), bg_style));
             }
             line1_spans.extend(right_spans);
+            let line1_spans = highlight_modal_spans(line1_spans, 3, &app.overlay_query, t);
             frame.render_widget(
                 Paragraph::new(Line::from(line1_spans)),
                 Rect {
@@ -436,6 +437,7 @@ pub(super) fn render_resume(
                 if trail > 0 {
                     line2_spans.push(Span::styled(" ".repeat(trail), bg_style));
                 }
+                let line2_spans = highlight_modal_spans(line2_spans, 2, &app.overlay_query, t);
                 frame.render_widget(
                     Paragraph::new(Line::from(line2_spans)),
                     Rect {

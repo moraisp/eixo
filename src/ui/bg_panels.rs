@@ -924,6 +924,7 @@ pub fn render_bg_task_rows(
 
         let (
             is_open,
+            pane_open,
             accent,
             kind_tag,
             ended_st,
@@ -937,6 +938,8 @@ pub fn render_bg_task_rows(
                 let is_open = expanded_state
                     .as_ref()
                     .is_some_and(|(k, ..)| matches!(k, OpenKey::Subagent(id) if id == &sa.id));
+                let pane_open =
+                    !is_open && ended.is_none() && app.open_subagent_panes.contains(&sa.id);
                 let is_blocked_waiting = ended.is_none()
                     && sa.status == "waiting"
                     && sa
@@ -997,6 +1000,7 @@ pub fn render_bg_task_rows(
                 };
                 (
                     is_open,
+                    pane_open,
                     accent,
                     if sa.worker { "exec" } else { "agent" },
                     ended,
@@ -1039,6 +1043,7 @@ pub fn render_bg_task_rows(
                 };
                 (
                     is_open,
+                    false,
                     accent,
                     kind_tag,
                     ended,
@@ -1051,7 +1056,12 @@ pub fn render_bg_task_rows(
             }
         };
 
-        let row_bg = if is_open { t.surface_alt } else { t.surface };
+        let is_highlighted = is_open || pane_open;
+        let row_bg = if is_highlighted {
+            t.surface_alt
+        } else {
+            t.surface
+        };
         hits.push(HitRegion {
             area: row_rect,
             hit: row_hit,
@@ -1063,6 +1073,21 @@ pub fn render_bg_task_rows(
         if is_open {
             let lead_rail = "▎ ";
             let lead_chev = "▾ ";
+            left_w += lead_rail.width() + lead_chev.width();
+            spans.push(Span::styled(
+                lead_rail,
+                Style::default()
+                    .fg(accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                lead_chev,
+                Style::default().fg(accent).bg(row_bg),
+            ));
+        } else if pane_open {
+            let lead_rail = "▎";
+            let lead_chev = "▸ ";
             left_w += lead_rail.width() + lead_chev.width();
             spans.push(Span::styled(
                 lead_rail,
@@ -1138,7 +1163,7 @@ pub fn render_bg_task_rows(
             spans.push(Span::styled(
                 seg,
                 Style::default()
-                    .fg(if is_open { t.fg_bright } else { t.fg })
+                    .fg(if is_highlighted { t.fg_bright } else { t.fg })
                     .bg(row_bg),
             ));
         }
@@ -1488,6 +1513,91 @@ mod tests {
                 screen.contains("cargo test"),
                 "missing subagent transcript content at {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn subagent_bar_marks_open_side_pane_subtly_with_rail_and_surface() {
+        let mut app = AppState::new("/repo".into(), "antigravity".into(), "antigravity".into());
+        app.subagents = vec![
+            SubagentState {
+                id: "w-open".into(),
+                child_thread_id: None,
+                native_task_id: None,
+                title: "Opened Worker".into(),
+                prompt: "Work".into(),
+                model: None,
+                status: "idle".into(),
+                summary: None,
+                activity: None,
+                step_count: 1,
+                started_at: None,
+                started_at_ms: 0,
+                log_path: None,
+                external: false,
+                command: None,
+                entries: Vec::new(),
+                transcript: String::new(),
+                osc_app: None,
+                worker: true,
+            },
+            SubagentState {
+                id: "w-closed".into(),
+                child_thread_id: None,
+                native_task_id: None,
+                title: "Parked Worker".into(),
+                prompt: "Work".into(),
+                model: None,
+                status: "idle".into(),
+                summary: None,
+                activity: None,
+                step_count: 1,
+                started_at: None,
+                started_at_ms: 0,
+                log_path: None,
+                external: false,
+                command: None,
+                entries: Vec::new(),
+                transcript: String::new(),
+                osc_app: None,
+                worker: true,
+            },
+        ];
+        app.open_subagent_panes.insert("w-open".into());
+
+        for (w, h) in [(160u16, 50u16), (40u16, 24u16)] {
+            let mut kitty = crate::ui::kitty_media::KittyMediaManager::new(false);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut areas_out = None;
+            term.draw(|f| {
+                areas_out = Some(crate::ui::layout::render_app(f, &mut app, &mut kitty));
+            })
+            .unwrap();
+            let areas = areas_out.expect("layout areas");
+            let buf = term.backend().buffer();
+            let row_text = |y: u16| -> String { (0..w).map(|x| buf[(x, y)].symbol()).collect() };
+            let open_hit = areas
+                .ui_hits
+                .iter()
+                .find(|hr| hr.hit == UiHit::OpenSubagent("w-open".into()))
+                .expect("w-open hit");
+            let closed_hit = areas
+                .ui_hits
+                .iter()
+                .find(|hr| hr.hit == UiHit::OpenSubagent("w-closed".into()))
+                .expect("w-closed hit");
+            let open_line = row_text(open_hit.area.y);
+            let closed_line = row_text(closed_hit.area.y);
+            assert!(
+                open_line.starts_with("▎▸ "),
+                "open side pane row should show accent rail at {w}x{h}: {open_line:?}"
+            );
+            assert!(
+                closed_line.starts_with(" ▸ "),
+                "closed row should keep plain muted chevron at {w}x{h}: {closed_line:?}"
+            );
+            assert_eq!(buf[(0, open_hit.area.y)].bg, app.theme.surface_alt);
+            assert_eq!(buf[(0, closed_hit.area.y)].bg, app.theme.surface);
         }
     }
 

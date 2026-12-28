@@ -2022,3 +2022,80 @@ fn steps_of_a_team_keep_their_verb() {
         ]
     );
 }
+
+#[test]
+fn timeline_find_highlights_active_and_other_matches_and_scrolls_to_match() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = AppState::new("/tmp".into(), "codex".into(), "codex".into());
+    let mut t = TurnState::new("t-find".into(), "Find alpha here".into());
+    let mut reply = String::from("First ALPHA line\n");
+    for i in 0..40 {
+        reply.push_str(&format!("filler line {i}\n"));
+    }
+    reply.push_str("Deep target alpha match at bottom\n");
+    t.set_assistant_final("a1", &reply);
+    t.completed = true;
+    app.turns.push(t);
+
+    app.overlay = Overlay::Find;
+    app.overlay_query = "alpha".into();
+    app.update_find_matches();
+    assert_eq!(app.find_matches.len(), 3);
+
+    // Jump to match #0 (in prompt): verify active highlight vs secondary highlight on visible reply.
+    app.find_idx = 0;
+    app.find_scroll_pending = true;
+    app.follow_tail = false;
+    let mut kitty = KittyMediaManager::new(false);
+    let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    term.draw(|f| {
+        render_timeline(f, f.area(), &mut app, &mut kitty);
+    })
+    .unwrap();
+    let active_bg = app.theme.find_active_style().bg;
+    let other_bg = app.theme.find_match_style().bg;
+    assert_ne!(
+        active_bg, other_bg,
+        "active and other match highlights must differ"
+    );
+
+    let buf = term.backend().buffer();
+    let collect_bg = |target_bg: Option<ratatui::style::Color>| -> String {
+        buf.content()
+            .iter()
+            .filter(|c| Some(c.bg) == target_bg)
+            .map(|c| c.symbol())
+            .collect()
+    };
+    assert_eq!(collect_bg(active_bg), "alpha");
+    assert_eq!(collect_bg(other_bg), "ALPHA");
+    // Minimap rail marks both active (◆) and other matches (▪).
+    let rail: String = (0..14)
+        .map(|y| buf.cell((79, y)).unwrap().symbol())
+        .collect();
+    assert!(rail.contains('◆'), "minimap missing active marker: {rail}");
+    assert!(rail.contains('▪'), "minimap missing match marker: {rail}");
+
+    // Jump to match #2 (deep down past line 40): render_timeline scrolls directly to it.
+    app.find_idx = 2;
+    app.find_scroll_pending = true;
+    term.draw(|f| {
+        render_timeline(f, f.area(), &mut app, &mut kitty);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let screen: String = buf.content().iter().map(|c| c.symbol()).collect();
+    assert!(
+        screen.contains("Deep target alpha match"),
+        "expected viewport to scroll to deep match: {screen}"
+    );
+    let active_cells: String = buf
+        .content()
+        .iter()
+        .filter(|c| Some(c.bg) == active_bg)
+        .map(|c| c.symbol())
+        .collect();
+    assert_eq!(active_cells, "alpha");
+}

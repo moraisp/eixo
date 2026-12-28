@@ -171,13 +171,27 @@ test("Antigravity gets a copy in its profile, which goes away again", async (t) 
   assert.equal(NodeFS.existsSync(plugin), false);
 });
 
-test("OpenCode gets a config folder of its own with the skill", async (t) => {
+test("OpenCode gets a config folder of its own with the skill and mirrors user config", async (t) => {
   const { harness, fx, path, sessionId } = await setup(t, {}, { kind: "opencode" });
   await fx.turn(harness, sessionId, "one");
   const directory = NodePath.join(fx.root, "runtime", "opencode");
   assert.deepEqual(harness.environments.at(-1), [{ name: "OPENCODE_CONFIG_DIR", value: directory, sensitive: false }]);
   assert.equal(NodeFS.realpathSync(NodePath.join(directory, "skills", NAME, "SKILL.md")), NodeFS.realpathSync(path));
   assert.equal(openCodeConfigDir(fx.root, null), null, "switched off");
+
+  // OpenCode 2 replaces ~/.config/opencode when OPENCODE_CONFIG_DIR is set, so mirror user entries and merge skills.
+  const userCfg = NodePath.join(fx.root, "user-opencode");
+  NodeFS.mkdirSync(NodePath.join(userCfg, "skills", "mine"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(userCfg, "opencode.json"), '{"provider":{"local":{}}}\n');
+  NodeFS.writeFileSync(NodePath.join(userCfg, "skills", "mine", "SKILL.md"), "# mine\n");
+  const mirrored = openCodeConfigDir(NodePath.join(fx.root, "rt2"), NodePath.dirname(path), userCfg)!;
+  assert.equal(NodeFS.readFileSync(NodePath.join(mirrored, "opencode.json"), "utf8"), '{"provider":{"local":{}}}\n');
+  assert.equal(NodeFS.readFileSync(NodePath.join(mirrored, "skills", "mine", "SKILL.md"), "utf8"), "# mine\n");
+  assert.equal(NodeFS.realpathSync(NodePath.join(mirrored, "skills", NAME, "SKILL.md")), NodeFS.realpathSync(path));
+  assert.equal(NodeFS.existsSync(NodePath.join(userCfg, "skills", NAME)), false, "never writes into user config");
+  NodeFS.unlinkSync(NodePath.join(userCfg, "opencode.json"));
+  openCodeConfigDir(NodePath.join(fx.root, "rt2"), NodePath.dirname(path), userCfg);
+  assert.equal(NodeFS.existsSync(NodePath.join(mirrored, "opencode.json")), false, "prunes stale links");
 });
 
 test("Cursor finds the skill in ~/.cursor/skills, at its real path, and nothing is written there", (t) => {

@@ -63,6 +63,9 @@ the screen.
 - **Cursor:** its SDK cannot ask, only refuse. A `preToolUse` hook asks us before each action. It
   exists only inside our SDK worker, where `~/.cursor/hooks.json` reads as if we were in it. The file
   is not changed, and Cursor outside eixo knows nothing of it.
+- **Pi:** uses its own supervised and bypass modes. Because Pi's upstream adapter rejects `interactionMode: "plan"`,
+  Plan mode runs Pi in `approval-required` while eixo refuses file edits and prompts on commands.
+- **OpenCode:** its own native modes and permission prompts.
 
 A hook that cannot reach the daemon refuses the action.
 
@@ -93,7 +96,7 @@ refuses an older daemon that cannot enforce `expectedMode` at turn dispatch.
   `request_card_click_guard_ms` after the card came up.
 - Questions take an answer of your own ("Other…") unless the harness says no. Several questions are
   tabs (←/→), and are sent after a look over all answers.
-- Cursor has no tool to ask you something, so we give it `ask_user`.
+- Cursor and Pi have no built-in tool to ask you something, so we give them `ask_user`.
 - Control and bidi characters are written out (`\r`, `\u{202e}`), as they could hide a command.
 
 ## Secrets

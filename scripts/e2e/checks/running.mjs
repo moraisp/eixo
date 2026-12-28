@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { checkBareContext } from "../context.mjs";
+import { textOf } from "../rpc.mjs";
 import { expectReply, once, skip } from "../suite.mjs";
 
 export function runningChecks(s) {
@@ -36,7 +37,32 @@ export function runningChecks(s) {
           messageId,
           text: "One addition: after SLOW_DONE, end your reply with the word STEER_OK.",
         });
-        return await s.turnEnd(sessionId, mark);
+        const turn = await s.turnEnd(sessionId, mark);
+        // OpenCode 2's steerTurn moves a running foreground shell to the background so the model
+        // reads the steer right away, then delivers SLOW_DONE + STEER_OK in the completion wake turn.
+        const hasBgSlow = (e) =>
+          (e?.payload?.backgroundTasks ?? e?.payload?.tasks ?? []).some((task) => JSON.stringify(task).includes("SLOW_STEP"));
+        const firstEnd = turn.events.findLast((e) => e.event === "turn.completed");
+        const backgroundedSlow = turn.events.some(
+          (e) => (e.event === "background_tasks.updated" || e.event === "turn.completed") && hasBgSlow(e),
+        );
+        if (!hasBgSlow(firstEnd) && (!backgroundedSlow || /STEER_OK/.test(turn.reply))) return turn;
+        const turn1Count = turn.events.length;
+        const allEvents = () => client.since(sessionId, mark);
+        const ends = () => allEvents().filter((e) => e.event === "turn.completed");
+        const starts = () => allEvents().filter((e) => e.event === "turn.started");
+        await s.until(
+          () => ends().length > 1 && ends().length >= starts().length && !hasBgSlow(ends().at(-1)),
+          30_000,
+          "the backgrounded command's continuation turn",
+        );
+        const finalEnd = ends().at(-1)?.payload;
+        if (finalEnd?.status !== "completed") {
+          throw new Error(`The continuation turn ended as ${finalEnd?.status}: ${JSON.stringify(finalEnd?.failure)}`);
+        }
+        const events = allEvents();
+        const followUpReply = textOf(events.slice(turn1Count));
+        return { ...turn, events, reply: followUpReply || textOf(events) };
       } finally {
         done();
       }

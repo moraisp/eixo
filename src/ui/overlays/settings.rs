@@ -1278,14 +1278,7 @@ pub(super) fn render_settings(frame: &mut Frame, full: Rect, app: &AppState) -> 
                     } else {
                         Style::default().fg(t.fg).bg(chrome.bg)
                     };
-                    render_padded_row(
-                        frame,
-                        Rect {
-                            x: list_area.x,
-                            y: row_y,
-                            width: list_area.width,
-                            height: 1,
-                        },
+                    let spans = highlight_modal_spans(
                         vec![
                             chrome.rail,
                             Span::styled(
@@ -1311,6 +1304,19 @@ pub(super) fn render_settings(frame: &mut Frame, full: Rect, app: &AppState) -> 
                                     }),
                             ),
                         ],
+                        2,
+                        &app.overlay_query,
+                        t,
+                    );
+                    render_padded_row(
+                        frame,
+                        Rect {
+                            x: list_area.x,
+                            y: row_y,
+                            width: list_area.width,
+                            height: 1,
+                        },
+                        spans,
                         chrome.bg,
                     );
                 }
@@ -1386,14 +1392,7 @@ pub(super) fn render_settings(frame: &mut Frame, full: Rect, app: &AppState) -> 
                     } else {
                         Style::default().fg(t.fg).bg(chrome.bg)
                     };
-                    render_padded_row(
-                        frame,
-                        Rect {
-                            x: list_area.x,
-                            y: row_y,
-                            width: list_area.width,
-                            height: 1,
-                        },
+                    let spans = highlight_modal_spans(
                         vec![
                             chrome.rail,
                             Span::styled(
@@ -1411,6 +1410,19 @@ pub(super) fn render_settings(frame: &mut Frame, full: Rect, app: &AppState) -> 
                                 ),
                             ),
                         ],
+                        1,
+                        &app.overlay_query,
+                        t,
+                    );
+                    render_padded_row(
+                        frame,
+                        Rect {
+                            x: list_area.x,
+                            y: row_y,
+                            width: list_area.width,
+                            height: 1,
+                        },
+                        spans,
                         chrome.bg,
                     );
                 }

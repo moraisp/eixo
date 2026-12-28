@@ -37,6 +37,11 @@ test("Plan never keeps the power of the mode behind it", () => {
       assert.equal(policy.interactionMode, "plan", driver);
     }
   }
+  for (const bypassAll of [false, true]) {
+    const piPlan = harnessPolicy("pi", pair("full-access", "plan"), bypassAll);
+    assert.equal(piPlan.runtimeMode, "approval-required", "pi");
+    assert.equal(piPlan.interactionMode, "default", "pi has no native plan mode; eixo refuses edits");
+  }
   // Claude loses its plan tools with a read-only sandbox, so it must not get one.
   assert.equal(harnessPolicy("claudeAgent", pair("full-access", "plan")).sandboxPolicy, undefined);
 });

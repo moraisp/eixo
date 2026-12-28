@@ -319,6 +319,7 @@ pub fn kitty_supported_from_env(
         || tp.contains("kitty")
         || tp.contains("wezterm")
         || tp.contains("konsole")
+        || tp.contains("herdr")
         || t.contains("kitty")
         || t.contains("ghostty")
 }
@@ -2762,6 +2763,20 @@ mod tests {
             None,
             Some("ghostty"),
             Some("xterm-ghostty")
+        ));
+        assert!(kitty_supported_from_env(
+            None,
+            None,
+            None,
+            Some("herdr-mobile"),
+            Some("xterm-256color")
+        ));
+        assert!(!kitty_supported_from_env(
+            Some("1"),
+            None,
+            None,
+            Some("herdr-mobile"),
+            Some("xterm-256color")
         ));
         assert!(kitty_supported_from_env(
             None,

@@ -199,17 +199,19 @@ test("Cursor's hook asks us, and closing it takes the card away", async (t) => {
   assert.equal(harness.responses.length, 0);
 });
 
-test("ask_user puts Cursor's questions to the user", async (t) => {
-  const { harness, bridge, sessionId, shown } = await setup(t, { driver: "cursor" });
-  const tools = (await callTool(harness, sessionId, "", {})).tools.map((tool: any) => tool.name);
-  assert.deepEqual(tools, ["run_with_secret", "ask_user"]);
-  const answer = callTool(harness, sessionId, "ask_user", { questions: [{ question: "Which color?", options: ["Red", "Blue"] }] });
-  await until("the question", () => shown().length === 1);
-  const { id, questions } = shown()[0];
-  assert.equal(questions[0].allowCustomAnswer, true);
-  await bridge.respondToRequest({ sessionId, requestId: id, answers: { q1: "Teal" } });
-  assert.equal((await answer).content[0].text, "Which color?\n→ Teal");
-});
+for (const driver of ["cursor", "pi"] as const) {
+  test(`ask_user puts ${driver}'s questions to the user`, async (t) => {
+    const { harness, bridge, sessionId, shown } = await setup(t, { driver });
+    const tools = (await callTool(harness, sessionId, "", {})).tools.map((tool: any) => tool.name);
+    assert.deepEqual(tools, ["run_with_secret", "ask_user"]);
+    const answer = callTool(harness, sessionId, "ask_user", { questions: [{ question: "Which color?", options: ["Red", "Blue"] }] });
+    await until("the question", () => shown().length === 1);
+    const { id, questions } = shown()[0];
+    assert.equal(questions[0].allowCustomAnswer, true);
+    await bridge.respondToRequest({ sessionId, requestId: id, answers: { q1: "Teal" } });
+    assert.equal((await answer).content[0].text, "Which color?\n→ Teal");
+  });
+}
 
 test("Cursor's hook waits for the user in place of our tools, which Cursor would give up on", async (t) => {
   const { harness, fx, bridge, sessionId, shown } = await setup(t, { driver: "cursor" });

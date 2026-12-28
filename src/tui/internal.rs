@@ -395,6 +395,13 @@ impl Ui {
                     }
                 }
                 app.message_action_target = None;
+                app.rollback_confirm = None;
+                if matches!(
+                    app.overlay,
+                    Overlay::MessageActions | Overlay::RollbackConfirm
+                ) {
+                    app.close_overlay();
+                }
                 cleanup_active_hooks(app, tx);
                 let left = app.session_id.clone();
                 apply_session_info(app, info, proto, client, tx, true);
@@ -527,6 +534,7 @@ impl Ui {
                     app.context_window = None;
                 }
                 persist_session(app);
+                persist_last_config(app);
                 sync_herdr_resume(app, proto);
                 if let Some(custom_toast) = toast_override {
                     app.set_toast(custom_toast);
@@ -535,20 +543,20 @@ impl Ui {
                         .get("appliedLive")
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false);
-                    let label = if app.is_orchestrator() {
-                        let (p, _, e, _) = app.resolved_orchestrator_config(&app.orchestrator);
-                        format!(
-                            "Orchestrator ({}/{})",
-                            app.short_role_model_name(&p),
-                            app.short_role_model_name(&e)
-                        )
-                    } else {
-                        app.model.clone()
+                    let label = {
+                        let name = app.effective_model_name();
+                        if !name.is_empty() {
+                            name
+                        } else {
+                            app.effective_model_slug()
+                        }
                     };
-                    app.set_toast(format!(
-                        "Model → {label}{}",
-                        if live { " (live)" } else { " (next turn)" }
-                    ));
+                    if !label.is_empty() {
+                        app.set_toast(format!(
+                            "Model → {label}{}",
+                            if live { " (live)" } else { " (next turn)" }
+                        ));
+                    }
                 }
             }
             InternalMsg::ModeUpdated { seq, value, .. } => mode_updated(app, seq, &value, proto),
@@ -610,6 +618,7 @@ impl Ui {
                 request: _,
                 turns,
                 restore_prompt,
+                rollback_files,
                 result,
             } => match result {
                 Ok(v) if v.get("ok").and_then(|x| x.as_bool()) != Some(false) => {
@@ -617,26 +626,47 @@ impl Ui {
                         .get("nativeThreadId")
                         .map(|nt_val| nt_val.as_str().map(String::from));
                     let reseeded = v.get("reseeded").and_then(|x| x.as_bool()) == Some(true);
-                    apply_rewind_success(
+                    let files_ok = v.get("filesOk").and_then(|x| x.as_bool()) != Some(false);
+                    let daemon_msg = v.get("message").and_then(|x| x.as_str());
+                    apply_rewind_with_outcome(
                         app,
                         turns,
                         restore_prompt,
                         native_thread_id,
                         reseeded,
                         false,
+                        rollback_files,
+                        files_ok,
+                        daemon_msg,
                     );
                 }
                 Ok(v) => {
                     app.pending_quick_return = None;
+                    let fallback = if rollback_files {
+                        "Rollback failed"
+                    } else {
+                        "Rewind failed"
+                    };
                     let msg = v
                         .get("message")
                         .and_then(|x| x.as_str())
-                        .unwrap_or("Rewind failed");
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(crate::ui::text::sanitize_terminal_text)
+                        .unwrap_or_else(|| fallback.into());
                     app.set_toast(msg);
                 }
                 Err(e) => {
                     app.pending_quick_return = None;
-                    app.set_toast(format!("Rewind failed: {e}"));
+                    let prefix = if rollback_files {
+                        "Rollback failed"
+                    } else {
+                        "Rewind failed"
+                    };
+                    app.set_toast(format!(
+                        "{prefix}: {}",
+                        crate::ui::text::sanitize_terminal_text(&e)
+                    ));
                 }
             },
             InternalMsg::McpList(res) => {
@@ -937,6 +967,15 @@ impl Ui {
                     open_without_task_hook(&id, is_subagent, app, client, tx);
                 }
                 app.set_toast(format!("Hook failed: {error}"));
+            }
+            InternalMsg::SubagentPaneState { id, open } => {
+                if open {
+                    if app.subagents.iter().any(|s| s.id == id) {
+                        app.open_subagent_panes.insert(id);
+                    }
+                } else {
+                    app.open_subagent_panes.remove(&id);
+                }
             }
             InternalMsg::DiffReady(diff) => {
                 if app.overlay == Overlay::DocDiff && app.doc_mode == DocViewerMode::Diff {

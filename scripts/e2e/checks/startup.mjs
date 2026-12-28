@@ -37,6 +37,9 @@ export function startupChecks(s) {
       if (u?.driver !== harness) throw new Error(`It is about ${u?.driver}`);
       const windows = u.windows ?? [];
       if (windows.length === 0 && !u.spend) {
+        if (u.unavailable?.reason === "unsupported" && (harness === "pi" || harness === "opencode")) {
+          skip(u.unavailable.message || "quota limits are unsupported for this harness");
+        }
         throw new Error(`No limits and no spend (source=${u.source || "none"}, unavailable=${JSON.stringify(u.unavailable)})`);
       }
       if (!u.quotaPill?.trim()) throw new Error("There is no text for the bar");

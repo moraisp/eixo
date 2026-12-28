@@ -139,6 +139,7 @@ import {
 } from "./backgroundTasks.ts";
 import { writeFileAtomic } from "./atomicFile.ts";
 import { setBoundedMap } from "./boundedMap.ts";
+import { SessionFileRollbackStore, claudeEditPathsFromToolInput } from "./fileRollback.ts";
 import { ItemDetails } from "./itemDetails.ts";
 import {
   DEFAULT_CONTEXT_WINDOW,
@@ -539,6 +540,18 @@ export class Bridge {
             const session = this.#sessionByThreadId(threadId);
             const skill = session && this.#customizeSkillFor(session);
             return skill ? [skill] : [];
+          },
+          onPreToolUse: (threadId, toolName, input) => {
+            const session = this.#sessionByThreadId(threadId);
+            const uiTurn = session?.turnStarts.at(-1)?.uiTurn;
+            if (!session || uiTurn === undefined) return;
+            const paths = claudeEditPathsFromToolInput(toolName, input);
+            if (paths.length === 0) return;
+            session.fileRollback.stagePreEditPaths(uiTurn, paths);
+            return (allowed: boolean) => {
+              if (allowed) session.fileRollback.commitStagedPreEditPaths(uiTurn, paths);
+              else session.fileRollback.discardStagedPreEditPaths(uiTurn, paths);
+            };
           },
           onQueryOpened: (threadId, query) => {
             this.#claudeQueries.set(threadId, query);
@@ -1651,6 +1664,7 @@ export class Bridge {
       activeTurnId: null,
       activeProviderTurnId: null,
       pendingInterrupt: false,
+      runNonce: NodeCrypto.randomUUID().slice(0, 8),
       activeRunOrdinal: 0,
       activeProviderTurnOrdinal: 0,
       pendingRequests: new Set(),
@@ -1721,6 +1735,8 @@ export class Bridge {
       openAttempt: 0,
       closing: null,
       stopping: null,
+      rewinding: false,
+      fileRollback: new SessionFileRollbackStore(params.cwd),
       hadPriorTurns: Boolean(params.nativeThreadId),
       mcpToken,
       mcpProviderSessionId: null,
@@ -2026,7 +2042,9 @@ export class Bridge {
   /** Our tools that wait for the user. */
   #userTools(session: TuiSession) {
     if (!session.userPresent) return [];
-    return session.driverKind === "cursor" ? [RUN_WITH_SECRET_TOOL, ASK_USER_TOOL] : [RUN_WITH_SECRET_TOOL];
+    return session.driverKind === "cursor" || session.driverKind === "pi"
+      ? [RUN_WITH_SECRET_TOOL, ASK_USER_TOOL]
+      : [RUN_WITH_SECRET_TOOL];
   }
 
   #buildAdvertisedMcpTools(
@@ -3100,16 +3118,20 @@ export class Bridge {
         this.#setBgCompactionState(session, "preparing");
       } else if (item.status === "completed" || item.status === "failed") {
         this.#discardPreparedCompaction(session);
-        this.#setBgCompactionState(session, "idle");
         if (item.status === "completed") {
           this.#onContextCompacted(session, typeof item.afterTokenCount === "number" || contextShrank(session));
         } else {
           this.#onCompactionFailed(session);
         }
+        this.#setBgCompactionState(session, "idle");
       }
     }
     // A plan has a card of its own. The call that Claude makes for it is always refused, as the user decides on the plan.
     if (item.type === "proposed_plan" || (item.type === "dynamic_tool" && item.toolName === "ExitPlanMode")) return Effect.void;
+    if (item.type === "file_change" && item.status === "completed") {
+      const uiTurn = session.turnStarts.at(-1)?.uiTurn;
+      if (uiTurn !== undefined) session.fileRollback.recordObservedFileChange(uiTurn, item);
+    }
     const summary = normalizeToolSummary(item);
     if (!session.timelineSeqByItem.has(item.id)) {
       session.nextTimelineSeq += 1;
@@ -3644,7 +3666,7 @@ export class Bridge {
   }
 
   #isBusy(session: TuiSession): boolean {
-    return session.startingTurn || session.activeTurnId !== null;
+    return session.startingTurn || session.activeTurnId !== null || session.rewinding;
   }
 
   #clearIdleTimers(session: TuiSession): void {
@@ -3794,7 +3816,7 @@ export class Bridge {
     session.activeRunOrdinal += 1;
     session.activeProviderTurnOrdinal += 1;
     session.hadPriorTurns = true;
-    const suffix = `${session.sessionId}:${session.activeRunOrdinal}`;
+    const suffix = `${session.sessionId}:${session.runNonce}:${session.activeRunOrdinal}`;
     const runId = RunId.make(`run:${suffix}`);
     session.activeTurnId = runId;
     session.activeProviderTurnId = null;
@@ -4879,14 +4901,15 @@ export class Bridge {
     session.compactFloor = session.lastTokenUsage?.usedTokens ?? 0;
   }
 
-  /** Cursor only shows a compaction in the size of its context. */
+  /** Cursor only shows a compaction in the size of its context; OpenCode 2 completes an explicit RPC compact without always emitting a decodable item. */
   #onCompactionTurnEnd(session: TuiSession, status: string, turnId: string): void {
     if (status !== "completed") {
       console.error(`[eixo daemon] ${session.driverKind} did not compact: ${status}`);
       this.#onCompactionFailed(session);
     } else if (session.compaction?.reported === false) {
-      if (contextShrank(session)) {
-        this.#onContextCompacted(session, true);
+      const shrank = contextShrank(session);
+      if (shrank || session.driverKind === "opencode") {
+        this.#onContextCompacted(session, shrank);
         this.#reportCompaction(session, turnId);
       } else {
         this.#onCompactionFailed(session);
@@ -4951,30 +4974,61 @@ export class Bridge {
       return;
     }
     const mode = this.#compactionMode(session);
-    if (mode === "native_background") return;
+    if (mode === "native_background") {
+      // Claude and Codex receive explicit thresholds natively (harnessConfig.ts). OpenCode 2 runs
+      // native background compaction at its own window without a threshold knob, so honor an
+      // explicit lower threshold between turns while leaving default `auto` native.
+      const explicitThreshold = session.autoCompactTokens !== null || session.autoCompactPercent !== null;
+      if (session.driverKind !== "opencode" || !explicitThreshold) return;
+      const from = this.#compactFrom(session);
+      const used = session.lastTokenUsage?.usedTokens;
+      if (runtime.compactThread && from && used !== undefined && used >= from) {
+        this.#autoCompact(session);
+      }
+      return;
+    }
 
     if (mode === "prepared_fallback") {
-      if (!session.backgroundCompactionEnabled) return;
+      const explicitThreshold = session.autoCompactTokens !== null || session.autoCompactPercent !== null;
+      if (!session.backgroundCompactionEnabled && session.autoCompactTokens === null) return;
       const decision = this.#preparedCompactionDecision(session);
       if (decision === "discard") {
         this.#discardPreparedCompaction(session);
         this.#skipPreparing(session);
       }
+      const from = this.#compactFrom(session);
+      const used = session.lastTokenUsage?.usedTokens;
+      const working = session.pendingBackgroundTaskCount > 0 || session.backgroundTasks.length > 0;
       if (session.preparedCompaction) {
         // Harnesses without `applyPreparedCompaction` (e.g. Pi) consume the prepared summary
-        // natively at their own compaction point; do not discard or force `/compact`.
-        if (!runtime.applyPreparedCompaction) return;
+        // natively at their own compaction point; only compact early if the user asked for a lower threshold.
+        if (!runtime.applyPreparedCompaction) {
+          if (explicitThreshold && !working && runtime.compactThread && from && used !== undefined && used >= from) {
+            this.#autoCompact(session);
+          }
+          return;
+        }
         // Moving to the copy would lose what still runs in the background, so that is waited for.
-        const working = session.pendingBackgroundTaskCount > 0 || session.backgroundTasks.length > 0;
         if (decision === "apply" && !working) this.#autoCompact(session);
+        return;
+      }
+      if (
+        !session.preparingCompaction &&
+        !runtime.applyPreparedCompaction &&
+        explicitThreshold &&
+        !working &&
+        runtime.compactThread &&
+        from &&
+        used !== undefined &&
+        used >= from
+      ) {
+        this.#autoCompact(session);
         return;
       }
       if (this.#shouldPrepareCompaction(session)) {
         void this.#prepareBackgroundCompaction(session);
         return;
       }
-      const from = this.#compactFrom(session);
-      const used = session.lastTokenUsage?.usedTokens;
       if (
         !session.preparingCompaction &&
         runtime.applyPreparedCompaction &&
@@ -5403,6 +5457,9 @@ export class Bridge {
         { uiTurn, providerTurns: session.providerTurns.length },
       ];
 
+      await session.fileRollback.captureBeforeTurn(uiTurn);
+      assertCurrent();
+
       if (shouldAutoClearCompletedTodosOnUserTurn(session.latestTodos)) {
         this.#emitTodosUpdate(session, null, null, []);
       }
@@ -5460,6 +5517,7 @@ export class Bridge {
           session.turnStarts = prevTurnStarts;
           session.hadPriorTurns = prevHadPriorTurns;
           session.transcriptSummary.length = Math.min(session.transcriptSummary.length, prevTranscriptLen);
+          session.fileRollback.discardTurn(uiTurn);
         }
         throw err;
       }
@@ -6288,12 +6346,30 @@ export class Bridge {
 
     const mode = this.#modeOf(session);
     const verdict = decideAction(action, mode, { cwd: session.cwd, grants: session.grants });
-    if (verdict === "accept") return { verdict: "allow" };
+    const recordPreEdit = (stageOnly: boolean) => {
+      if (action.kind !== "file-change" || !action.paths?.length) return;
+      const uiTurn = session.turnStarts.at(-1)?.uiTurn;
+      if (uiTurn === undefined) return;
+      if (stageOnly) session.fileRollback.stagePreEditPaths(uiTurn, action.paths);
+      else session.fileRollback.recordPreEditPaths(uiTurn, action.paths);
+    };
+    if (verdict === "accept") {
+      recordPreEdit(false);
+      return { verdict: "allow" };
+    }
     if (verdict === "decline") return { verdict: "deny", message: PLAN_REFUSAL };
-    if (isAgy) return { verdict: "ask", message: `${MODE_LABELS[mode]} mode asks before this.` };
+    if (isAgy) {
+      // agy asks the user itself; stage the snapshot and promote only if a completed file_change confirms it ran.
+      recordPreEdit(true);
+      return { verdict: "ask", message: `${MODE_LABELS[mode]} mode asks before this.` };
+    }
 
     const refusal = await this.#askForAction(session, action, typeof event.cwd === "string" ? event.cwd : "", signal);
-    return refusal === null ? { verdict: "allow" } : { verdict: "deny", message: refusal };
+    if (refusal === null) {
+      recordPreEdit(false);
+      return { verdict: "allow" };
+    }
+    return { verdict: "deny", message: refusal };
   }
 
   /** Asks the user for an action that no harness asks about. Null means go; a text says why not. */
@@ -7525,118 +7601,167 @@ export class Bridge {
     turns?: number;
     keptTranscriptSummary?: string;
     totalVisibleTurns?: number;
+    rollbackFiles?: boolean;
+    includeOutsideRepo?: boolean;
   }) {
     const session = this.#sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session: ${params.sessionId}`);
+    if (this.#disposed || session.closing) {
+      return { ok: false, message: "Session is closing." };
+    }
     if (this.#isBusy(session)) {
       return { ok: false, message: "Wait for the active turn to finish before rewinding." };
     }
-    this.#cancelPendingRecovery(session, "rewind");
-    this.#clearPendingContinuations(session);
-    session.autoResumeAttempt = 0;
     const requested = Math.max(1, Math.floor(Number(params.turns ?? 1) || 1));
     const knownTurns = knownUiTurns(session, params.totalVisibleTurns);
     const actualRewound = knownTurns > 0 ? Math.min(requested, knownTurns) : requested;
     const keptTurns = Math.max(0, knownTurns - actualRewound);
-    const keptProviderTurns = countKeptProviderTurns(session.turnStarts, keptTurns, session.providerTurns.length);
+    const targetUiTurn = keptTurns + 1;
+    const shouldRollbackFiles = params.rollbackFiles === true;
+    const includeOutsideRepo = params.includeOutsideRepo === true;
 
-    this.#discardPreparedCompaction(session);
-    const keptConversation = params.keptTranscriptSummary?.trim();
-    if (keptTurns === 0 || keptConversation) {
-      session.resumeFallbackContext = keptTurns > 0 ? keptConversation! : null;
-      session.transcriptSummary = [];
-    } else {
-      dropTranscriptSummaryTurns(session.transcriptSummary, actualRewound);
-    }
+    session.rewinding = true;
+    try {
+      if (shouldRollbackFiles) {
+        const preflight = await session.fileRollback.preflightRollback(targetUiTurn);
+        if (!preflight.ok) {
+          return { ok: false, filesOk: false, message: preflight.message ?? "File rollback unavailable." };
+        }
+      }
 
-    // Forget the native conversation; the next turn starts a new one from the kept transcript.
-    const reseed = async () => {
-      // The open harness may only know this one conversation, so it has to go too.
-      await this.#releaseSessionRuntime(session, "reaped");
-      session.providerThread = null;
-      session.hadPriorTurns = false;
-      session.lastTokenUsage = null;
-      session.compactFloor = 0;
-      session.prepareFloor = 0;
-      session.clientInstructionsAt = null;
-      session.toldMode = null;
-      session.awaitsCompaction = false;
-      session.handoffContext =
-        keptTurns > 0 ? knownConversation(session) : null;
-      return "reseeded" as const;
-    };
+      this.#cancelPendingRecovery(session, "rewind");
+      this.#clearPendingContinuations(session);
+      session.autoResumeAttempt = 0;
+      const keptProviderTurns = countKeptProviderTurns(session.turnStarts, keptTurns, session.providerTurns.length);
 
-    const rollBack = async (): Promise<"native" | "reseeded"> => {
-      const prevNativeId = session.providerThread?.nativeThreadRef?.nativeId ?? null;
-      const ready = await this.#ensureReady(session).catch(() => null);
-      // A pending handoff means the native conversation could not be reopened.
-      if (!ready || !session.providerThread || session.handoffContext) return reseed();
-      const targetTurn = keptProviderTurns ? session.providerTurns[keptProviderTurns - 1] : undefined;
-      const checkpointId = CheckpointId.make(`cp:rewind:${Date.now()}`);
-      const target: ProviderAdapter.ProviderAdapterRollbackTarget = targetTurn
-        ? { type: "provider_turn", checkpointId, appRunOrdinal: keptTurns, providerTurn: targetTurn }
-        : { type: "thread_start", checkpointId, appRunOrdinal: 0 };
-      const rolled = await this.#runtime
-        .runPromise(
-          ready.entry.runtime
-            .rollbackThread({
-              providerThread: session.providerThread,
-              target,
-              providerThreadTurns: session.providerTurns,
-            })
-            .pipe(Effect.orElseSucceed(() => null)),
-        )
-        .catch(() => null);
-      // Not every harness can roll back in place.
-      if (!rolled?.providerThread) return reseed();
-      const nextNativeId = rolled.providerThread.nativeThreadRef?.nativeId ?? null;
-      this.#setProviderThread(session, rolled.providerThread);
-      this.#push("provider_thread.updated", session.sessionId, {
-        providerThreadId: rolled.providerThread.id,
-        nativeThreadId: nextNativeId,
-      });
-      if (targetTurn && nextNativeId === prevNativeId) return "native";
-      session.hadPriorTurns = false;
-      session.lastTokenUsage = null;
-      session.compactFloor = 0;
-      session.prepareFloor = 0;
-      if (nextNativeId !== prevNativeId) session.awaitsCompaction = false;
-      if (!targetTurn || nextNativeId !== prevNativeId) {
+      this.#discardPreparedCompaction(session);
+      const keptConversation = params.keptTranscriptSummary?.trim();
+      if (keptTurns === 0 || keptConversation) {
+        session.resumeFallbackContext = keptTurns > 0 ? keptConversation! : null;
+        session.transcriptSummary = [];
+      } else {
+        dropTranscriptSummaryTurns(session.transcriptSummary, actualRewound);
+      }
+
+      // Forget the native conversation; the next turn starts a new one from the kept transcript.
+      const reseed = async () => {
+        // The open harness may only know this one conversation, so it has to go too.
+        await this.#releaseSessionRuntime(session, "reaped");
+        session.providerThread = null;
+        session.hadPriorTurns = false;
+        session.lastTokenUsage = null;
+        session.compactFloor = 0;
+        session.prepareFloor = 0;
         session.clientInstructionsAt = null;
         session.toldMode = null;
-      }
-      if (targetTurn) {
-        session.handoffContext = knownConversation(session);
-      }
-      return nextNativeId === prevNativeId ? "native" : "reseeded";
-    };
+        session.awaitsCompaction = false;
+        session.handoffContext =
+          keptTurns > 0 ? knownConversation(session) : null;
+        return "reseeded" as const;
+      };
 
-    let mode: "native" | "reseeded";
-    if (!session.providerThread) {
-      mode = await reseed();
-    } else if (keptTurns > 0 && keptProviderTurns === session.providerTurns.length) {
-      mode = "native"; // The dropped turns never reached the provider.
-    } else if (keptTurns > 0 && !keptProviderTurns) {
-      mode = await reseed(); // The boundary predates what this daemon saw of the conversation.
-    } else {
-      mode = await rollBack();
+      const rollBack = async (): Promise<"native" | "reseeded"> => {
+        const prevNativeId = session.providerThread?.nativeThreadRef?.nativeId ?? null;
+        const ready = await this.#ensureReady(session).catch(() => null);
+        // A pending handoff means the native conversation could not be reopened.
+        if (!ready || !session.providerThread || session.handoffContext) return reseed();
+        const targetTurn = keptProviderTurns ? session.providerTurns[keptProviderTurns - 1] : undefined;
+        const checkpointId = CheckpointId.make(`cp:rewind:${Date.now()}`);
+        const target: ProviderAdapter.ProviderAdapterRollbackTarget = targetTurn
+          ? { type: "provider_turn", checkpointId, appRunOrdinal: keptTurns, providerTurn: targetTurn }
+          : { type: "thread_start", checkpointId, appRunOrdinal: 0 };
+        const rolled = await this.#runtime
+          .runPromise(
+            ready.entry.runtime
+              .rollbackThread({
+                providerThread: session.providerThread,
+                target,
+                providerThreadTurns: session.providerTurns,
+              })
+              .pipe(Effect.orElseSucceed(() => null)),
+          )
+          .catch(() => null);
+        // Not every harness can roll back in place.
+        if (!rolled?.providerThread) return reseed();
+        const nextNativeId = rolled.providerThread.nativeThreadRef?.nativeId ?? null;
+        this.#setProviderThread(session, rolled.providerThread);
+        this.#push("provider_thread.updated", session.sessionId, {
+          providerThreadId: rolled.providerThread.id,
+          nativeThreadId: nextNativeId,
+        });
+        if (targetTurn && nextNativeId === prevNativeId) return "native";
+        session.hadPriorTurns = false;
+        session.lastTokenUsage = null;
+        session.compactFloor = 0;
+        session.prepareFloor = 0;
+        if (nextNativeId !== prevNativeId) session.awaitsCompaction = false;
+        if (!targetTurn || nextNativeId !== prevNativeId) {
+          session.clientInstructionsAt = null;
+          session.toldMode = null;
+        }
+        if (targetTurn) {
+          session.handoffContext = knownConversation(session);
+        }
+        return nextNativeId === prevNativeId ? "native" : "reseeded";
+      };
+
+      let mode: "native" | "reseeded";
+      if (!session.providerThread) {
+        mode = await reseed();
+      } else if (keptTurns > 0 && keptProviderTurns === session.providerTurns.length) {
+        mode = "native"; // The dropped turns never reached the provider.
+      } else if (keptTurns > 0 && !keptProviderTurns) {
+        mode = await reseed(); // The boundary predates what this daemon saw of the conversation.
+      } else {
+        mode = await rollBack();
+      }
+
+      if (this.#disposed || this.#sessions.get(params.sessionId) !== session) {
+        return { ok: false, message: "Session was closed during rewind." };
+      }
+
+      session.providerTurns = session.providerTurns.slice(0, keptProviderTurns ?? 0);
+      session.turnStarts = session.turnStarts.filter((mark) => mark.uiTurn <= keptTurns);
+      session.activeRunOrdinal = keptTurns;
+      if ((session.clientInstructionsAt ?? 0) > keptTurns) session.clientInstructionsAt = null;
+      // The note on the mode may have gone with the turns.
+      session.toldMode = null;
+
+      let fileMessage: string | undefined;
+      let filesOk: boolean | undefined;
+      if (shouldRollbackFiles) {
+        const fileResult = await session.fileRollback.rollbackToBeforeTurn(targetUiTurn, {
+          includeOutsideRepo,
+        });
+        fileMessage = fileResult.message;
+        filesOk = fileResult.ok;
+      } else {
+        session.fileRollback.pruneFromTurn(targetUiTurn);
+      }
+
+      const result: {
+        ok: boolean;
+        filesOk?: boolean;
+        rewound?: number;
+        remainingTurns?: number;
+        nativeThreadId?: string | null;
+        mode?: "native" | "reseeded";
+        reseeded?: boolean;
+        message?: string;
+      } = {
+        ok: true,
+        rewound: actualRewound,
+        remainingTurns: keptTurns,
+        nativeThreadId: session.providerThread?.nativeThreadRef?.nativeId ?? null,
+        mode,
+        reseeded: mode === "reseeded" || keptTurns === 0,
+      };
+      if (filesOk !== undefined) result.filesOk = filesOk;
+      if (fileMessage !== undefined) result.message = fileMessage;
+      return result;
+    } finally {
+      session.rewinding = false;
     }
-
-    session.providerTurns = session.providerTurns.slice(0, keptProviderTurns ?? 0);
-    session.turnStarts = session.turnStarts.filter((mark) => mark.uiTurn <= keptTurns);
-    session.activeRunOrdinal = keptTurns;
-    if ((session.clientInstructionsAt ?? 0) > keptTurns) session.clientInstructionsAt = null;
-    // The note on the mode may have gone with the turns.
-    session.toldMode = null;
-
-    return {
-      ok: true,
-      rewound: actualRewound,
-      remainingTurns: keptTurns,
-      nativeThreadId: session.providerThread?.nativeThreadRef?.nativeId ?? null,
-      mode,
-      reseeded: mode === "reseeded" || keptTurns === 0,
-    };
   }
 
   async forkSession(params: {
@@ -7986,6 +8111,7 @@ export class Bridge {
     }
     session.subagents.clear();
     session.subagentByChildThread.clear();
+    session.fileRollback.clear();
     return { closed: true };
   }
 

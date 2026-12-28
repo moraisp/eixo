@@ -295,7 +295,7 @@ impl Ui {
                                 ds.suppress_up = true;
                             }
                             UiHit::OpenModel => {
-                                open_model_picker(app);
+                                open_model_or_team_picker(app, client, tx);
                                 ds.suppress_up = true;
                             }
                             UiHit::OpenTeam => {
@@ -704,7 +704,13 @@ impl Ui {
                                         app.overlay_selected = idx;
                                         change_team_row(app, true, client, tx);
                                     }
-                                    UiHit::OverlayApplyPicker => apply_picker(app, client, tx),
+                                    UiHit::OverlayApplyPicker => {
+                                        if app.overlay == Overlay::Picker(PickerTab::Team) {
+                                            apply_team_picker(app, client, tx);
+                                        } else {
+                                            apply_picker(app, client, tx);
+                                        }
+                                    }
                                     UiHit::OverlayToggleMcpDeferred(idx) => {
                                         app.overlay_selected = idx;
                                         toggle_mcp_server(app, idx, true, client, tx);

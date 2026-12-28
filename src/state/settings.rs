@@ -444,7 +444,7 @@ pub struct HarnessDefaultModel {
 impl HarnessDefaultModel {
     pub fn normalized(mut self) -> Option<Self> {
         self.model = self.model.trim().to_string();
-        if self.model.is_empty() {
+        if crate::state::app::is_placeholder_model(&self.model) {
             return None;
         }
         self.effort = self

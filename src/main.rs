@@ -222,7 +222,7 @@ Usage: eixo [harness] [options] [prompt]
                                         show agents of your own in a session
 
 Harness:   agy, claude, codex, cursor, pi, opencode, kiro, muse, fx,
-           acp [agent]                    (default: the first one installed)
+           acp [agent]                    (default: last used, or first installed)
            --<harness>                    the same, anywhere: -c --codex
 Model:     -m, --model <name>           a part of the name is enough
            --<name>                     the same: --opus

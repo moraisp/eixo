@@ -1092,10 +1092,10 @@ fn message_actions_modal_opens_on_click_and_handles_navigation_and_guards() {
             role: MessageRole::User,
         })
     );
-    assert_eq!(overlay_item_count(&app), Some(2));
+    assert_eq!(overlay_item_count(&app), Some(3));
     assert_eq!(app.overlay_selected, 0);
 
-    // Keyboard navigation toggles between Fork (0) and Return (1), Esc dismisses cleanly.
+    // Keyboard navigation steps through Fork (0), Return (1), Rollback (2); Esc dismisses cleanly.
     handle_overlay_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &mut app,
@@ -1105,6 +1105,15 @@ fn message_actions_modal_opens_on_click_and_handles_navigation_and_guards() {
         &None,
     );
     assert_eq!(app.overlay_selected, 1);
+    handle_overlay_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &mut app,
+        &client,
+        &tx,
+        &proto,
+        &None,
+    );
+    assert_eq!(app.overlay_selected, 2);
     handle_overlay_key(
         KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
         &mut app,
@@ -2852,4 +2861,245 @@ fn a_shown_picture_outlives_its_slot_in_the_media_folder() {
             .any(|(_, _, hit)| *hit == TimelineHit::OpenAttachment(original.clone())));
         put_slot(&picture("codex-dark.png"));
     }
+}
+
+#[test]
+fn model_picker_hides_default_and_highlights_actual_model() {
+    use crate::bridge::protocol::ModelInfo;
+
+    let mut app = AppState::new("/tmp".into(), "codex".into(), "codex".into());
+    app.session_state = SessionState::Live;
+    app.model = "default".into();
+    app.model_name = Some("[Default]".into());
+    app.models = vec![
+        ModelInfo {
+            slug: "default".into(),
+            name: "[Default]".into(),
+            short_name: None,
+            is_default: false,
+            option_descriptors: vec![],
+        },
+        ModelInfo {
+            slug: "gpt-6-sol".into(),
+            name: "GPT-6 Sol".into(),
+            short_name: None,
+            is_default: false,
+            option_descriptors: vec![],
+        },
+        ModelInfo {
+            slug: "gpt-6-luna".into(),
+            name: "GPT-6 Luna".into(),
+            short_name: None,
+            is_default: true,
+            option_descriptors: vec![],
+        },
+    ];
+
+    let rows = model_picker_rows(&app);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.slug() != "default"));
+
+    // No saved default -> highlights catalog's is_default actual model.
+    open_model_picker(&mut app);
+    assert_eq!(
+        selected_picker_model_slug(&app).as_deref(),
+        Some("gpt-6-luna")
+    );
+
+    // Saved default -> highlights that actual model instead.
+    app.settings.set_default_model(
+        "codex",
+        None,
+        HarnessDefaultModel {
+            model: "gpt-6-sol".into(),
+            effort: None,
+            speed: None,
+            orchestrator: None,
+        },
+    );
+    open_model_picker(&mut app);
+    assert_eq!(
+        selected_picker_model_slug(&app).as_deref(),
+        Some("gpt-6-sol")
+    );
+
+    // Team picker model choices never include a synthetic "Default model" row.
+    let choices = team_model_choices(&app, TeamRole::Executor, "");
+    assert_eq!(choices.len(), 2);
+    assert!(choices.iter().all(|c| c.slug.is_some()));
+    assert!(choices
+        .iter()
+        .all(|c| !c.name.to_ascii_lowercase().contains("default")));
+
+    // Team executor label resolves to concrete model name, never "default model".
+    let label = crate::ui::overlays::team_executor_label(&app, None);
+    assert_eq!(label, "Same harness · GPT-6 Sol");
+    let codex_exec = TeamExecutor {
+        driver: "codex".into(),
+        model: None,
+        effort: None,
+    };
+    let exec_label = crate::ui::overlays::team_executor_label(&app, Some(&codex_exec));
+    assert!(!exec_label.to_ascii_lowercase().contains("default"));
+    assert!(exec_label.contains("GPT-6 Sol"), "{exec_label}");
+}
+
+#[test]
+fn last_config_restore_overrides_fallback_and_explicit_harness() {
+    let saved = LastConfig {
+        driver: "codex".into(),
+        acp_agent_id: None,
+        model: Some("gpt-6-luna".into()),
+        effort: Some("high".into()),
+        speed: Some("fast".into()),
+        orchestrator: None,
+        team_on: true,
+    };
+    let settings = Settings::default();
+    let empty_opts = CliOptions::default();
+
+    // Bare launch restores last-used driver, model, effort, speed, and team_on.
+    let (driver, acp, active_last) = resolve_startup_config(
+        &empty_opts,
+        None,
+        false,
+        None,
+        Some(&saved),
+        |_| true,
+        || "claudeAgent".into(),
+    );
+    assert_eq!(driver, "codex");
+    assert_eq!(acp, None);
+    assert_eq!(active_last, Some(&saved));
+    let (m, e, s, o) = resolve_startup_model_selection_with_last(
+        &empty_opts,
+        None,
+        &settings,
+        &driver,
+        active_last,
+    );
+    assert_eq!(m.as_deref(), Some("gpt-6-luna"));
+    assert_eq!(e.as_deref(), Some("high"));
+    assert_eq!(s.as_deref(), Some("fast"));
+    assert_eq!(o, None);
+
+    // CLI --effort / --speed override only those traits while preserving last model.
+    let trait_opts = CliOptions {
+        effort: Some("low".into()),
+        speed: Some("ultrafast".into()),
+        ..CliOptions::default()
+    };
+    let (m, e, s, _) = resolve_startup_model_selection_with_last(
+        &trait_opts,
+        None,
+        &settings,
+        &driver,
+        active_last,
+    );
+    assert_eq!(m.as_deref(), Some("gpt-6-luna"));
+    assert_eq!(e.as_deref(), Some("low"));
+    assert_eq!(s.as_deref(), Some("ultrafast"));
+
+    // CLI --model overrides saved model and does not leak saved effort or speed.
+    let model_opts = CliOptions {
+        model: Some("gpt-6-sol".into()),
+        ..CliOptions::default()
+    };
+    let (m, e, s, _) = resolve_startup_model_selection_with_last(
+        &model_opts,
+        None,
+        &settings,
+        &driver,
+        active_last,
+    );
+    assert_eq!(m.as_deref(), Some("gpt-6-sol"));
+    assert_eq!(e, None);
+    assert_eq!(s, None);
+
+    // Unavailable saved harness falls back cleanly to first available harness.
+    let (driver, _, active_last) = resolve_startup_config(
+        &empty_opts,
+        None,
+        false,
+        None,
+        Some(&saved),
+        |_| false,
+        || "claudeAgent".into(),
+    );
+    assert_eq!(driver, "claudeAgent");
+    assert_eq!(active_last, None);
+
+    // Explicit harness does NOT restore last_config.
+    let explicit = CliOptions {
+        harness: Some("antigravity".into()),
+        ..CliOptions::default()
+    };
+    let (driver, _, active_last) = resolve_startup_config(
+        &explicit,
+        None,
+        false,
+        None,
+        Some(&saved),
+        |_| true,
+        || "claudeAgent".into(),
+    );
+    assert_eq!(driver, "antigravity");
+    assert_eq!(active_last, None);
+
+    // --continue, --resume, --view, and hot-reload do NOT restore last_config.
+    for opts in [
+        CliOptions {
+            continue_last: true,
+            ..CliOptions::default()
+        },
+        CliOptions {
+            resume_id: Some(None),
+            ..CliOptions::default()
+        },
+        CliOptions {
+            view: Some("s-1".into()),
+            ..CliOptions::default()
+        },
+    ] {
+        let (_, _, active_last) = resolve_startup_config(
+            &opts,
+            None,
+            false,
+            None,
+            Some(&saved),
+            |_| true,
+            || "claudeAgent".into(),
+        );
+        assert_eq!(active_last, None);
+    }
+    let (driver, _, active_last) = resolve_startup_config(
+        &empty_opts,
+        None,
+        true,
+        Some("claudeAgent"),
+        Some(&saved),
+        |_| true,
+        || "antigravity".into(),
+    );
+    assert_eq!(driver, "claudeAgent");
+    assert_eq!(active_last, None);
+
+    // Driver availability checks ACP agent id and installed programs.
+    let acp_saved = LastConfig {
+        driver: "acpRegistry".into(),
+        acp_agent_id: Some("goose".into()),
+        ..Default::default()
+    };
+    assert!(last_config_driver_available(&acp_saved, |_| false, false));
+    let acp_no_agent = LastConfig {
+        driver: "acpRegistry".into(),
+        acp_agent_id: None,
+        ..Default::default()
+    };
+    assert!(!last_config_driver_available(&acp_no_agent, |_| true, true));
+    let unknown = LastConfig {
+        driver: "nonexistent".into(),
+        ..Default::default()
+    };
+    assert!(!last_config_driver_available(&unknown, |_| true, true));
 }

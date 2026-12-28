@@ -1,7 +1,7 @@
 use crate::bridge::protocol::ModelInfo;
 use crate::state::app::{
-    is_orchestrator_slug, AppState, DocViewerMode, MessageRole, Overlay, PickerTab, SessionState,
-    SettingsTab, SkillConfirmKind, SkillScopeTab, SkillSortMode, TeamRole,
+    is_orchestrator_slug, is_placeholder_model, AppState, DocViewerMode, MessageRole, Overlay,
+    PickerTab, SessionState, SettingsTab, SkillConfirmKind, SkillScopeTab, SkillSortMode, TeamRole,
 };
 use crate::state::history::SessionIndexEntry;
 use crate::state::plugins::CardInput;
@@ -24,10 +24,11 @@ use crate::ui::markdown::{
 };
 use crate::ui::modal::{
     centered_fixed_rect, checkbox, compact_modal_height, compact_modal_width, format_relative_age,
-    harness_accent_color, harness_icon_slot_width, harness_short_label, modal_row_chrome,
-    render_harness_icon_span, render_modal_divider, render_modal_empty, render_modal_footer_hint,
-    render_modal_footer_spans, render_modal_search, render_modal_shell, render_modal_shell_with_bg,
-    render_padded_row, HarnessIconMode, ModalScrollPos, ModalShell, ModalShellSpec,
+    harness_accent_color, harness_icon_slot_width, harness_short_label, highlight_modal_spans,
+    modal_row_chrome, render_harness_icon_span, render_modal_divider, render_modal_empty,
+    render_modal_footer_hint, render_modal_footer_spans, render_modal_search, render_modal_shell,
+    render_modal_shell_with_bg, render_padded_row, HarnessIconMode, ModalScrollPos, ModalShell,
+    ModalShellSpec,
 };
 use crate::ui::request_card::RequestHit;
 pub use crate::ui::text::one_line;
@@ -56,6 +57,7 @@ mod model_picker;
 mod picker;
 mod plugin;
 mod resume;
+mod rollback;
 mod rules;
 mod settings;
 mod settings_look;
@@ -75,6 +77,7 @@ pub use model_picker::*;
 use picker::*;
 use plugin::*;
 pub use resume::*;
+use rollback::*;
 pub use rules::*;
 pub use settings::*;
 pub use settings_look::*;
@@ -340,6 +343,7 @@ pub fn render_overlay_with_media(
         Overlay::Rules => render_rules(frame, full, app),
         Overlay::Settings => render_settings(frame, full, app),
         Overlay::MessageActions => render_message_actions(frame, full, app),
+        Overlay::RollbackConfirm => render_rollback_confirm(frame, full, app),
         Overlay::Mode => render_mode_picker(frame, full, app),
     }
 }

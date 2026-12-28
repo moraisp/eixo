@@ -429,6 +429,7 @@ async function main(): Promise<void> {
           ...stats,
           supportsReload: true,
           supportsRewind: true,
+          supportsRollback: true,
           supportsBoundedFork: true,
           supportsExpectedMode: true,
           hotReloadEnabled,
@@ -620,7 +621,15 @@ async function main(): Promise<void> {
       case "session.rename":
         return bridge.renameSession(params as Parameters<typeof bridge.renameSession>[0]);
       case "session.rewind":
-        return bridge.rewindSession(params as Parameters<typeof bridge.rewindSession>[0]);
+        return bridge.rewindSession({
+          ...(params as Parameters<typeof bridge.rewindSession>[0]),
+          rollbackFiles: false,
+        });
+      case "session.rollback":
+        return bridge.rewindSession({
+          ...(params as Parameters<typeof bridge.rewindSession>[0]),
+          rollbackFiles: true,
+        });
       case "session.fork": {
         const oldSid = String(params.sessionId ?? "");
         const hadTools = toolOwners.has(oldSid);

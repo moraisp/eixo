@@ -68,9 +68,14 @@ fn card_context(app: &AppState) -> CardContext {
         true => &session.osc_app,
         false => &session.display_name,
     };
-    let model = session.model_name.as_ref().unwrap_or(&session.model);
+    let model = session.effective_model_name();
+    let asker = if model.is_empty() {
+        format!("{harness} · {}", session.title)
+    } else {
+        format!("{harness} · {model} · {}", session.title)
+    };
     CardContext {
-        asker: format!("{harness} · {model} · {}", session.title),
+        asker,
         others: app.pending_requests.len() - 1,
     }
 }

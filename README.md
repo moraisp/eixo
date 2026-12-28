@@ -36,8 +36,8 @@ The [script](scripts/install.sh) checks for these tools, gets the code into `~/.
 (about 1 GB) into its `vendor/`, builds eixo and links it to `~/.local/bin/eixo`. The same line updates it later. If you
 have a clone already, run `scripts/install.sh` in it.
 
-Images need a terminal with the graphics protocol of Kitty: Kitty, Ghostty, WezTerm or Konsole. Everything else works in
-any terminal. To show more than plain images, eixo uses `ffmpeg` (video, audio), `pdftoppm` (PDF), Chromium or Chrome
+Images need a terminal with the graphics protocol of Kitty: Kitty, Ghostty, WezTerm, Konsole or Herdr. Everything else
+works in any terminal. To show more than plain images, eixo uses `ffmpeg` (video, audio), `pdftoppm` (PDF), Chromium or Chrome
 (HTML), and optionally `magick` / `rsvg-convert` (extra image formats and SVG), if you have them.
 
 ## Quick start
@@ -50,8 +50,8 @@ eixo -c                                    # go on with the latest session of th
 eixo claude -p "What does this do?"        # print the answer and exit
 ```
 
-Without a name, eixo starts the first of these that you have: Antigravity, Claude Code, Codex, Cursor, then the others.
-`eixo --help` lists all options.
+Without a name, eixo reopens the last harness, model and team mode you used — or, on a first run, the first installed of
+Antigravity, Claude Code, Codex, Cursor, then the others. `eixo --help` lists all options.
 
 In eixo, type a prompt and press `Enter`. `@` finds files, `/` lists the commands of eixo and `//` those of the harness.
 `Ctrl+H` shows all shortcuts, and most of what you see can be clicked.
@@ -64,8 +64,8 @@ In eixo, type a prompt and press `Enter`. `@` finds files, `/` lists the command
 | Codex | `eixo codex` | Covered by the live test suite |
 | Antigravity | `eixo agy` | Covered by the live test suite |
 | Cursor | `eixo cursor` | Covered by the live test suite. Needs no CLI: sign in with `/login`, or set `CURSOR_API_KEY` |
-| Pi | `eixo pi` | In the live test suite, but not part of a normal run |
-| OpenCode, Kiro, Muse, fx, and agents that speak ACP | `eixo opencode`, `kiro`, `muse`, `fx`, `acp <agent>` | They have an adapter, but we do not test them. Expect rough edges |
+| Pi, OpenCode | `eixo pi`, `eixo opencode` | In the live test suite (with `--model`), not part of a normal run. [Parity notes](docs/architecture.md#harness-parity-and-local-models) |
+| Kiro, Muse, fx, and agents that speak ACP | `eixo kiro`, `muse`, `fx`, `acp <agent>` | They have an adapter, but we do not test them. Expect rough edges |
 
 The live suite runs each feature against the real harness with a real model. Not every harness can do everything, for
 example Antigravity has no Auto mode. Where one cannot, eixo says so or uses the next best thing.
@@ -81,7 +81,11 @@ that is more than its model can hold, it is summed up first.
 | --- | --- |
 | ![The list of harnesses, with a switch for taking the conversation along](assets/screenshots/harness.png) | ![The list of models with their effort levels](assets/screenshots/model.png) |
 
-- `/resume` lists saved sessions. `/fork` branches off, and `/rewind` goes back some turns.
+- `/resume` lists saved sessions. `/fork` branches off, `/rewind` (`/undo`) goes back some turns without touching files,
+  and `/rollback` (or clicking a message → **Rollback**) restores a pre-turn workspace snapshot and rolls back
+  conversation turns after a two-step confirmation (with an optional toggle for recoverable outside-repo files, off by
+  default; uncommitted/user edits since the target turn can be lost and new files removed, while git index/commits stay
+  untouched).
 - Type while the agent works, and the prompt waits for its turn. `Enter` again sends it into the running turn, `Esc` takes
   it back.
 - After a network error the turn goes on by itself. It can also wait for a usage limit to reset.
@@ -93,7 +97,7 @@ Thoughts and tools fold into short rows. Click one to see the output or the diff
 
 ![A finished turn: files read, a failed test, the edit as an open diff, and the tests passing](assets/screenshots/conversation.png)
 
-- `Ctrl+F` searches, `Ctrl+G` jumps to a turn, and `Ctrl+O` shows all changed files.
+- `Ctrl+F` searches with inline highlights and minimap markers, `Ctrl+G` jumps to a turn, and `Ctrl+O` shows all changed files.
 - `Alt+B` or `/bg` opens the output of commands in the background. Subagents show what they do in the same way.
 - `/copy` takes the last answer or its code, and `/export` writes the conversation to a Markdown file.
 
@@ -165,7 +169,7 @@ when the harness compacts it. `/compact` does it now.
 | Keys | | Command | |
 | --- | --- | --- | --- |
 | `Alt+A` | Harness | `/new`, `/resume`, `/fork` | Start, reopen or branch a session |
-| `Alt+M` | Model, effort, speed | `/rewind [n]` | Go back some turns |
+| `Alt+M` | Model, effort, speed | `/rewind [n]`, `/rollback [n]` | Go back turns (context only, or with file rollback) |
 | `Shift+Tab` | Permission mode | `/continue` | Go on with an interrupted turn |
 | `Ctrl+T` | Fold or open all steps | `/team` | Work with executors |
 | `Alt+↑` `Alt+↓` | Previous, next prompt | `/rules`, `/skills`, `/mcp` | What agents get |
@@ -196,8 +200,9 @@ mistakes. This is a changed bar with a light theme:
 - **Plugins** are Lua files that add commands, cards and items for the bar. `/usage` is one:
   `eixo customize copy usage` gives you a copy to change.
 - **Hooks** are your own commands for opening files, showing background tasks or subagents, and asking for passwords.
-  With them, subagents and executors open in panes of your terminal multiplexer: `eixo --setup=herdr` does it for Herdr,
-  and for tmux and others ask an agent. The skill brings what it needs, with a script for tmux.
+  With them, subagents and executors open in panes of your terminal multiplexer: `eixo --setup=herdr` configures Herdr
+  (hooks, media viewer mod and launcher entry), and for tmux and others ask an agent. The skill brings what it needs,
+  with a script for tmux.
 
 [More on customization](docs/customization.md)
 

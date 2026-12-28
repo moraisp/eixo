@@ -470,6 +470,22 @@ test("Cursor default model picks 'default' (Auto) instead of 'auto-high' (Ultra)
   ]);
 });
 
+test("selectCheapTitleModelSelection stays within the active provider on OpenCode local models", () => {
+  const opencodeModels: ReadonlyArray<ServerProviderModel> = [
+    { slug: "opencode/big-pickle", name: "Big Pickle", isCustom: false, capabilities: null },
+    { slug: "omarchy-local/inkling-2-mini-llamacpp-cuda", name: "Inkling 2 Mini", isCustom: true, capabilities: null },
+  ];
+  const localTitle = selectCheapTitleModelSelection({
+    driverKind: "opencode",
+    activeSelection: {
+      instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("opencode")),
+      model: "omarchy-local/inkling-2-mini-llamacpp-cuda",
+    },
+    models: opencodeModels,
+  });
+  assert.equal(localTitle.model, "omarchy-local/inkling-2-mini-llamacpp-cuda");
+});
+
 test("selectCheapTitleModelSelection downgrades flagship Opus/xhigh to Haiku/mini at low effort", () => {
   const claudeModels: ReadonlyArray<ServerProviderModel> = [
     { slug: "claude-opus-4-6", name: "Claude Opus 4.6", isCustom: false, capabilities: null },

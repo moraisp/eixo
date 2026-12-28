@@ -2,6 +2,7 @@
 
 use super::team_tests::with_worker;
 use super::*;
+use crate::ui::overlays::team_model;
 use ratatui::style::Color;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -1419,7 +1420,7 @@ async fn the_team_tab_and_the_other_tabs_share_the_orchestrator() {
     pane.key(KeyCode::Enter, none);
     let switch = pane.daemon.expect("session.switchHarness").await;
     assert_eq!(switch.params["driver"], "codex");
-    assert_eq!(switch.params.get("model"), None);
+    assert_eq!(switch.params.get("model"), Some(&json!("gpt-6-sol")));
 }
 
 #[tokio::test]
@@ -1450,6 +1451,199 @@ async fn the_team_tab_takes_a_model_that_is_not_listed() {
     pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
     pane.key(KeyCode::Tab, none);
     pane.daemon.expect("driver.probe").await;
+}
+
+#[tokio::test]
+async fn enter_on_team_tab_applies_and_enables_team_without_opening_model_list() {
+    let none = KeyModifiers::NONE;
+    let harnesses = ["antigravity", "claudeAgent", "codex"];
+    let mut pane = picker_pane("flow-team-enter", &harnesses).await;
+    assert!(!pane.ui.app.team.on);
+
+    // Open /team (lands on Executor Harness), move to Executor Model, press Enter.
+    pane.enter("/team");
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Team));
+    pane.key(KeyCode::Down, none);
+    assert_eq!(
+        selected_team_row(&pane.ui.app),
+        Some(TeamPickerRow::Model(TeamRole::Executor))
+    );
+    pane.key(KeyCode::Enter, none);
+    // Enter applies and turns team mode ON without opening the bigger model list.
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert_eq!(pane.ui.app.picker.listing, None);
+    assert!(pane.ui.app.team.on);
+    let set = pane.daemon.expect("session.setClientTools").await;
+    assert_eq!(set.params["clientTools"].as_array().unwrap().len(), 3);
+    pane.daemon
+        .reply(set.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+
+    // Explicitly toggling Team mode to off and pressing Enter turns team mode OFF.
+    pane.enter("/team");
+    for _ in 0..4 {
+        pane.key(KeyCode::Up, none);
+    }
+    assert_eq!(selected_team_row(&pane.ui.app), Some(TeamPickerRow::Mode));
+    pane.key(KeyCode::Right, none);
+    assert_eq!(pane.ui.app.picker.team_on, Some(false));
+    pane.key(KeyCode::Enter, none);
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(!pane.ui.app.team.on);
+    let off = pane.daemon.expect("session.setClientTools").await;
+    assert!(off.params["clientTools"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    pane.daemon
+        .reply(off.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+
+    // Pressing Enter on Team mode row while off also turns team mode ON directly.
+    pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    pane.key(KeyCode::Tab, none);
+    assert_eq!(selected_team_row(&pane.ui.app), Some(TeamPickerRow::Mode));
+    pane.key(KeyCode::Enter, none);
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(pane.ui.app.team.on);
+}
+
+#[tokio::test]
+async fn model_picker_starts_on_team_in_team_mode_and_switches_off_on_model_enter() {
+    let none = KeyModifiers::NONE;
+    let harnesses = ["antigravity", "claudeAgent", "codex"];
+    let mut pane = picker_pane("flow-team-model-switch", &harnesses).await;
+    assert!(!pane.ui.app.team.on);
+
+    // Off -> Alt+M and /model start on the Model tab.
+    pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Model));
+    pane.key(KeyCode::Esc, none);
+    pane.enter("/model");
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Model));
+    pane.key(KeyCode::Esc, none);
+
+    // Enable team mode via /team on.
+    pane.enter("/team on");
+    assert!(pane.ui.app.team.on);
+    let on = pane.daemon.expect("session.setClientTools").await;
+    pane.daemon
+        .reply(on.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+
+    // In team mode, Alt+M and /model start on the Team tab instead of Model.
+    pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Team));
+    assert_eq!(selected_team_row(&pane.ui.app), Some(TeamPickerRow::Mode));
+    // Pressing Alt+M again while inside the picker switches to the Model tab.
+    pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Model));
+    // Esc leaves team mode untouched.
+    pane.key(KeyCode::Esc, none);
+    assert!(pane.ui.app.team.on);
+
+    // /model also starts on the Team tab when team mode is on.
+    pane.enter("/model");
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Team));
+
+    // Switch to Model tab, pick another model, press Enter -> team turns OFF and model switches.
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Model));
+    pane.key(KeyCode::Down, none);
+    assert_eq!(
+        selected_picker_model_slug(&pane.ui.app).as_deref(),
+        Some("claude-opus-5-5")
+    );
+    pane.key(KeyCode::Enter, none);
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(!pane.ui.app.team.on);
+    let off = pane.daemon.expect("session.setClientTools").await;
+    assert!(off.params["clientTools"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    pane.daemon
+        .reply(off.id, json!({ "ok": true, "applied": true }));
+    let select = pane.daemon.expect("model.select").await;
+    assert_eq!(select.params["model"], "claude-opus-5-5");
+    pane.daemon.reply(
+        select.id,
+        json!({ "model": "claude-opus-5-5", "modelName": "Claude Opus 5.5" }),
+    );
+    pane.settle().await;
+
+    // Now that team mode is off, Alt+M starts on the Model tab again.
+    pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Model));
+    pane.key(KeyCode::Esc, none);
+
+    // Turn team mode back on, then press Enter on the SAME model in Model tab -> turns team OFF.
+    pane.enter("/team on");
+    let on2 = pane.daemon.expect("session.setClientTools").await;
+    pane.daemon
+        .reply(on2.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+    pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    assert_eq!(pane.ui.app.overlay, Overlay::Picker(PickerTab::Team));
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(
+        selected_picker_model_slug(&pane.ui.app).as_deref(),
+        Some("claude-opus-5-5")
+    );
+    pane.key(KeyCode::Enter, none);
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(!pane.ui.app.team.on);
+    let off2 = pane.daemon.expect("session.setClientTools").await;
+    assert!(off2.params["clientTools"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    pane.daemon
+        .reply(off2.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+    assert_eq!(session_changes(&mut pane), Vec::<String>::new());
+
+    // Alt+D on Model tab while in team mode also leaves team mode.
+    pane.enter("/team on");
+    let on3 = pane.daemon.expect("session.setClientTools").await;
+    pane.daemon
+        .reply(on3.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+    pane.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    pane.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    pane.key(KeyCode::Char('d'), KeyModifiers::ALT);
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(!pane.ui.app.team.on);
+    let off3 = pane.daemon.expect("session.setClientTools").await;
+    assert!(off3.params["clientTools"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    pane.daemon
+        .reply(off3.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+
+    // Disambiguating a model while in team mode keeps team mode ON.
+    pane.enter("/team on");
+    let on4 = pane.daemon.expect("session.setClientTools").await;
+    pane.daemon
+        .reply(on4.id, json!({ "ok": true, "applied": true }));
+    pane.settle().await;
+    pane.ui.app.overlay = Overlay::Picker(PickerTab::Model);
+    pane.ui.app.overlay_query.clear();
+    pane.ui.app.overlay_selected = 0;
+    pane.ui.app.overlay_data = json!({
+        "ambiguousModels": [
+            { "slug": "claude-haiku-5-5", "name": "Claude Haiku 5.5" },
+            { "slug": "claude-opus-5-5", "name": "Claude Opus 5.5" }
+        ]
+    });
+    pane.key(KeyCode::Enter, none);
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(pane.ui.app.team.on);
+    let select = pane.daemon.expect("model.select").await;
+    assert_eq!(select.params["model"], "claude-haiku-5-5");
+    pane.daemon.reply(
+        select.id,
+        json!({ "model": "claude-haiku-5-5", "modelName": "Claude Haiku 5.5" }),
+    );
+    pane.settle().await;
 }
 
 #[test]
@@ -1810,6 +2004,39 @@ async fn what_a_hook_cannot_show_opens_here() {
         pane.settle().await;
     }
     assert_eq!(pane.ui.app.open_bg_task_id.as_deref(), Some("t1"));
+}
+
+#[tokio::test]
+async fn subagent_hook_stdout_toggles_open_pane_indicator_in_bar() {
+    let mut pane = Pane::ready("flow-hook-pane-state").await;
+    let flag = std::env::temp_dir().join(format!(
+        "eixo-pane-toggle-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_file(&flag);
+    pane.ui.app.settings.subagent_hook = format!(
+        "if [ -f '{p}' ]; then rm -f '{p}'; echo closed; else touch '{p}'; echo open; fi",
+        p = flag.display()
+    );
+    let subagent = json!({ "subagent": { "id": "sa-toggle", "title": "Outside", "status": "running", "external": true } });
+    pane.daemon
+        .event("flow-hook-pane-state", "subagent.updated", subagent);
+    pane.settle().await;
+    assert!(!pane.ui.app.open_subagent_panes.contains("sa-toggle"));
+
+    open_subagent_action("sa-toggle", &mut pane.ui.app, &pane.ui.tx, true);
+    pane.until("pane opens", |ui| {
+        ui.app.open_subagent_panes.contains("sa-toggle")
+    })
+    .await;
+
+    open_subagent_action("sa-toggle", &mut pane.ui.app, &pane.ui.tx, true);
+    pane.until("pane closes", |ui| {
+        !ui.app.open_subagent_panes.contains("sa-toggle")
+    })
+    .await;
+    let _ = std::fs::remove_file(&flag);
 }
 
 // ---- Plugins ----
@@ -2918,4 +3145,403 @@ async fn failed_fork_copy_keeps_original_session_intact() {
     );
     let close = pane.daemon.expect("session.close").await;
     assert_eq!(close.params["sessionId"], "flow-b4-fork-fail-dst");
+}
+
+#[tokio::test]
+async fn rollback_command_two_step_flow_scope_toggle_and_rpc_contract() {
+    let mut pane = Pane::ready("flow-rollback-cmd").await;
+    pane.ui.app.daemon_supports_rewind = true;
+    pane.ui.app.turns = (1..=3).map(worked_turn).collect();
+
+    pane.enter("/rollback 2");
+    pane.settle().await;
+    assert_eq!(pane.ui.app.overlay, Overlay::RollbackConfirm);
+    let st = pane.ui.app.rollback_confirm.as_ref().unwrap();
+    assert_eq!(st.step, crate::state::app::RollbackConfirmStep::Review);
+    assert!(!st.include_outside_repo);
+    assert_eq!(st.turns_to_drop, 2);
+    assert_eq!(pane.ui.app.overlay_selected, 2); // Safe default: Cancel (row 2)
+    assert!(!pane.daemon.called().contains(&"session.rollback".into()));
+    assert!(!pane.daemon.called().contains(&"session.rewind".into()));
+
+    // Toggle outside-repo via Space and 'o'.
+    pane.key(KeyCode::Char(' '), KeyModifiers::NONE);
+    assert!(
+        pane.ui
+            .app
+            .rollback_confirm
+            .as_ref()
+            .unwrap()
+            .include_outside_repo
+    );
+    pane.key(KeyCode::Char('o'), KeyModifiers::NONE);
+    assert!(
+        !pane
+            .ui
+            .app
+            .rollback_confirm
+            .as_ref()
+            .unwrap()
+            .include_outside_repo
+    );
+    pane.key(KeyCode::Char(' '), KeyModifiers::NONE);
+    assert!(
+        pane.ui
+            .app
+            .rollback_confirm
+            .as_ref()
+            .unwrap()
+            .include_outside_repo
+    );
+
+    // Move up to row 1 ("Continue to final confirmation") and press Enter -> Step 2, still no RPC.
+    pane.key(KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(pane.ui.app.overlay_selected, 1);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.settle().await;
+    assert_eq!(pane.ui.app.overlay, Overlay::RollbackConfirm);
+    assert_eq!(
+        pane.ui.app.rollback_confirm.as_ref().unwrap().step,
+        crate::state::app::RollbackConfirmStep::ConfirmDestructive
+    );
+    assert_eq!(pane.ui.app.overlay_selected, 0); // Safe default: Cancel
+    assert!(!pane.daemon.called().contains(&"session.rollback".into()));
+
+    // Backspace returns to Step 1 preserving toggle, turn it back off, advance again.
+    pane.key(KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(
+        pane.ui.app.rollback_confirm.as_ref().unwrap().step,
+        crate::state::app::RollbackConfirmStep::Review
+    );
+    assert_eq!(pane.ui.app.overlay_selected, 2);
+    pane.key(KeyCode::Char(' '), KeyModifiers::NONE);
+    assert!(
+        !pane
+            .ui
+            .app
+            .rollback_confirm
+            .as_ref()
+            .unwrap()
+            .include_outside_repo
+    );
+    pane.key(KeyCode::Up, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        pane.ui.app.rollback_confirm.as_ref().unwrap().step,
+        crate::state::app::RollbackConfirmStep::ConfirmDestructive
+    );
+
+    // Explicitly move to row 2 ("Roll back files & conversation now") and confirm.
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(pane.ui.app.overlay_selected, 2);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+
+    let req = pane.daemon.expect("session.rollback").await;
+    assert_eq!(req.params["turns"], 2);
+    assert!(req.params.get("rollbackFiles").is_none());
+    assert_eq!(req.params["includeOutsideRepo"], false);
+
+    pane.daemon.reply(
+        req.id,
+        json!({
+            "ok": true,
+            "rewound": 2,
+            "remainingTurns": 1,
+            "message": "Rolled back 2 files (1 skipped outside repo)",
+        }),
+    );
+    pane.settle().await;
+    assert_eq!(pane.ui.app.turns.len(), 1);
+    assert_eq!(pane.ui.app.composer_text, "prompt 2");
+    assert!(
+        pane.toast()
+            .contains("Rolled back 2 files (1 skipped outside repo)"),
+        "{}",
+        pane.toast()
+    );
+    assert!(
+        pane.toast().contains("prompt restored to composer"),
+        "{}",
+        pane.toast()
+    );
+}
+
+#[tokio::test]
+async fn rollback_message_click_path_partial_file_failure_and_preflight_error() {
+    let mut pane = Pane::ready("flow-rollback-click").await;
+    pane.ui.app.daemon_supports_rewind = true;
+    pane.ui.app.turns = (1..=3).map(worked_turn).collect();
+
+    // Simulate clicking user message on turn 2 (index 1) -> drops 2 turns.
+    open_message_actions(&mut pane.ui.app, 1, MessageRole::User);
+    assert_eq!(pane.ui.app.overlay, Overlay::MessageActions);
+    pane.key(KeyCode::Char('b'), KeyModifiers::NONE);
+    assert_eq!(pane.ui.app.overlay, Overlay::RollbackConfirm);
+    assert_eq!(
+        pane.ui.app.rollback_confirm.as_ref().unwrap().turns_to_drop,
+        2
+    );
+
+    // Enable outside-repo, advance to step 2 (row 1), confirm (row 2).
+    pane.key(KeyCode::Char('o'), KeyModifiers::NONE);
+    pane.key(KeyCode::Up, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+
+    let req = pane.daemon.expect("session.rollback").await;
+    assert_eq!(req.params["turns"], 2);
+    assert!(req.params.get("rollbackFiles").is_none());
+    assert_eq!(req.params["includeOutsideRepo"], true);
+
+    // Case 1: Daemon preflight failure (ok: false) -> turns stay untouched and error is surfaced.
+    pane.daemon.reply(
+        req.id,
+        json!({
+            "ok": false,
+            "message": "No file checkpoint available for turn 2",
+        }),
+    );
+    pane.settle().await;
+    assert_eq!(pane.ui.app.turns.len(), 3);
+    assert!(
+        pane.toast()
+            .contains("No file checkpoint available for turn 2"),
+        "{}",
+        pane.toast()
+    );
+
+    // Case 2: Conversation already rewound but files partially failed (ok: true, filesOk: false)
+    // -> conversation IS updated AND warning is surfaced first in toast.
+    open_message_actions(&mut pane.ui.app, 1, MessageRole::User);
+    pane.key(KeyCode::Char('b'), KeyModifiers::NONE);
+    pane.key(KeyCode::Up, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+
+    let req2 = pane.daemon.expect("session.rollback").await;
+    pane.daemon.reply(
+        req2.id,
+        json!({
+            "ok": true,
+            "filesOk": false,
+            "rewound": 2,
+            "remainingTurns": 1,
+            "message": "Conversation rewound, but 1 file could not be restored",
+        }),
+    );
+    pane.settle().await;
+    assert_eq!(pane.ui.app.turns.len(), 1);
+    assert_eq!(pane.ui.app.composer_text, "prompt 2");
+    assert!(
+        pane.toast()
+            .starts_with("⚠ Conversation rewound, but 1 file could not be restored"),
+        "{}",
+        pane.toast()
+    );
+    assert!(
+        pane.toast().contains("prompt restored to composer"),
+        "{}",
+        pane.toast()
+    );
+}
+
+#[tokio::test]
+async fn rollback_safe_cancel_defaults_stale_guard_and_older_daemon_fails_closed() {
+    let mut pane = Pane::ready("flow-rollback-safe").await;
+    pane.ui.app.daemon_supports_rewind = true;
+    pane.ui.app.turns = (1..=2).map(worked_turn).collect();
+
+    // Step 1 default Enter cancels safely without RPC.
+    pane.enter("/rollback");
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.settle().await;
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(pane.toast().contains("Rollback cancelled"));
+    assert!(!pane.daemon.called().contains(&"session.rollback".into()));
+
+    // Step 2 default Enter cancels safely without RPC.
+    pane.enter("/rollback");
+    pane.key(KeyCode::Up, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        pane.ui.app.rollback_confirm.as_ref().unwrap().step,
+        crate::state::app::RollbackConfirmStep::ConfirmDestructive
+    );
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.settle().await;
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(pane.toast().contains("Rollback cancelled"));
+    assert!(!pane.daemon.called().contains(&"session.rollback".into()));
+
+    // Stale conversation guard: if a new turn arrives before final confirm, abort with no RPC.
+    pane.enter("/rollback 1");
+    pane.key(KeyCode::Up, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.ui.app.turns.push(worked_turn(3));
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.settle().await;
+    assert_eq!(pane.ui.app.overlay, Overlay::None);
+    assert!(pane.toast().contains("Conversation changed"));
+    assert!(!pane.daemon.called().contains(&"session.rollback".into()));
+
+    // Older daemon without session.rollback fails closed: never falls back to session.create or session.rewind.
+    pane.enter("/rollback 1");
+    pane.key(KeyCode::Up, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Down, KeyModifiers::NONE);
+    pane.key(KeyCode::Enter, KeyModifiers::NONE);
+    let req = pane.daemon.expect("session.rollback").await;
+    pane.daemon
+        .fail(req.id, "Unknown RPC method: session.rollback");
+    pane.settle().await;
+    assert_eq!(pane.ui.app.turns.len(), 3);
+    assert!(
+        pane.toast()
+            .contains("Rollback failed: Unknown RPC method: session.rollback"),
+        "{}",
+        pane.toast()
+    );
+    assert!(!pane.daemon.called().contains(&"session.rewind".into()));
+    assert!(!pane.daemon.called().contains(&"session.create".into()));
+}
+
+#[tokio::test]
+async fn ordinary_rewind_and_undo_keep_existing_contract() {
+    let mut pane = Pane::ready("flow-rewind-unchanged").await;
+    pane.ui.app.daemon_supports_rewind = true;
+    pane.ui.app.turns = (1..=3).map(worked_turn).collect();
+
+    pane.enter("/rewind 1");
+    let req = pane.daemon.expect("session.rewind").await;
+    assert_eq!(req.params["turns"], 1);
+    assert!(req.params.get("rollbackFiles").is_none());
+    assert!(req.params.get("includeOutsideRepo").is_none());
+    pane.daemon.reply(
+        req.id,
+        json!({ "ok": true, "rewound": 1, "remainingTurns": 2 }),
+    );
+    pane.settle().await;
+    assert!(pane
+        .toast()
+        .contains("Context cleaned (-1 turn, files kept)"));
+
+    pane.ui.app.composer_text.clear();
+    pane.enter("/undo 1");
+    let req2 = pane.daemon.expect("session.rewind").await;
+    assert_eq!(req2.params["turns"], 1);
+    assert!(req2.params.get("rollbackFiles").is_none());
+    assert!(req2.params.get("includeOutsideRepo").is_none());
+}
+
+#[tokio::test]
+async fn switching_harness_selects_catalog_default_when_no_saved_default() {
+    let mut pane = picker_pane("flow-switch-default", &["claudeAgent", "codex"]).await;
+    let models: Vec<ModelInfo> = serde_json::from_value(json!([
+        {
+            "slug": "gpt-6-sol",
+            "name": "GPT-6 Sol",
+            "isDefault": false,
+            "optionDescriptors": [{
+                "id": "reasoningEffort", "label": "Reasoning", "type": "select", "role": "reasoning",
+                "options": [
+                    { "id": "low", "label": "Low", "isDefault": true },
+                    { "id": "high", "label": "High" }
+                ]
+            }]
+        },
+        {
+            "slug": "gpt-6-luna",
+            "name": "GPT-6 Luna",
+            "isDefault": true,
+            "optionDescriptors": [{
+                "id": "reasoningEffort", "label": "Reasoning", "type": "select", "role": "reasoning",
+                "options": [
+                    { "id": "low", "label": "Low", "isDefault": true },
+                    { "id": "high", "label": "High" }
+                ]
+            }]
+        }
+    ]))
+    .unwrap();
+    pane.ui
+        .app
+        .harness_models
+        .insert("codex".into(), Ok(models));
+    pane.ui.app.settings.clear_default_model("codex", None);
+
+    trigger_switch_harness(
+        &mut pane.ui.app,
+        "codex".into(),
+        None,
+        false,
+        &pane.ui.client,
+        &pane.ui.tx,
+    );
+    let switch = pane.daemon.expect("session.switchHarness").await;
+    assert_eq!(switch.params["driver"], "codex");
+    assert_eq!(switch.params["model"], "gpt-6-luna");
+    assert_eq!(switch.params["effort"], "low");
+}
+
+#[tokio::test]
+async fn interactive_main_session_persists_last_config_on_changes() {
+    let mut pane = Pane::ready("flow-last-config").await;
+    let path = default_data_dir().join("flow-last-config-test/last_config.json");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+    assert!(should_save_last_config(&pane.ui.app));
+    pane.enter("/team on");
+    pane.settle().await;
+    let cfg = last_config_from_app(&pane.ui.app).expect("last config on team on");
+    cfg.save_to(&path).unwrap();
+    let loaded = LastConfig::load_from(&path).expect("loaded team on");
+    assert_eq!(loaded.driver, pane.ui.app.driver);
+    assert!(loaded.team_on);
+
+    let _ = pane.ui.tx.send(InternalMsg::ModelUpdated {
+        session_id: pane.ui.app.session_id.clone(),
+        value: json!({
+            "model": "claude-opus-5-5",
+            "modelName": "Claude Opus 5.5",
+            "effort": "high",
+            "speed": "fast",
+        }),
+        show_toast: false,
+        toast_override: None,
+    });
+    pane.settle().await;
+    let cfg = last_config_from_app(&pane.ui.app).expect("last config on model update");
+    cfg.save_to(&path).unwrap();
+    let loaded = LastConfig::load_from(&path).expect("loaded model update");
+    assert_eq!(loaded.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(loaded.effort.as_deref(), Some("high"));
+    assert_eq!(loaded.speed.as_deref(), Some("fast"));
+    assert!(loaded.team_on);
+
+    pane.enter("/team off");
+    pane.settle().await;
+    let cfg = last_config_from_app(&pane.ui.app).expect("last config on team off");
+    cfg.save_to(&path).unwrap();
+    let loaded = LastConfig::load_from(&path).expect("loaded team off");
+    assert!(!loaded.team_on);
+
+    // Viewer and headless team sessions must not persist last_config.
+    pane.ui.app.role = PaneRole::Viewer;
+    assert!(!should_save_last_config(&pane.ui.app));
+    pane.ui.app.role = PaneRole::Main;
+    pane.ui.app.team.without_user = true;
+    assert!(!should_save_last_config(&pane.ui.app));
+    pane.ui.app.role = PaneRole::Worker;
+    pane.ui.app.team.without_user = false;
+    assert!(!should_save_last_config(&pane.ui.app));
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

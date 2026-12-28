@@ -31,17 +31,64 @@ export function syncAntigravitySkill(profileDirectory: string, skillDirectory: s
   NodeFS.writeFileSync(NodePath.join(plugin, "plugin.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
+function defaultOpenCodeConfigDir(): string {
+  const xdg = process.env.XDG_CONFIG_HOME?.trim();
+  return NodePath.join(xdg || NodePath.join(NodeOS.homedir(), ".config"), "opencode");
+}
+
+function syncSymlinks(targetDir: string, entries: ReadonlyMap<string, string>): void {
+  NodeFS.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  for (const name of NodeFS.readdirSync(targetDir)) {
+    if (entries.has(name)) continue;
+    const existing = NodePath.join(targetDir, name);
+    try {
+      if (NodeFS.lstatSync(existing).isSymbolicLink()) NodeFS.unlinkSync(existing);
+    } catch {}
+  }
+  for (const [name, source] of entries) {
+    const dest = NodePath.join(targetDir, name);
+    try {
+      if (NodeFS.lstatSync(dest).isSymbolicLink() && NodeFS.readlinkSync(dest) === source) continue;
+    } catch {}
+    NodeFS.rmSync(dest, { recursive: true, force: true });
+    NodeFS.symlinkSync(source, dest);
+  }
+}
+
 /**
- * A config folder for OpenCode with the skill in it, or null if there is none. OpenCode adds it to the
- * user's own, while `skills.paths` in `OPENCODE_CONFIG_CONTENT` would replace theirs.
+ * A config folder for OpenCode with the skill in it, or null if there is none. OpenCode 2 treats
+ * `OPENCODE_CONFIG_DIR` as a replacement for `~/.config/opencode` (not additive as 1.x did), so we
+ * mirror the user's config entries via symlinks and merge their `skills/` with `customize-eixo`,
+ * without writing into their own config folder.
  */
-export function openCodeConfigDir(runtimeDir: string, skillDirectory: string | null): string | null {
+export function openCodeConfigDir(
+  runtimeDir: string,
+  skillDirectory: string | null,
+  userConfigDir: string = defaultOpenCodeConfigDir(),
+): string | null {
   if (!skillDirectory) return null;
   const directory = NodePath.join(runtimeDir, "opencode");
-  const link = NodePath.join(directory, "skills", CUSTOMIZE_SKILL);
-  NodeFS.mkdirSync(NodePath.dirname(link), { recursive: true, mode: 0o700 });
-  NodeFS.rmSync(link, { recursive: true, force: true });
-  NodeFS.symlinkSync(skillDirectory, link);
+  const topEntries = new Map<string, string>();
+  const skillEntries = new Map<string, string>();
+  const resolvedOut = NodePath.resolve(directory);
+  const resolvedUser = userConfigDir ? NodePath.resolve(userConfigDir) : "";
+  if (resolvedUser && resolvedUser !== resolvedOut && NodeFS.existsSync(resolvedUser)) {
+    try {
+      for (const entry of NodeFS.readdirSync(resolvedUser)) {
+        if (entry === "skills") continue;
+        topEntries.set(entry, NodePath.join(resolvedUser, entry));
+      }
+      const userSkills = NodePath.join(resolvedUser, "skills");
+      if (NodeFS.existsSync(userSkills) && NodeFS.statSync(userSkills).isDirectory()) {
+        for (const entry of NodeFS.readdirSync(userSkills)) {
+          skillEntries.set(entry, NodePath.join(userSkills, entry));
+        }
+      }
+    } catch {}
+  }
+  skillEntries.set(CUSTOMIZE_SKILL, skillDirectory);
+  syncSymlinks(directory, topEntries);
+  syncSymlinks(NodePath.join(directory, "skills"), skillEntries);
   return directory;
 }
 

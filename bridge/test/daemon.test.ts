@@ -353,6 +353,17 @@ test("a daemon started from an agent's shell does not pass that agent's session 
   );
 });
 
+test("daemon.info advertises supportsRollback and session.rollback is distinct from conversation-only session.rewind", async () => {
+  await withDaemon(async ({ connect }) => {
+    const client = await connect();
+    const info = await client.call("daemon.info");
+    assert.equal(info.result?.supportsRewind, true);
+    assert.equal(info.result?.supportsRollback, true);
+    const res = await client.call("session.rollback", { sessionId: "missing-session", turns: 1 });
+    assert.match(res.error?.message ?? "", /Unknown session/);
+  });
+});
+
 test("callDaemon verifies socket ownership/type, skips blank lines, catches bad JSON, and handles falsy results", async (t) => {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo_dcall_"));
   t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));

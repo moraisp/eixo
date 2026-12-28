@@ -199,6 +199,7 @@ pub(super) fn sync_subagents_from_snapshot(
     for prev in &prev_subagents {
         if reset_transient || !next_active_ids.contains(&prev.id) {
             proto.report_subagent(&prev.id, OscState::Clear, &app.osc_app, None, None);
+            app.open_subagent_panes.remove(&prev.id);
             if app.active_subagent_hooks.remove(&prev.id) && hook_set {
                 spawn_subagent_hook(app, prev, "ended", tx, false);
             }
@@ -317,6 +318,7 @@ pub(super) fn apply_bridge_event(
                 app.subagents = workers;
                 for sa in subagents {
                     proto.report_subagent(&sa.id, OscState::Clear, &app.osc_app, None, None);
+                    app.open_subagent_panes.remove(&sa.id);
                 }
                 app.open_subagent_id = None;
                 app.pause_active_todos();
@@ -379,6 +381,7 @@ pub(super) fn apply_bridge_event(
             let prev_model = app.model.clone();
             let prev_effort = app.effort.clone();
             let prev_speed = app.speed.clone();
+            let prev_orch = app.orchestrator.clone();
             let prev_im = app.interaction_mode.clone();
             let prev_rm = app.runtime_mode.clone();
             if let Some(bg) = p.get("pendingBackgroundTasks").and_then(|v| v.as_u64()) {
@@ -436,6 +439,13 @@ pub(super) fn apply_bridge_event(
             }
             if app.native_thread_id != prev_native_id && !app.turns.is_empty() {
                 persist_session(app);
+            }
+            if app.model != prev_model
+                || app.effort != prev_effort
+                || app.speed != prev_speed
+                || app.orchestrator != prev_orch
+            {
+                persist_last_config(app);
             }
             if !has_persisted_turns(app)
                 && (app.model != prev_model

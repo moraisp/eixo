@@ -1,6 +1,7 @@
 /** What a harness knows of the conversation when that is moved, compacted, or under the user's rules. */
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { contextOf, showsCompaction, startDaemon } from "../rpc.mjs";
@@ -43,8 +44,9 @@ export function contextChecks(s) {
       const sessionId = await s.openSession(dir);
       /** Has the harness read some new files, and returns the size of its context then. */
       const read = async (intro, ...names) => {
+        const lineCount = harness === "pi" ? 850 : 170;
         for (const name of names) {
-          const lines = Array.from({ length: 170 }, (_, i) => `entry ${i}: ${NodeCrypto.randomBytes(12).toString("hex")} on shelf ${i % 17}`);
+          const lines = Array.from({ length: lineCount }, (_, i) => `entry ${i}: ${NodeCrypto.randomBytes(12).toString("hex")} on shelf ${i % 17}`);
           NodeFS.writeFileSync(NodePath.join(dir, name), lines.join("\n"));
         }
         const text = `${intro}Read all of ${names.join(" and ")} in ${dir} with your file reading tool, then reply with only the hex value of entry 5 of ${names.at(-1)}.`;
@@ -54,7 +56,8 @@ export function contextChecks(s) {
         await s.check("auto_compact", async () => {
           const filled = await read("The label of this project is ZEBRA42; I will ask you for it later. ", "a.txt");
           // A real window is too large to fill, so the point is moved to where the next files cross it.
-          const limit = filled + 3_000;
+          // Pi estimates keepRecentTokens (20k) at ~chars/4 (~80 KB), so put >120 KB across turns.
+          const limit = harness === "pi" ? Math.max(filled + 10_000, 45_000) : filled + 3_000;
           await client.call("session.setCompactionConfig", { sessionId, autoCompactTokens: limit });
           const mark = client.mark(sessionId);
           const since = () => client.since(sessionId, mark);
@@ -153,7 +156,16 @@ export function contextChecks(s) {
       const firstPrompt = "The label of this project is ZEBRA42, and I will ask you for it later on. Now tell me what 2 + 3 is.";
       const start = once(() => s.ask(first, firstPrompt, { rpc }));
       const compacted = once(async () => {
-        await start();
+        const initial = await start();
+        if (harness === "pi") {
+          // Pi estimates keepRecentTokens (20k) at ~chars/4 (~80 KB) and refuses `/compact`
+          // when nothing sits before that cut point; send two inline log batches (~120 KB total)
+          // so small models cannot shortcut via partial file reads and Pi genuinely compacts.
+          for (const batch of [1, 2]) {
+            const lines = Array.from({ length: 1200 }, (_, i) => `batch ${batch} entry ${i}: ${NodeCrypto.randomBytes(12).toString("hex")} shelf ${i % 17}`);
+            await s.ask(first, `Acknowledge log batch ${batch} with only OK (still following all rules).\n\n${lines.join("\n")}`, { rpc });
+          }
+        }
         const done = await s.pacer.take(1);
         try {
           const mark = rpc.mark(first);
@@ -183,6 +195,25 @@ export function contextChecks(s) {
         // Only this daemon has models write titles. The others take the first line, which costs nothing.
         const { payload } = await rpc.waitFor(first, 0, "session.title", 30_000);
         if (!payload.title || firstPrompt.startsWith(payload.title.replace(/(\.{3}|…)$/, ""))) {
+          if (harness === "pi") {
+            const provider = (cfg.model ?? "").split("/")[0];
+            const modelsFile = NodePath.join(NodeOS.homedir(), ".pi", "agent", "models.json");
+            const inModelsJson = NodeFS.existsSync(modelsFile) && NodeFS.readFileSync(modelsFile, "utf8").includes(`"${provider}"`);
+            const extDir = NodePath.join(NodeOS.homedir(), ".pi", "agent", "extensions");
+            const inExt =
+              provider &&
+              NodeFS.existsSync(extDir) &&
+              NodeFS.readdirSync(extDir).some((name) => {
+                try {
+                  return name.endsWith(".ts") && NodeFS.readFileSync(NodePath.join(extDir, name), "utf8").includes(`"${provider}"`);
+                } catch {
+                  return false;
+                }
+              });
+            if (inExt && !inModelsJson) {
+              skip(`Pi --no-extensions title generation cannot use extension-defined provider "${provider}"`);
+            }
+          }
           throw new Error(`The title is only the prompt: ${JSON.stringify(payload.title)}`);
         }
         return JSON.stringify(payload.title);

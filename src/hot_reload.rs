@@ -150,6 +150,8 @@ pub struct HotReloadSnapshot {
     #[serde(default)]
     pub active_subagent_hooks: Vec<String>,
     #[serde(default)]
+    pub open_subagent_panes: Vec<String>,
+    #[serde(default)]
     pub active_bg_hooks: Vec<String>,
     #[serde(default = "default_true")]
     pub global_collapsed: bool,
@@ -242,6 +244,7 @@ impl HotReloadSnapshot {
             status_bar_expanded: app.status_bar_expanded,
             subagents: app.subagents.clone(),
             active_subagent_hooks: app.active_subagent_hooks.iter().cloned().collect(),
+            open_subagent_panes: app.open_subagent_panes.iter().cloned().collect(),
             active_bg_hooks: app.active_bg_hooks.iter().cloned().collect(),
             global_collapsed: app.global_collapsed,
             expanded_tools: app.expanded_tools.iter().cloned().collect(),
@@ -309,6 +312,7 @@ impl HotReloadSnapshot {
         app.status_bar_expanded = self.status_bar_expanded;
         app.subagents = self.subagents.clone();
         app.active_subagent_hooks = self.active_subagent_hooks.iter().cloned().collect();
+        app.open_subagent_panes = self.open_subagent_panes.iter().cloned().collect();
         app.active_bg_hooks = self.active_bg_hooks.iter().cloned().collect();
         app.global_collapsed = self.global_collapsed;
         app.expanded_tools = self.expanded_tools.iter().cloned().collect();
@@ -736,6 +740,7 @@ mod tests {
         app.prompt_history = vec!["earlier prompt".into()];
         app.turns.push(TurnState::new("t1".into(), "hello".into()));
         app.active_subagent_hooks.insert("sa-live".into());
+        app.open_subagent_panes.insert("sa-live".into());
         app.active_bg_hooks.insert("bg-live".into());
 
         let snap = HotReloadSnapshot::capture(
@@ -773,6 +778,7 @@ mod tests {
         assert_eq!(restored.turns.len(), 1);
         assert_eq!(restored.prompt_history, vec!["earlier prompt"]);
         assert!(restored.active_subagent_hooks.contains("sa-live"));
+        assert!(restored.open_subagent_panes.contains("sa-live"));
         assert!(restored.active_bg_hooks.contains("bg-live"));
 
         // A build that cannot read the state still knows which session was open.

@@ -35,6 +35,7 @@ import { type SessionToolset } from "./leanHarness.ts";
 import { type TuiIdleCompactionMode } from "./tuiProviderHost.ts";
 import { type TurnFailureInfo, type TurnRecoveryConfigOverrides, type TurnRecoveryKind } from "./turnRecovery.ts";
 import { type NormalizedTokenUsage, type SessionTitleSource, type TurnStartMark } from "./presenter.ts";
+import { type SessionFileRollbackStore } from "./fileRollback.ts";
 import type { TurnFoldReplyEntry } from "@t3tools/shared/turnFoldReplies";
 import { formatMessages } from "./handoff.ts";
 import type { SessionUsageTotals } from "./usage.ts";
@@ -89,6 +90,8 @@ export interface TuiSession {
   activeTurnId: RunId | null;
   activeProviderTurnId: ProviderTurnId | null;
   pendingInterrupt: boolean;
+  /** Unique per open session instance so reopening the same sessionId never collides on attemptId. */
+  readonly runNonce: string;
   activeRunOrdinal: number;
   activeProviderTurnOrdinal: number;
   pendingRequests: Set<string>;
@@ -183,6 +186,10 @@ export interface TuiSession {
   /** The compaction that runs: the size before it, and whether the harness showed it to the user. */
   compaction: { readonly usedTokens: number | undefined; reported: boolean } | null;
   startingTurn: boolean;
+  /** True while `session.rewind` is running so concurrent turns or rewinds cannot race. */
+  rewinding: boolean;
+  /** Per-turn workspace & outside-repo file rollback store. */
+  readonly fileRollback: SessionFileRollbackStore;
   /** Changes whenever a turn start is stopped or replaced, so a start in flight can tell. */
   startEpoch: number;
   opening: Promise<ReadySession> | null;

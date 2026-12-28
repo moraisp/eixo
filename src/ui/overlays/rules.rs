@@ -310,6 +310,7 @@ pub(super) fn render_rules(frame: &mut Frame, full: Rect, app: &AppState) -> Ove
             spans.push(Span::styled(gap, on_row(t.muted)));
             spans.push(Span::styled(text, on_row(*color)));
         }
+        let spans = highlight_modal_spans(spans, 2, &app.overlay_query, t);
         render_padded_row(frame, row, spans, chrome.bg);
     }
 

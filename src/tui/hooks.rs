@@ -318,17 +318,32 @@ impl Hook {
 
     /// Runs the command. One that is still going after `patience` is a viewer the user has open.
     pub(super) fn run(&self, patience: Duration) -> Result<(), String> {
+        self.run_inner(patience, false).map(|_| ())
+    }
+
+    /// Runs the command and captures up to 4 KiB of stdout (without hanging if a detached child keeps stdout open).
+    pub(super) fn run_capturing_stdout(&self, patience: Duration) -> Result<String, String> {
+        self.run_inner(patience, true)
+    }
+
+    fn run_inner(&self, patience: Duration, capture_stdout: bool) -> Result<String, String> {
         use std::io::Read;
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         use std::sync::mpsc::RecvTimeoutError;
+        use std::sync::{Arc, Mutex};
         const MAX_STDERR_CAPTURE: usize = 8 * 1024;
+        const MAX_STDOUT_CAPTURE: usize = 4 * 1024;
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(&self.command)
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if capture_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped())
             .process_group(0);
         if Path::new(&self.cwd).is_dir() {
@@ -336,7 +351,35 @@ impl Hook {
         }
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let stderr_pipe = child.stderr.take();
+        let stdout_pipe = if capture_stdout {
+            child.stdout.take()
+        } else {
+            None
+        };
+        let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+        let (stdout_done_tx, stdout_done_rx) = std::sync::mpsc::channel();
+        if let Some(mut out) = stdout_pipe {
+            let shared = Arc::clone(&stdout_buf);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = shared.lock() {
+                        if guard.len() < MAX_STDOUT_CAPTURE {
+                            let take = (MAX_STDOUT_CAPTURE - guard.len()).min(n);
+                            guard.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+                let _ = stdout_done_tx.send(());
+            });
+        } else {
+            let _ = stdout_done_tx.send(());
+        }
         let (tx, rx) = std::sync::mpsc::channel();
+        let shared_for_wait = Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
             let mut captured = Vec::new();
             if let Some(mut err) = stderr_pipe {
@@ -351,17 +394,24 @@ impl Hook {
                     }
                 }
             }
-            let res = child.wait().map(|status| (status, captured));
+            let res = child.wait().map(|status| {
+                let _ = stdout_done_rx.recv_timeout(Duration::from_millis(20));
+                let out = shared_for_wait
+                    .lock()
+                    .map(|g| String::from_utf8_lossy(&g).into_owned())
+                    .unwrap_or_default();
+                (status, captured, out)
+            });
             let _ = tx.send(res);
         });
-        let (status, stderr_bytes) = match rx.recv_timeout(patience) {
+        let (status, stderr_bytes, stdout_text) = match rx.recv_timeout(patience) {
             Ok(Ok(done)) => done,
             Ok(Err(e)) => return Err(format!("wait failed: {e}")),
-            Err(RecvTimeoutError::Timeout) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => return Ok(String::new()),
             Err(RecvTimeoutError::Disconnected) => return Err("hook reaper stopped".into()),
         };
         if status.success() {
-            return Ok(());
+            return Ok(stdout_text);
         }
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         let reason = stderr.lines().map(str::trim).find(|l| !l.is_empty());
@@ -388,6 +438,47 @@ fn enqueue_hook(
         hook.env("EIXO_HOOK_SEQ", &seq.to_string());
         if let Err(e) = hook.run(HOOK_PATIENCE) {
             let _ = tx.send(on_failure(e));
+        }
+    });
+}
+
+fn parse_pane_state(stdout: &str, action: &str) -> Option<bool> {
+    let first = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_ascii_lowercase);
+    match first.as_deref() {
+        Some("open" | "opened" | "shown") => Some(true),
+        Some("closed" | "close" | "hidden" | "parked") => Some(false),
+        _ => match action {
+            "ended" => Some(false),
+            "started" | "open" => Some(true),
+            _ => None,
+        },
+    }
+}
+
+fn enqueue_subagent_hook(
+    app: &AppState,
+    mut hook: Hook,
+    id: String,
+    action: String,
+    on_failure: impl FnOnce(String) -> InternalMsg + Send + 'static,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let tx = tx.clone();
+    app.hook_runner.enqueue(move |seq| {
+        hook.env("EIXO_HOOK_SEQ", &seq.to_string());
+        match hook.run_capturing_stdout(HOOK_PATIENCE) {
+            Ok(stdout) => {
+                if let Some(open) = parse_pane_state(&stdout, &action) {
+                    let _ = tx.send(InternalMsg::SubagentPaneState { id, open });
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(on_failure(e));
+            }
         }
     });
 }
@@ -420,6 +511,7 @@ pub(super) fn open_without_task_hook(
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
     if is_subagent {
+        app.open_subagent_panes.remove(id);
         if let Some(worker) = app.team.by_session_mut(id) {
             worker.pane_opened = None;
             worker.pane_kept = false;
@@ -513,7 +605,10 @@ pub(super) fn sync_subagent_hook_lifecycle(
             spawn_subagent_hook(app, sa, "started", tx, false);
         }
     } else if app.active_subagent_hooks.remove(&sa.id) && hook_set {
+        app.open_subagent_panes.remove(&sa.id);
         spawn_subagent_hook(app, sa, "ended", tx, false);
+    } else {
+        app.open_subagent_panes.remove(&sa.id);
     }
 }
 
@@ -527,11 +622,24 @@ pub(super) fn cleanup_active_hooks(app: &mut AppState, tx: &mpsc::UnboundedSende
                 Some(sa) if sa.worker => {
                     app.active_subagent_hooks.insert(sid);
                 }
-                Some(sa) => spawn_subagent_hook(app, &sa, "ended", tx, false),
-                None => {}
+                Some(sa) => {
+                    app.open_subagent_panes.remove(&sid);
+                    spawn_subagent_hook(app, &sa, "ended", tx, false);
+                }
+                None => {
+                    app.open_subagent_panes.remove(&sid);
+                }
             }
         }
     }
+    let worker_ids: std::collections::HashSet<&str> = app
+        .subagents
+        .iter()
+        .filter(|s| s.worker)
+        .map(|s| s.id.as_str())
+        .collect();
+    app.open_subagent_panes
+        .retain(|id| worker_ids.contains(id.as_str()));
     let bg_hook_set = !app.settings.background_task_hook.trim().is_empty();
     let bg_ids: Vec<String> = app.active_bg_hooks.drain().collect();
     if bg_hook_set {
@@ -809,9 +917,19 @@ pub(super) fn spawn_subagent_hook(
     hook.env("EIXO_SUBAGENT_ACTION", action);
     // The command only shows the executor. Ending it does not end the executor.
     hook.env("EIXO_SUBAGENT_VIEWER", if sa.worker { "1" } else { "0" });
-    enqueue_hook(app, hook, hook_failure(&sa.id, true, opens), tx);
+    if action == "ended" {
+        app.open_subagent_panes.remove(&sa.id);
+    }
+    enqueue_subagent_hook(
+        app,
+        hook,
+        sa.id.clone(),
+        action.to_string(),
+        hook_failure(&sa.id, true, opens),
+        tx,
+    );
     if opens {
-        app.set_toast(format!("Opening subagent via hook: {}", sa.title));
+        app.set_toast(format!("Subagent pane: {}", sa.title));
     }
 }
 

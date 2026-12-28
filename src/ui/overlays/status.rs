@@ -80,9 +80,16 @@ pub(super) fn render_status(frame: &mut Frame, full: Rect, app: &AppState) -> Ov
         harness_label,
         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
     ));
-    let model_label = match app.model_name.as_deref() {
-        Some(n) if !n.is_empty() && n != app.model => format!("{n} ({})", app.model),
-        _ => app.model.clone(),
+    let model_slug = app.effective_model_slug();
+    let model_name = app.effective_model_name();
+    let model_label = if model_slug.is_empty() && model_name.is_empty() {
+        "—".into()
+    } else if !model_name.is_empty() && !model_slug.is_empty() && model_name != model_slug {
+        format!("{model_name} ({model_slug})")
+    } else if !model_name.is_empty() {
+        model_name
+    } else {
+        model_slug
     };
     lines.push(kv("Model", model_label, Style::default().fg(t.fg_bright)));
     let effort_lbl = app.effort.as_deref().unwrap_or("default");

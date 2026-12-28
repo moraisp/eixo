@@ -60,13 +60,29 @@ pub fn executor_model(
 /// Harness, model and effort of an executor for the bottom bar.
 pub fn executor_label(app: &AppState) -> (String, String, Option<String>) {
     let (driver, model) = default_executor(app);
-    let name = if model.model.is_empty() {
-        "default".to_string()
+    let slug = if !crate::state::app::is_placeholder_model(&model.model) {
+        Some(model.model.clone())
     } else {
-        crate::ui::overlays::team_model_name(app, &driver, &model.model)
+        app.catalog_for(&driver)
+            .and_then(|c| c.default_model())
+            .filter(|m| !is_orchestrator_slug(&m.slug))
+            .map(|m| m.slug.clone())
+            .or_else(|| {
+                (driver == app.driver)
+                    .then(|| app.effective_model_slug())
+                    .filter(|s| !s.is_empty() && !is_orchestrator_slug(s))
+            })
     };
+    let name = slug
+        .as_deref()
+        .map(|s| crate::ui::overlays::team_model_name(app, &driver, s))
+        .unwrap_or_default();
+    let effort = model.effort.or_else(|| {
+        let s = slug.as_deref()?;
+        app.catalog_for(&driver)?.default_effort_for(Some(s))
+    });
     let osc_app = crate::state::app::osc_app_for_driver(&driver);
-    (osc_app, name, model.effort)
+    (osc_app, name, effort)
 }
 
 #[derive(Debug, Default)]
@@ -324,13 +340,13 @@ impl Worker {
     /// `codex/gpt-6-luna:low`
     pub fn model_label(&self) -> String {
         let app = &self.app;
-        let model = if app.model.is_empty() {
-            "default"
-        } else {
-            &app.model
-        };
+        let model = app.effective_model_slug();
         let effort = app.effort.as_deref().map(|e| format!(":{e}"));
-        format!("{}/{model}{}", app.osc_app, effort.unwrap_or_default())
+        if model.is_empty() {
+            format!("{}{}", app.osc_app, effort.unwrap_or_default())
+        } else {
+            format!("{}/{model}{}", app.osc_app, effort.unwrap_or_default())
+        }
     }
 }
 
