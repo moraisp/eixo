@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::bridge::client::default_data_dir;
 use crate::bridge::protocol::OrchestratorConfig;
 use crate::state::app::{
-    AppState, Attachment, PastedBlock, QueuedPrompt, StashedDraft, SubagentState, TodoItem,
-    TurnState,
+    AppState, Attachment, BackgroundTaskItem, PastedBlock, QueuedPrompt, StashedDraft,
+    SubagentState, TodoItem, TurnState,
 };
 use crate::state::settings::Settings;
 
@@ -152,6 +152,8 @@ pub struct HotReloadSnapshot {
     #[serde(default)]
     pub open_subagent_panes: Vec<String>,
     #[serde(default)]
+    pub background_tasks: Vec<BackgroundTaskItem>,
+    #[serde(default)]
     pub active_bg_hooks: Vec<String>,
     #[serde(default = "default_true")]
     pub global_collapsed: bool,
@@ -245,6 +247,7 @@ impl HotReloadSnapshot {
             subagents: app.subagents.clone(),
             active_subagent_hooks: app.active_subagent_hooks.iter().cloned().collect(),
             open_subagent_panes: app.open_subagent_panes.iter().cloned().collect(),
+            background_tasks: app.background_tasks.clone(),
             active_bg_hooks: app.active_bg_hooks.iter().cloned().collect(),
             global_collapsed: app.global_collapsed,
             expanded_tools: app.expanded_tools.iter().cloned().collect(),
@@ -313,6 +316,7 @@ impl HotReloadSnapshot {
         app.subagents = self.subagents.clone();
         app.active_subagent_hooks = self.active_subagent_hooks.iter().cloned().collect();
         app.open_subagent_panes = self.open_subagent_panes.iter().cloned().collect();
+        app.background_tasks = self.background_tasks.clone();
         app.active_bg_hooks = self.active_bg_hooks.iter().cloned().collect();
         app.global_collapsed = self.global_collapsed;
         app.expanded_tools = self.expanded_tools.iter().cloned().collect();
@@ -741,6 +745,19 @@ mod tests {
         app.turns.push(TurnState::new("t1".into(), "hello".into()));
         app.active_subagent_hooks.insert("sa-live".into());
         app.open_subagent_panes.insert("sa-live".into());
+        app.background_tasks.push(BackgroundTaskItem {
+            task_id: "bg-live".into(),
+            kind: "command".into(),
+            item_id: None,
+            native_item_id: None,
+            command: Some("sleep 10".into()),
+            description: None,
+            label: "sleep 10".into(),
+            awaited: false,
+            needs_user_action: false,
+            started_at_ms: 1,
+            log_path: None,
+        });
         app.active_bg_hooks.insert("bg-live".into());
 
         let snap = HotReloadSnapshot::capture(
@@ -779,6 +796,8 @@ mod tests {
         assert_eq!(restored.prompt_history, vec!["earlier prompt"]);
         assert!(restored.active_subagent_hooks.contains("sa-live"));
         assert!(restored.open_subagent_panes.contains("sa-live"));
+        assert_eq!(restored.background_tasks.len(), 1);
+        assert_eq!(restored.background_tasks[0].task_id, "bg-live");
         assert!(restored.active_bg_hooks.contains("bg-live"));
 
         // A build that cannot read the state still knows which session was open.

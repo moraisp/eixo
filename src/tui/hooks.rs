@@ -612,6 +612,22 @@ pub(super) fn sync_subagent_hook_lifecycle(
     }
 }
 
+fn stub_bg_task(task_id: String) -> BackgroundTaskItem {
+    BackgroundTaskItem {
+        task_id,
+        kind: "command".into(),
+        item_id: None,
+        native_item_id: None,
+        command: None,
+        description: None,
+        label: String::new(),
+        awaited: false,
+        needs_user_action: false,
+        started_at_ms: 0,
+        log_path: None,
+    }
+}
+
 pub(super) fn cleanup_active_hooks(app: &mut AppState, tx: &mpsc::UnboundedSender<InternalMsg>) {
     let sa_hook_set = !app.settings.subagent_hook.trim().is_empty();
     let sa_ids: Vec<String> = app.active_subagent_hooks.drain().collect();
@@ -644,14 +660,13 @@ pub(super) fn cleanup_active_hooks(app: &mut AppState, tx: &mpsc::UnboundedSende
     let bg_ids: Vec<String> = app.active_bg_hooks.drain().collect();
     if bg_hook_set {
         for tid in bg_ids {
-            if let Some(task) = app
+            let task = app
                 .background_tasks
                 .iter()
                 .find(|t| t.task_id == tid)
                 .cloned()
-            {
-                spawn_bg_task_hook(app, &task, "ended", tx, false);
-            }
+                .unwrap_or_else(|| stub_bg_task(tid));
+            spawn_bg_task_hook(app, &task, "ended", tx, false);
         }
     }
 }
@@ -672,11 +687,21 @@ pub(super) fn sync_background_tasks(
         .iter()
         .map(|t| t.task_id.clone())
         .collect();
-    let ended: Vec<BackgroundTaskItem> = prev_tasks
+    let mut ended: Vec<BackgroundTaskItem> = prev_tasks
         .iter()
         .filter(|t| !next_ids.contains(&t.task_id) && app.active_bg_hooks.remove(&t.task_id))
         .cloned()
         .collect();
+    let orphaned: Vec<String> = app
+        .active_bg_hooks
+        .iter()
+        .filter(|id| !next_ids.contains(*id))
+        .cloned()
+        .collect();
+    for tid in orphaned {
+        app.active_bg_hooks.remove(&tid);
+        ended.push(stub_bg_task(tid));
+    }
     if hook_set {
         for task in ended {
             spawn_bg_task_hook(app, &task, "ended", tx, false);

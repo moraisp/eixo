@@ -2269,6 +2269,44 @@ async fn bg_task_hook_runner_preserves_strict_fifo_order_under_rapid_start_end_b
     );
 }
 
+#[tokio::test]
+async fn bg_task_hooks_fire_ended_for_orphaned_active_ids_without_task_entries() {
+    let mut app = AppState::new("/repo".into(), "antigravity".into(), "antigravity".into());
+    app.session_id = "s-bg-orphan".into();
+    let tmp = std::env::temp_dir().join(format!(
+        "eixo-bg-orphan-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    app.settings.background_task_hook = format!(
+        "printf '%s:%s\\n' \"$EIXO_BG_TASK_ID\" {{action}} >> {}",
+        tmp.display()
+    );
+    app.settings.background_task_hook_auto = true;
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let client = BridgeClient::new(PathBuf::from("/tmp/nonexistent-eixo-test.sock"));
+
+    // Orphaned ID left in active_bg_hooks when background_tasks is empty (e.g. older hot-reload).
+    app.active_bg_hooks.insert("call_orphan_sync".into());
+    sync_background_tasks(&mut app, vec![], &client, &tx);
+    assert!(app.active_bg_hooks.is_empty());
+
+    // Orphaned ID left in active_bg_hooks during cleanup_active_hooks.
+    app.active_bg_hooks.insert("call_orphan_cleanup".into());
+    cleanup_active_hooks(&mut app, &tx);
+    assert!(app.active_bg_hooks.is_empty());
+
+    assert!(app.hook_runner.flush(Duration::from_secs(5)));
+    let logged = std::fs::read_to_string(&tmp).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp);
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["call_orphan_sync:ended", "call_orphan_cleanup:ended"]
+    );
+}
+
 #[test]
 fn settings_overlay_renders_hook_text_editor_wide_and_narrow() {
     use ratatui::backend::TestBackend;

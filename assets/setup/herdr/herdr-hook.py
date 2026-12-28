@@ -302,16 +302,22 @@ def spawn_child(parent_tid: str, name: str, cwd: str, argv: list[str], notify: b
     return address.strip()
 
 
-def end_child(tid: str, ls_before: dict[str, Any] | None) -> None:
-    """Kills a terminal, and closes its pane if that stays."""
+def end_child(tid: str, ls_before: dict[str, Any] | None) -> bool:
+    """Kills a terminal, and closes its pane if that stays. Returns True once gone."""
     old_pane = find_terminal_location(ls_before, tid)[2]
     log_debug(f"ended killing tid={tid} old_pane={old_pane}")
     if is_live_hc(tid):
         kill_hc(tid)
     gone, lingering_pane = wait_for_terminal_gone(tid, timeout=1.0)
+    if not gone and is_live_hc(tid):
+        log_debug(f"ended retrying kill for live tid={tid}")
+        kill_hc(tid)
+        gone, lingering_pane = wait_for_terminal_gone(tid, timeout=1.0)
     pane = lingering_pane or old_pane
     if not gone and pane:
         retry_herdr_do(["pane.close", "--pane", pane], retries=3, delay=0.05)
+        gone = not is_live_hc(tid)
+    return gone
 
 
 def herdr_app_ls() -> dict[str, Any] | None:
@@ -743,7 +749,7 @@ def handle_subagent(action: str) -> int:
             return tid
 
         if action == "ended":
-            state.pop(key, None)
+            prev_entry = state.pop(key, None)
             record_ended_seq(state, key, seq)
             ls_before = herdr_app_ls()
             prune_dead_state_entries(state, ls_before)
@@ -751,7 +757,8 @@ def handle_subagent(action: str) -> int:
                 _, parent_tab, parent_pane = find_terminal_location(ls_before, parent_tid)
                 status = herdr_app_status()
                 active_tab = status.get("tab") if status else None
-                end_child(existing_tid, ls_before)
+                if not end_child(existing_tid, ls_before) and isinstance(prev_entry, dict):
+                    state[key] = prev_entry
                 if parent_pane and parent_tab and active_tab == parent_tab:
                     retry_herdr_do(["pane.focus", "--pane", parent_pane], retries=3, delay=0.05)
             print("closed")
@@ -871,12 +878,12 @@ def handle_bg(action: str) -> int:
             return tid
 
         if action == "ended":
-            state.pop(key, None)
+            prev_entry = state.pop(key, None)
             record_ended_seq(state, key, seq)
             ls_before = herdr_app_ls()
             prune_dead_state_entries(state, ls_before)
-            if existing_tid:
-                end_child(existing_tid, ls_before)
+            if existing_tid and not end_child(existing_tid, ls_before) and isinstance(prev_entry, dict):
+                state[key] = prev_entry
             return 0
 
         if action == "started":

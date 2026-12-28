@@ -495,6 +495,31 @@ pub(super) fn apply_session_info(
     app.capabilities = info.capabilities;
     app.pending_background_tasks = info.pending_background_tasks;
     if reset_transient {
+        let hook_set = !app.settings.background_task_hook.trim().is_empty();
+        let bg_ids: Vec<String> = app.active_bg_hooks.drain().collect();
+        if hook_set {
+            for tid in bg_ids {
+                let task = app
+                    .background_tasks
+                    .iter()
+                    .find(|t| t.task_id == tid)
+                    .cloned()
+                    .unwrap_or_else(|| BackgroundTaskItem {
+                        task_id: tid,
+                        kind: "command".into(),
+                        item_id: None,
+                        native_item_id: None,
+                        command: None,
+                        description: None,
+                        label: String::new(),
+                        awaited: false,
+                        needs_user_action: false,
+                        started_at_ms: 0,
+                        log_path: None,
+                    });
+                spawn_bg_task_hook(app, &task, "ended", tx, false);
+            }
+        }
         app.background_tasks = info.background_tasks;
     } else {
         sync_background_tasks(app, info.background_tasks, client, tx);
