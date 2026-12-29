@@ -961,8 +961,10 @@ impl Ui {
             InternalMsg::TaskHookFailed {
                 id,
                 is_subagent,
+                remove_active_hook,
                 error,
             } => {
+                clear_failed_task_hook(&id, is_subagent, remove_active_hook, app);
                 if matches!(app.overlay, Overlay::None) {
                     open_without_task_hook(&id, is_subagent, app, client, tx);
                 }

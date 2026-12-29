@@ -341,6 +341,9 @@ fn the_session_can_be_drawn_in_any_size() {
     app.scroll_offset = 20;
     app.composer_cursor = 3;
     draw_in_all_sizes("all unfolded", &mut app, 37);
+    app.toggle_bg_panel();
+    draw_in_all_sizes("agents collapsed", &mut app, 37);
+    app.bg_panel_expanded = true;
     app.open_subagent_id = None;
     app.open_bg_task_id = Some("bg".into());
     app.settings.compact_thoughts = true;

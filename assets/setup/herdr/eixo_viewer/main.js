@@ -719,17 +719,30 @@ export default class EixoViewer extends View {
     this.loadAsset(cx);
   }
 
+  parseFetchResult(res, fallbackErr) {
+    const raw = (res?.stdout || "").trim();
+    if (raw) {
+      try {
+        return JSON.parse(raw);
+      } catch {}
+    }
+    const err = (res?.stderr || "").trim() || raw || fallbackErr;
+    return { ok: false, error: err };
+  }
+
   download(cx) {
     const src = this.asset?.orig_abs || this.asset?.abs;
     if (!src) return;
     this.statusMsg = "Saving…";
-    cx.notify();
+    this.notifyView(cx);
     cx.spawn(async (cx) => {
       try {
-        const args = [FETCHER, "download", "--src", src];
-        if (this.asset?.name) args.push("--name", this.asset.name);
+        const args = [FETCHER, "download", `--src=${src}`];
+        if (this.asset?.name) args.push(`--name=${this.asset.name}`);
+        if (this.path) args.push(`--path=${this.path}`);
+        if (this.machine) args.push(`--machine=${this.machine}`);
         const res = await exec("python3", args, { timeout: 20000 });
-        const data = JSON.parse((res.stdout || "{}").trim());
+        const data = this.parseFetchResult(res, "Download failed");
         if (data.ok) {
           this.statusMsg = `Saved ~/Downloads/${data.name}`;
           notify({ title: "Downloaded", body: data.dest, level: "success", timeout: 3500 });
@@ -739,7 +752,7 @@ export default class EixoViewer extends View {
       } catch (err) {
         this.statusMsg = String(err?.message || err);
       }
-      cx.notify();
+      this.notifyView(cx);
     });
   }
 
@@ -747,16 +760,19 @@ export default class EixoViewer extends View {
     const src = this.asset?.orig_abs || this.asset?.abs;
     if (!src) return;
     this.statusMsg = "Opening…";
-    cx.notify();
+    this.notifyView(cx);
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("python3", [FETCHER, "open-native", "--src", src], { timeout: 10000 });
-        const data = JSON.parse((res.stdout || "{}").trim());
+        const args = [FETCHER, "open-native", `--src=${src}`];
+        if (this.path) args.push(`--path=${this.path}`);
+        if (this.machine) args.push(`--machine=${this.machine}`);
+        const res = await exec("python3", args, { timeout: 10000 });
+        const data = this.parseFetchResult(res, "Open failed");
         this.statusMsg = data.ok ? "Opened in native app" : (data.error || "Open failed");
       } catch (err) {
         this.statusMsg = String(err?.message || err);
       }
-      cx.notify();
+      this.notifyView(cx);
     });
   }
 
@@ -817,11 +833,12 @@ export default class EixoViewer extends View {
       this.toggleSoftWrap(cx);
       return;
     }
-    if (k === "d" && !this.showsEditor()) {
+    const plainKey = !e.modifiers?.control && !e.modifiers?.platform && !e.modifiers?.alt;
+    if (k === "d" && plainKey) {
       this.download(cx);
       return;
     }
-    if (k === "o" && !this.showsEditor()) {
+    if (k === "o" && plainKey) {
       this.openNative(cx);
       return;
     }

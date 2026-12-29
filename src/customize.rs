@@ -18,7 +18,7 @@ use crate::state::app::{AppState, SessionState};
 use crate::state::bar::{parse_text, BarEntry, Part, FILL, NEWLINE};
 use crate::state::files::{read_if_exists, write_atomic};
 use crate::state::plugins::{ItemClick, Piece, PluginCommand, PluginItem};
-use crate::state::settings::Settings;
+use crate::state::settings::{deprecated_setting_notice, Settings};
 use crate::state::watch::plugins_dir;
 use crate::tui::{plugins_log_path, world_of};
 use crate::ui::bar::{bar_layout, bar_problems, composer_corner, is_target, BAR_ITEMS};
@@ -225,7 +225,15 @@ fn inspect(settings_file: &Path, sources: Vec<Source>) -> Report {
     let used = serde_json::to_value(&settings).unwrap_or_default();
     for (name, value) in file.as_object().into_iter().flatten() {
         let problem = match used.get(name) {
-            None => format!("settings.json: there is no setting {name}"),
+            None => {
+                if let Some(notice) = deprecated_setting_notice(name) {
+                    report
+                        .notes
+                        .push(format!("settings.json: {name}: {notice}"));
+                    continue;
+                }
+                format!("settings.json: there is no setting {name}")
+            }
             // A number out of its range, or a word that is none of those there are.
             Some(used) if used != value && (value.is_number() || value.is_string()) => {
                 format!("settings.json: {name}: {value} counts as {used}")
@@ -1088,6 +1096,46 @@ mod tests {
         let report = inspect(&plugins_dir().join(".."), vec![usage()]);
         assert!(report.problems[0].contains("None of it is used"));
         assert_eq!(report.notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn legacy_max_visible_bg_tasks_reports_note_without_failing_validation() {
+        let dir = default_config_dir().join("customize-legacy-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let original = r#"{"max_visible_bg_tasks": 4, "bg_terminal_max_lines": 16}"#;
+        std::fs::write(&file, original).unwrap();
+
+        let report = inspect(&file, vec![usage()]);
+        assert_eq!(report.problems, Vec::<String>::new(), "{}", report.text());
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("max_visible_bg_tasks") && n.contains("delete")),
+            "expected actionable deprecation note, got {:?}",
+            report.notes
+        );
+        assert!(report.text().starts_with("No problems.\n"));
+        // Validation must never rewrite the user's settings.json.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // Unknown typos alongside the legacy key are still rejected.
+        let with_typo = r#"{"max_visible_bg_tasks": 4, "max_visible_bg_taskz": 2}"#;
+        std::fs::write(&file, with_typo).unwrap();
+        let typo_report = inspect(&file, vec![usage()]);
+        assert_eq!(
+            typo_report.problems,
+            vec!["settings.json: there is no setting max_visible_bg_taskz"]
+        );
+        assert!(typo_report
+            .notes
+            .iter()
+            .any(|n| n.contains("max_visible_bg_tasks")));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), with_typo);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

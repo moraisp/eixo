@@ -537,6 +537,8 @@ pub(super) fn apply_session_info(
         app.pending_requests.clear();
         app.todos.clear();
         app.todos_expanded = None;
+        app.bg_panel_expanded = true;
+        app.bg_list_scroll = 0;
         app.bg_task_outputs.clear();
         app.close_bg_terminal();
         app.status_bar_expanded = false;

@@ -65,12 +65,20 @@ pub fn describe_call(name: &str, args: &Value) -> String {
             format!("{verb} {} · {}", text("to"), words.join(" "))
         }
         "peers" => match PeersCall::parse(args) {
+            Ok(PeersCall::Look) => "Looked at the other executors".into(),
             Ok(PeersCall::Tell { to, text }) => {
                 let words: Vec<&str> = text.split_whitespace().take(16).collect();
                 format!("Told {to} · {}", words.join(" "))
             }
             Ok(PeersCall::Wait { to }) => format!("Waited for {to}"),
-            _ => "Looked at the other executors".into(),
+            Err(_) => {
+                let action = text("action");
+                if action.is_empty() {
+                    "Peers".into()
+                } else {
+                    format!("Peers {action}")
+                }
+            }
         },
         _ => format!("Team {} {}", text("action"), text("id"))
             .trim()
@@ -96,14 +104,14 @@ fn tool(name: &str, description: &str, input_schema: Value) -> ClientTool {
 pub fn peer_tools() -> Vec<ClientTool> {
     vec![tool(
         "peers",
-        "The other executors in this project. look: what each does, edited and ran. tell: write to one, which wakes it if it is done. wait: until one is done or you get a message.",
+        "The other executors in this project. look: what each does, edited and ran (do not poll with look; use wait instead). tell: write to one only if it needs to act or know—no FYIs to an idle one, since tell wakes it. wait: until one is done or you get a message.",
         json!({
             "type": "object",
             "required": ["action"],
             "properties": {
                 "action": { "enum": ["look", "tell", "wait"] },
-                "to": { "type": "string" },
-                "text": { "type": "string" }
+                "to": { "type": "string", "description": "Executor id (for tell, wait)" },
+                "text": { "type": "string", "description": "Message (for tell)" }
             }
         }),
     )]
@@ -119,12 +127,18 @@ pub enum PeersCall {
 
 impl PeersCall {
     pub fn parse(args: &Value) -> Result<Self, String> {
-        let to = || some_text(args, "to").ok_or("`to` says which executor.");
+        let to = || {
+            some_text(args, "to")
+                .or_else(|| some_text(args, "id"))
+                .ok_or("`to` says which executor.")
+        };
         match text_of(args, "action").as_str() {
             "look" | "" => Ok(Self::Look),
             "tell" | "ask" => Ok(Self::Tell {
                 to: to()?,
-                text: some_text(args, "text").ok_or("`text` is missing.")?,
+                text: some_text(args, "text")
+                    .or_else(|| some_text(args, "message"))
+                    .ok_or("`text` is missing.")?,
             }),
             "wait" => Ok(Self::Wait { to: to()? }),
             other => Err(format!("`action` is look, tell or wait, not `{other}`.")),
@@ -499,6 +513,17 @@ mod tests {
             Ok(PeersCall::Wait {
                 to: "exec-2".into()
             })
+        );
+        assert_eq!(
+            parse(json!({ "action": "tell", "id": "exec-2", "message": "hi" })),
+            Ok(PeersCall::Tell {
+                to: "exec-2".into(),
+                text: "hi".into()
+            })
+        );
+        assert_eq!(
+            describe_call("peers", &json!({ "action": "wait" })),
+            "Peers wait"
         );
         assert!(parse(json!({ "action": "tell", "to": "exec-2" })).is_err());
         assert!(parse(json!({ "action": "wait" })).is_err());

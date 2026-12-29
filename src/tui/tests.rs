@@ -2064,7 +2064,7 @@ async fn subagent_hook_lifecycle_fires_ended_even_when_activity_arrives_first() 
     );
     assert!(app.active_subagent_hooks.contains("sa-race-1"));
 
-    // 2. Native bar click expands built-in viewer even when hook is configured.
+    // 2. Inline fallback viewer does not interfere with hook lifecycle.
     open_subagent_action("sa-race-1", &mut app, &tx, false);
     assert_eq!(app.open_subagent_id.as_deref(), Some("sa-race-1"));
 
@@ -2755,7 +2755,7 @@ fn turn_recovery_events_and_settings_wire_cleanly() {
     // Settings CLI updates recovery toggles and clamps retries.
     handle_settings_command("auto_resume_on_error false", &mut app, &client);
     assert!(!app.settings.auto_resume_on_error);
-    handle_settings_command("auto_resume_max_retries 99", &mut app, &client);
+    handle_settings_command("auto_resume_max_retries 999", &mut app, &client);
     assert_eq!(
         app.settings.auto_resume_max_retries,
         crate::state::settings::MAX_AUTO_RESUME_MAX_RETRIES

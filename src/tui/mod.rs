@@ -19,12 +19,12 @@ use crate::state::permission::PermissionMode;
 use crate::state::plugins::{CardInput, PluginBoard};
 use crate::state::settings::{
     clamp_bg_terminal_max_lines, clamp_collapse_paste_lines, clamp_collapsed_prompt_lines,
-    clamp_double_esc_force_ms, clamp_max_cached_images, clamp_max_visible_bg_tasks,
-    clamp_media_max_edge_px, clamp_media_max_png_kb, clamp_media_min_visible_rows,
-    clamp_media_resync_delay_ms, clamp_mouse_scroll_lines, clamp_quick_return_secs,
-    clamp_resume_window_turns, clamp_toast_duration_secs, clamp_video_max_frame_kb,
-    clamp_video_preview_fps, clamp_visible_work_items, HarnessDefaultModel, Settings, TeamExecutor,
-    PERMISSION_KNOBS, SESSION_KNOBS, TEAM_KNOBS,
+    clamp_double_esc_force_ms, clamp_max_cached_images, clamp_media_max_edge_px,
+    clamp_media_max_png_kb, clamp_media_min_visible_rows, clamp_media_resync_delay_ms,
+    clamp_mouse_scroll_lines, clamp_quick_return_secs, clamp_resume_window_turns,
+    clamp_toast_duration_secs, clamp_video_max_frame_kb, clamp_video_preview_fps,
+    clamp_visible_work_items, HarnessDefaultModel, Settings, TeamExecutor, PERMISSION_KNOBS,
+    SESSION_KNOBS, TEAM_KNOBS,
 };
 use crate::team::tools::TEAM_ACTION;
 use crate::ui::attachments::{
@@ -301,6 +301,7 @@ pub(crate) enum InternalMsg {
     TaskHookFailed {
         id: String,
         is_subagent: bool,
+        remove_active_hook: bool,
         error: String,
     },
     /// Whether a subagent's external hook currently shows a side pane (`open` / `closed`).

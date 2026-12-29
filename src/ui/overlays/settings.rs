@@ -26,7 +26,6 @@ pub enum SettingId {
     BackgroundTaskHook,
     BackgroundTaskHookAuto,
     BgTerminalMaxLines,
-    MaxVisibleBgTasks,
     SubagentHook,
     SubagentHookAuto,
     OpenTextInModal,
@@ -289,13 +288,6 @@ pub const SETTINGS_ITEMS: &[SettingSpec] = &[
         description: "Maximum output rows shown inside the built-in bottom background terminal drawer (4–30).",
     },
     SettingSpec {
-        id: SettingId::MaxVisibleBgTasks,
-        key: "max_visible_bg_tasks",
-        label: "Visible bg task rows",
-        kind: SettingKind::Number,
-        description: "Maximum background task & subagent rows stacked above the status bar before summarizing overflow (1–12).",
-    },
-    SettingSpec {
         id: SettingId::SubagentHook,
         key: "subagent_hook",
         label: "Subagent viewer hook",
@@ -377,7 +369,7 @@ pub const SETTINGS_ITEMS: &[SettingSpec] = &[
         key: "auto_resume_max_retries",
         label: "Auto-resume max retries",
         kind: SettingKind::Number,
-        description: "Maximum consecutive automatic retry attempts per turn on transient network/provider errors (0–10; 0 disables transient retries).",
+        description: "Maximum consecutive automatic retry attempts per turn on transient network/provider errors (0–120; 2s..60s backoff, 0 disables transient retries).",
     },
     SettingSpec {
         id: SettingId::AutoResumeOnUsageLimit,
@@ -605,10 +597,6 @@ pub fn setting_value_display(app: &AppState, id: SettingId) -> (String, bool) {
             let n = clamp_bg_terminal_max_lines(app.settings.bg_terminal_max_lines);
             (format!("{n} lines"), true)
         }
-        SettingId::MaxVisibleBgTasks => {
-            let n = clamp_max_visible_bg_tasks(app.settings.max_visible_bg_tasks);
-            (format!("{n} rows"), true)
-        }
         SettingId::SubagentHook => {
             let hook = app.settings.subagent_hook.trim();
             if hook.is_empty() {
@@ -684,7 +672,21 @@ pub fn setting_value_display(app: &AppState, id: SettingId) -> (String, bool) {
             if n == 0 {
                 ("Off".into(), false)
             } else {
-                (format!("{n}"), true)
+                let total_secs: u64 = (0..n).map(|i| (2u64 << i.min(8)).min(60)).sum();
+                let dur = if total_secs >= 3600 {
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    if m > 0 {
+                        format!("{h}h {m}m")
+                    } else {
+                        format!("{h}h")
+                    }
+                } else if total_secs >= 60 {
+                    format!("{}m", total_secs / 60)
+                } else {
+                    format!("{total_secs}s")
+                };
+                (format!("{n} (~{dur})"), true)
             }
         }
         SettingId::AutoResumeOnUsageLimit => {

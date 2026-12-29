@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::app::{
     ActivityState, AppState, BackgroundTaskItem, SubagentEntry, SubagentState,
 };
-use crate::state::settings::{clamp_bg_terminal_max_lines, clamp_max_visible_bg_tasks};
+use crate::state::settings::clamp_bg_terminal_max_lines;
 use crate::team::report::bare_command;
 use crate::ui::composer::{activity_color, push_drawer_wrapped_spans};
 use crate::ui::markdown::render_markdown_with_theme;
@@ -73,11 +73,64 @@ fn collect_bg_bar_entries(app: &AppState) -> Vec<BgBarEntry> {
         });
     }
 
-    // There is not room for all of them. Executors that have nothing to do come last.
+    // Active agents come before idle executors.
     entries.sort_by_key(
         |entry| matches!(entry, BgBarEntry::Subagent { sa, .. } if sa.worker && !sa.is_active()),
     );
     entries
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BgStatusCounts {
+    running: usize,
+    blocked: usize,
+    waiting: usize,
+    pending: usize,
+    idle: usize,
+    failed: usize,
+    done: usize,
+}
+
+impl BgStatusCounts {
+    fn of(entries: &[BgBarEntry]) -> Self {
+        let mut counts = Self::default();
+        for entry in entries {
+            match entry {
+                BgBarEntry::Subagent { sa, ended } => match ended.as_deref() {
+                    Some("failed" | "cancelled" | "interrupted") => counts.failed += 1,
+                    Some(_) => counts.done += 1,
+                    None => {
+                        let is_blocked = sa.status == "blocked"
+                            || (sa.status == "waiting"
+                                && sa
+                                    .activity
+                                    .as_deref()
+                                    .is_some_and(|a| a.to_ascii_lowercase().contains("blocked")));
+                        if is_blocked {
+                            counts.blocked += 1;
+                        } else if sa.worker && sa.status == "failed" {
+                            counts.failed += 1;
+                        } else if sa.status == "waiting" {
+                            counts.waiting += 1;
+                        } else if sa.worker && sa.status == "idle" {
+                            counts.idle += 1;
+                        } else if sa.worker && sa.status == "pending" {
+                            counts.pending += 1;
+                        } else {
+                            counts.running += 1;
+                        }
+                    }
+                },
+                BgBarEntry::Task { task, ended } => match ended.as_deref() {
+                    Some("terminated") => counts.failed += 1,
+                    Some(_) => counts.done += 1,
+                    None if task.needs_user_action => counts.blocked += 1,
+                    None => counts.running += 1,
+                },
+            }
+        }
+        counts
+    }
 }
 
 fn is_redundant_subagent_ack(text: &str, has_report: bool) -> bool {
@@ -642,9 +695,9 @@ pub fn bg_tasks_bar_height(app: &AppState, width: u16, total_height: u16) -> u16
     if entries.is_empty() {
         return 0;
     }
-    let cfg_cap = clamp_max_visible_bg_tasks(app.settings.max_visible_bg_tasks);
-    let vp_cap = ((total_height as usize) / 5).clamp(1, 12);
-    let header_rows = entries.len().min(cfg_cap).min(vp_cap);
+    if !app.bg_panel_expanded {
+        return 1;
+    }
 
     let body_rows = if total_height >= 12 {
         let max_body = clamp_bg_terminal_max_lines(app.settings.bg_terminal_max_lines);
@@ -661,8 +714,11 @@ pub fn bg_tasks_bar_height(app: &AppState, width: u16, total_height: u16) -> u16
     } else {
         0
     };
-    let max_total = (total_height as usize).saturating_sub(9).max(1);
-    (header_rows + body_rows).min(max_total) as u16
+    let max_total = (total_height as usize)
+        .saturating_sub(9)
+        .min((total_height as usize) / 2)
+        .max(1);
+    (1 + entries.len() + body_rows).min(max_total) as u16
 }
 
 fn read_bg_log_tail(path: &str, max_bytes: usize) -> Option<String> {
@@ -809,6 +865,177 @@ fn bg_task_elapsed_label(started_at_ms: u64) -> Option<String> {
     Some(AppState::format_elapsed_clock(dur))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_bg_panel_header(
+    frame: &mut Frame,
+    header_rect: Rect,
+    app: &AppState,
+    title: &str,
+    total: usize,
+    counts: BgStatusCounts,
+    has_agents: bool,
+    expanded: bool,
+    scroll_range: Option<(usize, usize)>,
+) -> HitRegion {
+    let t = &app.theme;
+    let total_w = header_rect.width as usize;
+    let running_color = if has_agents { t.magenta } else { t.cyan };
+    let header_accent = if counts.blocked > 0 {
+        t.yellow
+    } else if counts.running > 0 {
+        running_color
+    } else if counts.failed > 0 {
+        t.red
+    } else if counts.waiting > 0 || counts.idle > 0 || counts.done > 0 {
+        t.green
+    } else {
+        t.muted
+    };
+
+    let chev = if expanded { "▾" } else { "▸" };
+    let right_hint = if total_w >= 48 {
+        if expanded {
+            " click to collapse "
+        } else {
+            " click to expand "
+        }
+    } else if total_w >= 16 {
+        if expanded {
+            " [−] "
+        } else {
+            " [+] "
+        }
+    } else {
+        ""
+    };
+    let scroll_badge = scroll_range.and_then(|(start_1, end_1)| {
+        (total_w >= 40).then(|| format!(" [{start_1}–{end_1}/{total}]"))
+    });
+
+    let mut hspans = vec![
+        Span::styled(
+            "▎ ",
+            Style::default()
+                .fg(header_accent)
+                .bg(t.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{chev} "),
+            Style::default().fg(header_accent).bg(t.surface),
+        ),
+        Span::styled(
+            title.to_string(),
+            Style::default()
+                .fg(t.fg_bright)
+                .bg(t.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {total}"),
+            Style::default().fg(t.muted).bg(t.surface),
+        ),
+    ];
+
+    let mut used_w: usize = hspans.iter().map(|s| s.content.as_ref().width()).sum();
+    let scroll_w = scroll_badge.as_deref().map_or(0, UnicodeWidthStr::width);
+    let right_w = scroll_w + right_hint.width();
+
+    let spinner = app.spinner_glyph();
+    let mut segments: Vec<(String, Style)> = Vec::new();
+    if counts.running > 0 {
+        segments.push((
+            format!("{spinner} {} running", counts.running),
+            Style::default().fg(running_color).bg(t.surface),
+        ));
+    }
+    if counts.blocked > 0 {
+        segments.push((
+            format!("{} blocked", counts.blocked),
+            Style::default()
+                .fg(t.yellow)
+                .bg(t.surface)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if counts.waiting > 0 {
+        segments.push((
+            format!("{} waiting", counts.waiting),
+            Style::default().fg(t.green).bg(t.surface),
+        ));
+    }
+    if counts.pending > 0 {
+        segments.push((
+            format!("{} pending", counts.pending),
+            Style::default().fg(t.muted).bg(t.surface),
+        ));
+    }
+    if counts.idle > 0 {
+        segments.push((
+            format!("{} idle", counts.idle),
+            Style::default().fg(t.green).bg(t.surface),
+        ));
+    }
+    if counts.failed > 0 {
+        segments.push((
+            format!("{} failed", counts.failed),
+            Style::default().fg(t.red).bg(t.surface),
+        ));
+    }
+    if counts.done > 0 {
+        segments.push((
+            format!("{} done", counts.done),
+            Style::default().fg(t.green).bg(t.surface),
+        ));
+    }
+
+    for (label, style) in segments {
+        let seg_w = 3 + label.width();
+        if used_w + seg_w + right_w <= total_w {
+            hspans.push(Span::styled(
+                " · ",
+                Style::default().fg(t.muted).bg(t.surface),
+            ));
+            hspans.push(Span::styled(label, style));
+            used_w += seg_w;
+        }
+    }
+
+    let gap = total_w.saturating_sub(used_w + right_w);
+    if gap > 0 {
+        hspans.push(Span::styled(
+            " ".repeat(gap),
+            Style::default().bg(t.surface),
+        ));
+        used_w += gap;
+    }
+    if let Some(badge) = scroll_badge {
+        if used_w + badge.width() + right_hint.width() <= total_w {
+            used_w += badge.width();
+            hspans.push(Span::styled(
+                badge,
+                Style::default().fg(t.muted).bg(t.surface),
+            ));
+        }
+    }
+    if !right_hint.is_empty() && used_w + right_hint.width() <= total_w {
+        hspans.push(Span::styled(
+            right_hint,
+            Style::default().fg(t.muted).bg(t.surface),
+        ));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(hspans)).style(Style::default().bg(t.surface)),
+        header_rect,
+    );
+
+    HitRegion {
+        area: header_rect,
+        hit: UiHit::ToggleBgPanel,
+    }
+}
+
 pub fn render_bg_task_rows(
     frame: &mut Frame,
     area: Rect,
@@ -819,6 +1046,8 @@ pub fn render_bg_task_rows(
     if area.height == 0 || area.width == 0 {
         app.bg_terminal_total_lines = 0;
         app.bg_terminal_viewport_height = 0;
+        app.bg_list_total = 0;
+        app.bg_list_viewport = 0;
         return (hits, bg_terminal_rect);
     }
 
@@ -826,23 +1055,62 @@ pub fn render_bg_task_rows(
     if all_entries.is_empty() {
         app.bg_terminal_total_lines = 0;
         app.bg_terminal_viewport_height = 0;
+        app.bg_list_total = 0;
+        app.bg_list_viewport = 0;
         return (hits, bg_terminal_rect);
     }
 
-    let cfg_cap = clamp_max_visible_bg_tasks(app.settings.max_visible_bg_tasks);
-    let visible_headers = all_entries.len().min(cfg_cap).min(area.height as usize);
-    let overflow = all_entries.len().saturating_sub(visible_headers);
-    let body_budget = (area.height as usize).saturating_sub(visible_headers);
+    let total_entries = all_entries.len();
+    let counts = BgStatusCounts::of(&all_entries);
+    let has_agents = all_entries.iter().any(|e| match e {
+        BgBarEntry::Subagent { .. } => true,
+        BgBarEntry::Task { task, .. } => task.kind == "subagent",
+    });
+    let has_other_bg = all_entries.iter().any(|e| match e {
+        BgBarEntry::Subagent { .. } => false,
+        BgBarEntry::Task { task, .. } => task.kind != "subagent",
+    });
+    let panel_title = match (has_agents, has_other_bg) {
+        (true, false) => "Agents",
+        (false, true) => "Background",
+        (true, true) => "Agents & bg",
+        (false, false) => "Agents",
+    };
+
+    let expanded = app.bg_panel_expanded && area.height > 1;
+    let header_rect = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    if !expanded {
+        app.bg_terminal_total_lines = 0;
+        app.bg_terminal_viewport_height = 0;
+        app.bg_list_total = total_entries.min(u16::MAX as usize) as u16;
+        app.bg_list_viewport = 0;
+        hits.push(render_bg_panel_header(
+            frame,
+            header_rect,
+            app,
+            panel_title,
+            total_entries,
+            counts,
+            has_agents,
+            false,
+            None,
+        ));
+        return (hits, bg_terminal_rect);
+    }
 
     // Precompute expanded viewer lines & scroll state for whichever subagent or background task is open.
     enum OpenKey {
         Subagent(String),
         Task(String),
     }
-    let mut expanded_state: Option<(OpenKey, Vec<Line<'static>>, u16, u16, Option<String>, bool)> =
-        None;
-    if body_budget > 0 {
-        let open_build = if let Some(sa) = app.active_open_subagent().cloned() {
+    let list_and_body_h = (area.height as usize).saturating_sub(1);
+    let open_build = if list_and_body_h >= 3 {
+        if let Some(sa) = app.active_open_subagent().cloned() {
             let lines = build_subagent_viewer_lines(app, &sa, area.width);
             Some((OpenKey::Subagent(sa.id), lines))
         } else if let Some((task, ended)) = app.active_open_bg_task() {
@@ -852,7 +1120,57 @@ pub fn render_bg_task_rows(
             Some((OpenKey::Task(task_c.task_id), lines))
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
+
+    let (visible_headers, body_budget) = if let Some((_, ref lines)) = open_build {
+        let max_body = clamp_bg_terminal_max_lines(app.settings.bg_terminal_max_lines);
+        let target_body = lines
+            .len()
+            .max(2)
+            .min(max_body)
+            .min(list_and_body_h.saturating_sub(1));
+        if total_entries + target_body <= list_and_body_h {
+            (total_entries, target_body)
+        } else {
+            let body = target_body.min((list_and_body_h / 2).max(2));
+            let list = list_and_body_h
+                .saturating_sub(body)
+                .min(total_entries)
+                .max(1);
+            (list, list_and_body_h.saturating_sub(list))
+        }
+    } else {
+        (total_entries.min(list_and_body_h), 0)
+    };
+
+    let max_list_scroll = total_entries.saturating_sub(visible_headers);
+    let mut list_start = (app.bg_list_scroll as usize).min(max_list_scroll);
+    if let Some((ref key, _)) = open_build {
+        if let Some(open_idx) = all_entries.iter().position(|e| match (key, e) {
+            (OpenKey::Subagent(oid), BgBarEntry::Subagent { sa, .. }) => &sa.id == oid,
+            (OpenKey::Task(oid), BgBarEntry::Task { task, .. }) => &task.task_id == oid,
+            _ => false,
+        }) {
+            if visible_headers > 0 {
+                if open_idx < list_start {
+                    list_start = open_idx;
+                } else if open_idx >= list_start + visible_headers {
+                    list_start = open_idx + 1 - visible_headers;
+                }
+            }
+        }
+    }
+    let list_end = (list_start + visible_headers).min(total_entries);
+    app.bg_list_scroll = list_start.min(u16::MAX as usize) as u16;
+    app.bg_list_total = total_entries.min(u16::MAX as usize) as u16;
+    app.bg_list_viewport = visible_headers.min(u16::MAX as usize) as u16;
+
+    let mut expanded_state: Option<(OpenKey, Vec<Line<'static>>, u16, u16, Option<String>, bool)> =
+        None;
+    if body_budget > 0 {
         if let Some((key, lines)) = open_build {
             let total = lines.len().min(u16::MAX as usize) as u16;
             let body_h = lines.len().max(2).min(body_budget) as u16;
@@ -886,35 +1204,35 @@ pub fn render_bg_task_rows(
         app.bg_terminal_viewport_height = 0;
     }
 
+    let scroll_range = (visible_headers < total_entries).then_some((list_start + 1, list_end));
+    hits.push(render_bg_panel_header(
+        frame,
+        header_rect,
+        app,
+        panel_title,
+        total_entries,
+        counts,
+        has_agents,
+        true,
+        scroll_range,
+    ));
+
     let t = &app.theme;
     let total_w = area.width as usize;
     let spinner = app.spinner_glyph().to_string();
 
-    let mut cur_y = area.y;
+    let mut cur_y = area.y.saturating_add(1);
     let area_bottom = area.y.saturating_add(area.height);
 
-    let mut visible_entries: Vec<BgBarEntry> = all_entries.into_iter().collect();
-    if visible_headers > 0 && visible_entries.len() > visible_headers {
-        let open_idx = expanded_state.as_ref().and_then(|(k, ..)| {
-            visible_entries.iter().position(|e| match (k, e) {
-                (OpenKey::Subagent(oid), BgBarEntry::Subagent { sa, .. }) => &sa.id == oid,
-                (OpenKey::Task(oid), BgBarEntry::Task { task, .. }) => &task.task_id == oid,
-                _ => false,
-            })
-        });
-        if let Some(idx) = open_idx {
-            if idx >= visible_headers {
-                visible_entries.swap(visible_headers - 1, idx);
-            }
-        }
-    }
-    visible_entries.truncate(visible_headers);
+    let visible_entries = all_entries
+        .into_iter()
+        .skip(list_start)
+        .take(visible_headers);
 
-    for (idx, entry) in visible_entries.into_iter().enumerate() {
+    for entry in visible_entries {
         if cur_y >= area_bottom {
             break;
         }
-        let show_overflow = overflow > 0 && idx + 1 == visible_headers;
         let row_rect = Rect {
             x: area.x,
             y: cur_y,
@@ -1137,11 +1455,6 @@ pub fn render_bg_task_rows(
         } else {
             None
         };
-        let overflow_txt = if show_overflow {
-            Some(format!(" (+{overflow})"))
-        } else {
-            None
-        };
 
         let mut right_w = action_w + 2;
         if let Some(ref e) = elapsed_txt {
@@ -1153,9 +1466,8 @@ pub fn render_bg_task_rows(
         if let Some(ref r) = range_txt {
             right_w += r.width() + 1;
         }
-        let overflow_w = overflow_txt.as_ref().map(|s| s.width()).unwrap_or(0);
 
-        let avail_label = total_w.saturating_sub(left_w + right_w + overflow_w + 3);
+        let avail_label = total_w.saturating_sub(left_w + right_w + 3);
         if avail_label >= 4 {
             let shown = truncate_display(&display_label, avail_label);
             let seg = format!(" · {shown}");
@@ -1166,15 +1478,6 @@ pub fn render_bg_task_rows(
                     .fg(if is_highlighted { t.fg_bright } else { t.fg })
                     .bg(row_bg),
             ));
-        }
-        if let Some(ref ov) = overflow_txt {
-            if left_w + ov.width() + right_w <= total_w {
-                left_w += ov.width();
-                spans.push(Span::styled(
-                    ov.clone(),
-                    Style::default().fg(t.muted).bg(row_bg),
-                ));
-            }
         }
 
         let gap = total_w.saturating_sub(left_w + right_w);
@@ -1792,5 +2095,276 @@ mod tests {
                 "redundant meta-ack must be skipped at {w}x{h}: {joined}"
             );
         }
+    }
+
+    fn mk_subagent(id: &str, title: &str, status: &str, worker: bool) -> SubagentState {
+        SubagentState {
+            id: id.into(),
+            child_thread_id: None,
+            native_task_id: None,
+            title: title.into(),
+            prompt: format!("Task for {title}"),
+            model: None,
+            status: status.into(),
+            summary: None,
+            activity: None,
+            step_count: 1,
+            started_at: None,
+            started_at_ms: 0,
+            log_path: None,
+            external: false,
+            command: None,
+            entries: Vec::new(),
+            transcript: format!("output for {id}"),
+            osc_app: None,
+            worker,
+        }
+    }
+
+    #[test]
+    fn collapsible_agents_panel_shows_all_five_plus_agents_and_collapses_to_status_summary() {
+        let mut app = AppState::new("/repo".into(), "claudeAgent".into(), "claude".into());
+        app.session_id = "s-many".into();
+        assert!(
+            app.bg_panel_expanded,
+            "agents panel must be open by default"
+        );
+        app.subagents = vec![
+            mk_subagent("sa-1", "Researcher 1", "running", false),
+            mk_subagent("sa-2", "Researcher 2", "running", false),
+            mk_subagent("sa-3", "Approver", "blocked", true),
+            mk_subagent("sa-4", "Waiter", "waiting", false),
+            mk_subagent("sa-5", "Queued Exec", "pending", true),
+            mk_subagent("sa-6", "Idle Exec", "idle", true),
+        ];
+
+        for (w, h) in [(160u16, 50u16), (40u16, 24u16)] {
+            let mut kitty = crate::ui::kitty_media::KittyMediaManager::new(false);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut areas_out = None;
+            term.draw(|f| {
+                areas_out = Some(crate::ui::layout::render_app(f, &mut app, &mut kitty));
+            })
+            .unwrap();
+            let areas = areas_out.expect("layout areas");
+            let open_ids: Vec<String> = areas
+                .ui_hits
+                .iter()
+                .filter_map(|hr| match &hr.hit {
+                    UiHit::OpenSubagent(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                open_ids.len(),
+                6,
+                "all 6 agents must be accessible without a 4-row cap at {w}x{h}: {open_ids:?}"
+            );
+            assert!(
+                open_ids.contains(&"sa-5".to_string()) && open_ids.contains(&"sa-6".to_string()),
+                "5th and 6th agents must be clickable at {w}x{h}: {open_ids:?}"
+            );
+            assert!(
+                areas
+                    .ui_hits
+                    .iter()
+                    .any(|hr| hr.hit == UiHit::ToggleBgPanel),
+                "expected ToggleBgPanel header hit at {w}x{h}"
+            );
+
+            let screen: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                !screen.contains("(+"),
+                "must not hide agents behind (+N) overflow at {w}x{h}"
+            );
+            assert!(
+                screen.contains("Agents 6"),
+                "expected Agents 6 header at {w}x{h}"
+            );
+            if w >= 120 {
+                assert!(
+                    screen.contains("2 running")
+                        && screen.contains("1 blocked")
+                        && screen.contains("1 waiting")
+                        && screen.contains("1 pending")
+                        && screen.contains("1 idle"),
+                    "expected per-status counts in header at {w}x{h}: {screen}"
+                );
+                assert!(screen.contains("click to collapse"));
+            } else {
+                assert!(screen.contains("[−]"));
+            }
+        }
+
+        // Open the 6th agent, then collapse the panel: collapses to 1 row and closes inline viewer.
+        app.open_subagent_viewer("sa-6".into());
+        assert_eq!(app.open_subagent_id.as_deref(), Some("sa-6"));
+        app.toggle_bg_panel();
+        assert!(!app.bg_panel_expanded);
+        assert!(app.open_subagent_id.is_none());
+        assert_eq!(bg_tasks_bar_height(&app, 160, 50), 1);
+
+        for (w, h) in [(160u16, 50u16), (40u16, 24u16)] {
+            let mut kitty = crate::ui::kitty_media::KittyMediaManager::new(false);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut areas_out = None;
+            term.draw(|f| {
+                areas_out = Some(crate::ui::layout::render_app(f, &mut app, &mut kitty));
+            })
+            .unwrap();
+            let areas = areas_out.expect("layout areas");
+            assert_eq!(
+                areas.bg_panel.height, 1,
+                "collapsed panel must occupy 1 row at {w}x{h}"
+            );
+            assert!(
+                !areas
+                    .ui_hits
+                    .iter()
+                    .any(|hr| matches!(hr.hit, UiHit::OpenSubagent(_))),
+                "collapsed panel must not emit row hits at {w}x{h}"
+            );
+            assert!(
+                areas
+                    .ui_hits
+                    .iter()
+                    .any(|hr| hr.hit == UiHit::ToggleBgPanel),
+                "collapsed panel must keep ToggleBgPanel hit at {w}x{h}"
+            );
+            let screen: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                screen.contains("▸ Agents 6"),
+                "missing collapsed chevron at {w}x{h}"
+            );
+            if w >= 120 {
+                assert!(
+                    screen.contains("2 running")
+                        && screen.contains("1 blocked")
+                        && screen.contains("1 waiting")
+                        && screen.contains("1 pending")
+                        && screen.contains("1 idle")
+                        && screen.contains("click to expand"),
+                    "collapsed header missing status summary at {w}x{h}"
+                );
+            } else {
+                assert!(screen.contains("[+]"));
+            }
+        }
+
+        // Opening a subagent viewer while collapsed automatically expands the panel.
+        app.open_subagent_viewer("sa-5".into());
+        assert!(app.bg_panel_expanded);
+    }
+
+    #[test]
+    fn bg_panel_title_adapts_for_background_tasks_and_mixed_entries() {
+        let mut app = AppState::new("/repo".into(), "claudeAgent".into(), "claude".into());
+        app.background_tasks = vec![BackgroundTaskItem {
+            task_id: "bg-1".into(),
+            kind: "command".into(),
+            item_id: None,
+            native_item_id: None,
+            command: Some("npm run dev".into()),
+            description: None,
+            label: "npm run dev".into(),
+            awaited: false,
+            needs_user_action: false,
+            started_at_ms: 0,
+            log_path: None,
+        }];
+        let mut kitty = crate::ui::kitty_media::KittyMediaManager::new(false);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| {
+            let _ = crate::ui::layout::render_app(f, &mut app, &mut kitty);
+        })
+        .unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("Background 1"),
+            "expected Background 1: {screen}"
+        );
+
+        app.subagents
+            .push(mk_subagent("sa-1", "Helper", "running", false));
+        term.draw(|f| {
+            let _ = crate::ui::layout::render_app(f, &mut app, &mut kitty);
+        })
+        .unwrap();
+        let mixed: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            mixed.contains("Agents & bg 2"),
+            "expected Agents & bg 2: {mixed}"
+        );
+    }
+
+    #[test]
+    fn bg_panel_scrolls_when_entries_exceed_viewport_height() {
+        let mut app = AppState::new("/repo".into(), "claudeAgent".into(), "claude".into());
+        app.subagents = (1..=18)
+            .map(|i| mk_subagent(&format!("sa-{i}"), &format!("Agent {i}"), "running", false))
+            .collect();
+        let mut kitty = crate::ui::kitty_media::KittyMediaManager::new(false);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut areas_out = None;
+        term.draw(|f| {
+            areas_out = Some(crate::ui::layout::render_app(f, &mut app, &mut kitty));
+        })
+        .unwrap();
+        assert_eq!(app.bg_list_total, 18);
+        assert!(
+            app.bg_list_viewport > 0 && app.bg_list_viewport < 18,
+            "expected partial viewport on 24-row terminal, got {}",
+            app.bg_list_viewport
+        );
+        let first_screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            first_screen.contains("[1–") && first_screen.contains("/18]"),
+            "expected scroll range badge on header: {first_screen}"
+        );
+
+        // Scroll to the bottom so the 18th agent is visible and clickable.
+        app.bg_list_scroll = app.bg_list_total.saturating_sub(app.bg_list_viewport);
+        term.draw(|f| {
+            areas_out = Some(crate::ui::layout::render_app(f, &mut app, &mut kitty));
+        })
+        .unwrap();
+        let areas = areas_out.expect("layout areas");
+        assert!(
+            areas
+                .ui_hits
+                .iter()
+                .any(|hr| hr.hit == UiHit::OpenSubagent("sa-18".into())),
+            "18th agent must be reachable after scrolling"
+        );
     }
 }

@@ -31,6 +31,7 @@ Subcommands:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import hashlib
 import json
@@ -71,13 +72,16 @@ def find_bin(name: str) -> str:
     found = shutil.which(name)
     if found:
         return found
-    for cand in (
+    candidates = [
         f"/usr/bin/{name}",
         f"/usr/local/bin/{name}",
         f"/usr/sbin/{name}",
         f"/opt/homebrew/bin/{name}",
         str(Path.home() / ".local" / "bin" / name),
-    ):
+    ]
+    if name == "herdr-app":
+        candidates.append("/Applications/Herdr.app/Contents/MacOS/herdr-app")
+    for cand in candidates:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return name
@@ -334,14 +338,191 @@ def herdr_app_status() -> dict[str, Any] | None:
     return None
 
 
-def has_connected_remote_machines() -> bool:
+def connected_remote_machines() -> list[str]:
     code, data, _ = run_json([HC, "machine", "ls", "--json"], timeout=1.5)
     if code != 0 or not isinstance(data, dict):
-        return False
+        return []
+    names: list[str] = []
     for m in data.get("machines") or []:
-        if isinstance(m, dict) and m.get("state") == "connected" and not m.get("temporary"):
-            return True
-    return False
+        if (
+            isinstance(m, dict)
+            and m.get("state") == "connected"
+            and not m.get("temporary")
+            and isinstance(m.get("name"), str)
+            and m["name"].strip()
+        ):
+            names.append(m["name"].strip())
+    return names
+
+
+def has_connected_remote_machines() -> bool:
+    return bool(connected_remote_machines())
+
+
+def local_core_id() -> str:
+    code, data, _ = run_json([HC, "server", "status", "--json"], timeout=1.0)
+    if code != 0 or not isinstance(data, dict):
+        return ""
+    core = data.get("core")
+    if isinstance(core, dict) and isinstance(core.get("id"), str):
+        return core["id"].strip()
+    return ""
+
+
+_REMOTE_OPEN_SNIPPET = r"""
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+core_id, tid, mod = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def find_bin(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    cands = [
+        f"/usr/bin/{name}",
+        f"/usr/local/bin/{name}",
+        f"/usr/sbin/{name}",
+        f"/opt/homebrew/bin/{name}",
+        str(Path.home() / ".local" / "bin" / name),
+    ]
+    if name == "herdr-app":
+        cands.append("/Applications/Herdr.app/Contents/MacOS/herdr-app")
+    for cand in cands:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return name
+
+def run_json(cmd, timeout=1.5):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except Exception:
+        return 1, None
+    if p.returncode != 0 or not p.stdout.strip():
+        return p.returncode, None
+    try:
+        return 0, json.loads(p.stdout)
+    except Exception:
+        return 1, None
+
+hc_bin = find_bin("hc")
+app_bin = find_bin("herdr-app")
+rc, st = run_json([app_bin, "status"], timeout=1.5)
+if rc != 0 or not isinstance(st, dict):
+    print(json.dumps({"focused": False, "opened": False}))
+    sys.exit(0)
+
+self_names = []
+if core_id:
+    mrc, mdata = run_json([hc_bin, "machine", "ls", "--json"], timeout=1.5)
+    if mrc == 0 and isinstance(mdata, dict):
+        for m in mdata.get("machines") or []:
+            if isinstance(m, dict) and m.get("id") == core_id and isinstance(m.get("name"), str):
+                self_names.append(m["name"])
+
+def matches_target(addr):
+    if not isinstance(addr, str) or not addr:
+        return False
+    if self_names:
+        return any(addr == f"{n}/{tid}" for n in self_names)
+    return addr.endswith(f"/{tid}")
+
+focused_match = matches_target(st.get("agent"))
+if not focused_match:
+    fp = st.get("focused_pane")
+    if isinstance(fp, str) and fp:
+        lrc, ldata = run_json([app_bin, "ls"], timeout=1.5)
+        if lrc == 0 and isinstance(ldata, dict):
+            for sp in ldata.get("spaces") or []:
+                for tb in sp.get("tabs") or []:
+                    for tm in tb.get("terminals") or []:
+                        if tm.get("pane") == fp and matches_target(tm.get("terminal")):
+                            focused_match = True
+                            break
+
+if not focused_match:
+    print(json.dumps({"focused": False, "opened": False}))
+    sys.exit(0)
+
+overlays = st.get("overlays") if isinstance(st.get("overlays"), list) else []
+if mod in overlays:
+    print(json.dumps({"focused": True, "opened": True, "already_open": True}))
+    sys.exit(0)
+
+try:
+    p = subprocess.run(
+        [app_bin, "do", "mod.open", "--name", mod],
+        capture_output=True,
+        text=True,
+        timeout=2.0,
+        check=False,
+    )
+    out = p.stdout.strip()
+    data = None
+    if out:
+        try:
+            data = json.loads(out)
+        except Exception:
+            data = None
+    ok = p.returncode == 0 and not (isinstance(data, dict) and data.get("error"))
+except Exception:
+    ok = False
+print(json.dumps({"focused": True, "opened": ok}))
+"""
+
+
+def trigger_remote_viewer_open(machine: str, core_id: str, tid: str, timeout: float = 0.7) -> bool:
+    t0 = time.monotonic()
+    code, data, err = run_json(
+        [
+            HC,
+            "exec",
+            "--on",
+            machine,
+            "--timeout",
+            "2",
+            "--",
+            "python3",
+            "-c",
+            _REMOTE_OPEN_SNIPPET,
+            core_id,
+            tid,
+            VIEWER_MOD,
+        ],
+        timeout=timeout,
+    )
+    ms = (time.monotonic() - t0) * 1000.0
+    opened = bool(code == 0 and isinstance(data, dict) and data.get("opened"))
+    log_debug(
+        f"remote open machine={machine} tid={tid} rc={code} {ms:.0f}ms data={data!r} err={err!r}"
+    )
+    return opened
+
+
+def trigger_remote_viewers(machines: list[str], core_id: str, tid: str) -> bool:
+    if not machines:
+        return False
+    if len(machines) == 1:
+        return trigger_remote_viewer_open(machines[0], core_id, tid)
+    opened_any = False
+    pool = ThreadPoolExecutor(max_workers=min(4, len(machines)))
+    try:
+        futures = [
+            pool.submit(trigger_remote_viewer_open, machine, core_id, tid)
+            for machine in machines
+        ]
+        try:
+            for fut in as_completed(futures, timeout=0.75):
+                try:
+                    if fut.result():
+                        opened_any = True
+                except Exception:
+                    pass
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return opened_any
 
 
 def find_terminal_location(
@@ -823,7 +1004,7 @@ def handle_subagent(action: str) -> int:
 
 def handle_bg(action: str) -> int:
     if os.environ.get("EIXO_BG_KIND", "").strip() == "subagent":
-        return 0
+        return 1 if action == "open" else 0
 
     parent_tid = os.environ.get("HC_TERMINAL_ID", "").strip()
     if not parent_tid:
@@ -1156,6 +1337,8 @@ def handle_open() -> int:
         and isinstance(status_before.get("overlays"), list)
         and VIEWER_MOD in status_before.get("overlays", [])
     )
+    remote_machines = connected_remote_machines()
+    core_id = local_core_id() if remote_machines else ""
 
     try:
         proc = subprocess.run(
@@ -1173,45 +1356,56 @@ def handle_open() -> int:
         return 1
 
     # Give any active layout watcher (local or remote over SSH) a brief window to open & ACK first
-    # so we never race with `mod.open`'s toggle behavior. If none ACKs and local herdr-app is
-    # focused on this terminal, open `eixo_viewer` directly via `mod.open` (works on any layout,
-    # including the shipped default `main` layout).
-    local_trigger_delay: float | None = None
-    if local_focused:
-        local_trigger_delay = 0.18 if has_connected_remote_machines() else 0.09
+    # so we never race with `mod.open`'s toggle behavior. If none ACKs, open `eixo_viewer` directly
+    # via `mod.open` on any focused Herdr client (local and/or connected remote peers) so it works
+    # on every layout, including the shipped default `main` layout.
+    trigger_delay: float | None = None
+    if remote_machines:
+        trigger_delay = 0.15
+    elif local_focused:
+        trigger_delay = 0.09
 
     t0 = time.monotonic()
     deadline = t0 + 0.75
-    triggered_local_open = False
+    triggered_open = False
+    remote_opened = False
     checked_local_fallback = False
     while True:
         code, data, _ = run_json([HC, "get", "--json", tid], timeout=1.0)
         if code == 0 and isinstance(data, dict):
             labels = data.get("labels") or {}
             if str(labels.get(ACK_LABEL, "")) == str(seq):
+                if had_local_overlay and remote_machines and not triggered_open:
+                    triggered_open = True
+                    trigger_remote_viewers(remote_machines, core_id, tid)
                 log_debug(f"open acked seq={seq} in {(time.monotonic() - t0) * 1000:.0f}ms")
                 return 0
 
         elapsed = time.monotonic() - t0
         if (
-            local_trigger_delay is not None
-            and not triggered_local_open
-            and elapsed >= local_trigger_delay
+            trigger_delay is not None
+            and not triggered_open
+            and elapsed >= trigger_delay
         ):
-            triggered_local_open = True
-            st = herdr_app_status()
-            overlays = (
-                st.get("overlays")
-                if isinstance(st, dict) and isinstance(st.get("overlays"), list)
-                else []
-            )
-            if is_local_terminal_focused(st, tid):
-                if VIEWER_MOD not in overlays:
-                    retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03)
-                elif had_local_overlay:
-                    # Modal was already open and did not reload in-place: close then reopen.
-                    if retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03):
+            triggered_open = True
+            if remote_machines:
+                remote_opened = trigger_remote_viewers(remote_machines, core_id, tid)
+                if remote_opened:
+                    deadline = max(deadline, t0 + 0.95)
+            if local_focused:
+                st = herdr_app_status()
+                overlays = (
+                    st.get("overlays")
+                    if isinstance(st, dict) and isinstance(st.get("overlays"), list)
+                    else []
+                )
+                if is_local_terminal_focused(st, tid):
+                    if VIEWER_MOD not in overlays:
                         retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03)
+                    elif had_local_overlay:
+                        # Modal was already open and did not reload in-place: close then reopen.
+                        if retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03):
+                            retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03)
 
         if not checked_local_fallback and elapsed >= 0.35 and not had_local_overlay:
             checked_local_fallback = True
@@ -1228,6 +1422,10 @@ def handle_open() -> int:
         if time.monotonic() >= deadline:
             break
         time.sleep(0.03)
+
+    if remote_opened:
+        log_debug(f"open confirmed via remote overlay seq={seq} in {(time.monotonic() - t0) * 1000:.0f}ms")
+        return 0
 
     # No active Herdr client handled the request (e.g. mobile or plain SSH):
     # clear stale open label so it doesn't fire unexpectedly later, then fall back to eixo modal.

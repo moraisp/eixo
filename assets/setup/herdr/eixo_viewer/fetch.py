@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 APP_HOME = Path(os.environ.get("HERDR_APP_HOME") or (Path.home() / ".config" / "herdr-app"))
@@ -667,10 +668,18 @@ def cmd_video_status(args) -> None:
     print(json.dumps({"ok": True, "ready_frames": ready, "done": done}))
 
 
+def _ensure_local_src(src_str: str, remote_path: str = "", machine: str = "") -> Path:
+    src = Path(src_str)
+    if src.is_file():
+        return src
+    if remote_path:
+        local, _, _ = _materialize_file(remote_path, machine or None)
+        return local
+    raise FileNotFoundError(f"source not found: {src}")
+
+
 def cmd_download(args) -> None:
-    src = Path(args.src)
-    if not src.is_file():
-        raise FileNotFoundError(f"source not found: {src}")
+    src = _ensure_local_src(args.src, getattr(args, "path", ""), getattr(args, "machine", ""))
     dl_dir = Path(args.dest_dir) if args.dest_dir else (Path.home() / "Downloads")
     dl_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(args.name or src.name).name
@@ -680,7 +689,7 @@ def cmd_download(args) -> None:
     while dest.exists():
         dest = dl_dir / f"{stem} ({n}){suffix}"
         n += 1
-    shutil.copy2(src, dest)
+    shutil.copyfile(src, dest)
     print(json.dumps({"ok": True, "dest": str(dest), "name": dest.name}))
 
 
@@ -688,21 +697,32 @@ def cmd_open_native(args) -> None:
     raw = str(args.src)
     is_url = raw.startswith("http://") or raw.startswith("https://") or raw.startswith("mailto:")
     if not is_url:
-        src = Path(raw)
-        if not src.exists():
-            raise FileNotFoundError(f"file not found: {src}")
-        target = str(src)
+        src = _ensure_local_src(raw, getattr(args, "path", ""), getattr(args, "machine", ""))
+        target = str(src.resolve())
+        if not target.startswith("/"):
+            raise ValueError(f"refusing non-absolute path: {target}")
     else:
         target = raw
     opener = "open" if sys.platform == "darwin" else "xdg-open"
-    cmd = [opener, target] if sys.platform == "darwin" else [opener, "--", target]
-    subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    # `xdg-open` does not accept `--`; `target` is an absolute path (`/…`) or validated URL.
+    cmd = [opener, target]
+    with tempfile.TemporaryFile() as err_fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_fh,
+            start_new_session=True,
+        )
+        try:
+            rc = proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            rc = 0
+        if rc != 0:
+            err_fh.seek(0)
+            detail = err_fh.read(4096).decode("utf-8", errors="replace").strip()
+            first = detail.splitlines()[0] if detail else f"{opener} exited with code {rc}"
+            raise RuntimeError(first)
     print(json.dumps({"ok": True, "path": target}))
 
 
@@ -734,10 +754,14 @@ def main() -> None:
     d.add_argument("--src", required=True)
     d.add_argument("--name", default="")
     d.add_argument("--dest-dir", default="")
+    d.add_argument("--path", default="")
+    d.add_argument("--machine", default="")
     d.set_defaults(fn=cmd_download)
 
     o = sub.add_parser("open-native")
     o.add_argument("--src", required=True)
+    o.add_argument("--path", default="")
+    o.add_argument("--machine", default="")
     o.set_defaults(fn=cmd_open_native)
 
     args = ap.parse_args()

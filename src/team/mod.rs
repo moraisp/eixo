@@ -110,6 +110,8 @@ pub struct Team {
     pub labels: Vec<(String, String)>,
     /// The orchestrator's turn that runs.
     pub led_turn: Option<String>,
+    /// The running turn delegated or messaged executors that were still active when the call returned.
+    pub turn_handed_off: bool,
     /// Nobody can approve anything or step in: a run with `-p`.
     pub without_user: bool,
     /// Turns were taken back, perhaps those that started an executor.
@@ -246,6 +248,8 @@ pub struct Worker {
     pub last_edits: Option<(Instant, Vec<String>)>,
     /// How often it wrote to other executors since it got its task.
     pub told: usize,
+    /// How often it called `peers` look since it got its task.
+    pub looked: usize,
     /// What it was already told about others, so that it hears it once.
     pub hinted: BTreeSet<String>,
     /// As `Team::labels`, for its own calls.
@@ -333,6 +337,24 @@ impl Worker {
         }
     }
 
+    /// Whether this executor can still finish and wake the orchestrator on its own (or once the
+    /// user answers an approval card), as opposed to waiting for the orchestrator to answer a
+    /// question that was already reported to it.
+    pub fn can_progress(&self) -> bool {
+        if self.for_user || self.stopped_by_call {
+            return false;
+        }
+        match self.state() {
+            WorkerState::Queued | WorkerState::Running => true,
+            WorkerState::Blocked => self
+                .app
+                .pending_requests
+                .iter()
+                .any(|r| !r.is_user_input || !self.reported_requests.contains(&r.id)),
+            WorkerState::Idle | WorkerState::Failed => false,
+        }
+    }
+
     pub fn total_turns(&self) -> usize {
         self.app.hidden_earlier_turns + self.app.turns.len()
     }
@@ -392,6 +414,13 @@ impl Team {
 
     pub fn has_active(&self) -> bool {
         self.workers.iter().any(|w| w.state().is_active())
+    }
+
+    /// Whether the orchestrator is still expected to be woken automatically by executor reports.
+    pub fn will_wake(&self) -> bool {
+        self.on
+            && !self.held
+            && (!self.outbox.is_empty() || self.workers.iter().any(Worker::can_progress))
     }
 
     /// What all executors of the session used so far.

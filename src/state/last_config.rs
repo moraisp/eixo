@@ -32,9 +32,35 @@ pub struct LastConfig {
     pub team_on: bool,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LAST_CONFIG_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub struct TestPathGuard(Option<PathBuf>);
+
+#[cfg(test)]
+impl Drop for TestPathGuard {
+    fn drop(&mut self) {
+        TEST_LAST_CONFIG_PATH.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
 impl LastConfig {
     pub fn path() -> PathBuf {
+        #[cfg(test)]
+        if let Some(path) = TEST_LAST_CONFIG_PATH.with(|slot| slot.borrow().clone()) {
+            return path;
+        }
         default_data_dir().join("last_config.json")
+    }
+
+    #[cfg(test)]
+    pub fn override_path_for_test(path: PathBuf) -> TestPathGuard {
+        let prev = TEST_LAST_CONFIG_PATH.with(|slot| slot.borrow_mut().replace(path));
+        TestPathGuard(prev)
     }
 
     pub fn normalized(mut self) -> Option<Self> {

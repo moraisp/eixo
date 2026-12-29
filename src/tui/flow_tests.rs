@@ -2039,6 +2039,194 @@ async fn subagent_hook_stdout_toggles_open_pane_indicator_in_bar() {
     let _ = std::fs::remove_file(&flag);
 }
 
+#[tokio::test]
+async fn native_subagent_and_bg_task_use_hooks_everywhere_when_configured() {
+    let mut pane = Pane::ready("flow-hooks-everywhere").await;
+    let sa_log = std::env::temp_dir().join(format!(
+        "eixo-sa-everywhere-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let bg_log = std::env::temp_dir().join(format!(
+        "eixo-bg-everywhere-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_file(&sa_log);
+    let _ = std::fs::remove_file(&bg_log);
+    pane.ui.app.settings.subagent_hook = format!(
+        "printf '%s:%s\\n' {{subagent_id}} {{action}} >> '{}'; echo open",
+        sa_log.display()
+    );
+    pane.ui.app.settings.subagent_hook_auto = false;
+    pane.ui.app.settings.background_task_hook = format!(
+        "printf '%s:%s\\n' {{task_id}} {{action}} >> '{}'",
+        bg_log.display()
+    );
+    pane.ui.app.settings.background_task_hook_auto = false;
+
+    pane.ui
+        .app
+        .turns
+        .push(TurnState::new("t-0".into(), "work".into()));
+    pane.ui.app.turns[0].tools.push(ToolItemState {
+        id: "sa-native".into(),
+        item_type: "subagent".into(),
+        status: "running".into(),
+        label: "DSM Engineer".into(),
+        action_kind: "tool".into(),
+        file_path: None,
+        command: None,
+        exit_code: None,
+        viewed_image_path: None,
+        viewed_image_size: None,
+        has_detail: false,
+        detail_preview: None,
+        expanded_input: None,
+        expanded_output: None,
+        expanded_diff: None,
+        live_output: String::new(),
+        live_running: false,
+        truncated: false,
+    });
+    let subagent = json!({
+        "subagent": {
+            "id": "sa-native",
+            "title": "DSM Engineer",
+            "status": "running",
+            "external": false
+        }
+    });
+    pane.daemon
+        .event("flow-hooks-everywhere", "subagent.updated", subagent);
+    let tasks = json!({
+        "backgroundTasks": [{ "taskId": "bg-1", "label": "train-model", "kind": "command" }]
+    });
+    pane.daemon
+        .event("flow-hooks-everywhere", "session.status", tasks);
+    pane.settle().await;
+
+    // 1. Clicking a native subagent row in the bar invokes subagent_hook and does not expand inline.
+    pane.click("DSM Engineer", 120, 40);
+    pane.until("native subagent pane opens", |ui| {
+        ui.app.open_subagent_panes.contains("sa-native")
+    })
+    .await;
+    assert!(pane.ui.app.open_subagent_id.is_none());
+
+    // 2. Clicking the subagent tool in the timeline also invokes subagent_hook.
+    toggle_single_tool(
+        &mut pane.ui.app,
+        0,
+        "sa-native",
+        &pane.ui.client,
+        &pane.ui.tx,
+    );
+    assert!(pane.ui.app.open_subagent_id.is_none());
+
+    // 3. Clicking a background task row in the bar invokes background_task_hook and does not expand inline.
+    pane.click("train-model", 120, 40);
+    assert!(pane.ui.app.open_bg_task_id.is_none());
+
+    // 4. /bg (Alt+B) and /bg 1 also invoke hooks instead of opening inline.
+    pane.enter("/bg");
+    pane.enter("/bg 1");
+    assert!(pane.ui.app.open_subagent_id.is_none());
+    assert!(pane.ui.app.open_bg_task_id.is_none());
+
+    // 5. Manually opened panes still fire `ended` when finished, even with *_hook_auto = false.
+    pane.daemon.event(
+        "flow-hooks-everywhere",
+        "subagent.updated",
+        json!({ "subagent": { "id": "sa-native", "title": "DSM Engineer", "status": "completed" } }),
+    );
+    pane.daemon.event(
+        "flow-hooks-everywhere",
+        "session.status",
+        json!({ "backgroundTasks": [] }),
+    );
+    pane.settle().await;
+    assert!(pane.ui.app.hook_runner.flush(Duration::from_secs(5)));
+
+    let sa_calls: Vec<String> = std::fs::read_to_string(&sa_log)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    let bg_calls: Vec<String> = std::fs::read_to_string(&bg_log)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    let _ = std::fs::remove_file(&sa_log);
+    let _ = std::fs::remove_file(&bg_log);
+    assert_eq!(
+        sa_calls,
+        vec![
+            "sa-native:open",
+            "sa-native:open",
+            "sa-native:open",
+            "sa-native:ended"
+        ]
+    );
+    assert_eq!(bg_calls, vec!["bg-1:open", "bg-1:open", "bg-1:ended"]);
+}
+
+#[tokio::test]
+async fn subagent_and_bg_open_inline_without_hook_and_collapse_after_hook_fallback() {
+    let mut pane = Pane::ready("flow-inline-and-fallback").await;
+    let subagent = json!({
+        "subagent": {
+            "id": "sa-inline",
+            "title": "Inline Agent",
+            "status": "running",
+            "external": false
+        }
+    });
+    pane.daemon
+        .event("flow-inline-and-fallback", "subagent.updated", subagent);
+    let tasks = json!({
+        "backgroundTasks": [{ "taskId": "bg-inline", "label": "build-job", "kind": "command" }]
+    });
+    pane.daemon
+        .event("flow-inline-and-fallback", "session.status", tasks);
+    pane.settle().await;
+
+    // Without hooks configured, bar clicks expand and collapse inline.
+    pane.click("Inline Agent", 120, 40);
+    assert_eq!(pane.ui.app.open_subagent_id.as_deref(), Some("sa-inline"));
+    pane.click("Inline Agent", 120, 40);
+    assert!(pane.ui.app.open_subagent_id.is_none());
+
+    pane.click("build-job", 120, 40);
+    assert_eq!(pane.ui.app.open_bg_task_id.as_deref(), Some("bg-inline"));
+    pane.click("build-job", 120, 40);
+    assert!(pane.ui.app.open_bg_task_id.is_none());
+
+    // With failing hooks configured, clicks fall back to inline, clear active hook tracking,
+    // and clicking the expanded row again collapses it cleanly.
+    pane.ui.app.settings.subagent_hook = "exit 1".into();
+    pane.ui.app.settings.background_task_hook = "exit 1".into();
+
+    pane.click("Inline Agent", 120, 40);
+    pane.until("subagent fallback opens inline", |ui| {
+        ui.app.open_subagent_id.as_deref() == Some("sa-inline")
+    })
+    .await;
+    assert!(!pane.ui.app.active_subagent_hooks.contains("sa-inline"));
+    pane.click("Inline Agent", 120, 40);
+    assert!(pane.ui.app.open_subagent_id.is_none());
+
+    pane.click("build-job", 120, 40);
+    pane.until("bg task fallback opens inline", |ui| {
+        ui.app.open_bg_task_id.as_deref() == Some("bg-inline")
+    })
+    .await;
+    assert!(!pane.ui.app.active_bg_hooks.contains("bg-inline"));
+    pane.click("build-job", 120, 40);
+    assert!(pane.ui.app.open_bg_task_id.is_none());
+}
+
 // ---- Plugins ----
 
 impl Pane {
@@ -3494,15 +3682,17 @@ async fn switching_harness_selects_catalog_default_when_no_saved_default() {
 #[tokio::test]
 async fn interactive_main_session_persists_last_config_on_changes() {
     let mut pane = Pane::ready("flow-last-config").await;
-    let path = default_data_dir().join("flow-last-config-test/last_config.json");
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let dir = default_data_dir().join(format!("flow-last-config-test-{}", now_ms()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("last_config.json");
+    let _last_config_guard = LastConfig::override_path_for_test(path.clone());
 
     assert!(should_save_last_config(&pane.ui.app));
+    assert_eq!(LastConfig::load_from(&path), None);
+
     pane.enter("/team on");
     pane.settle().await;
-    let cfg = last_config_from_app(&pane.ui.app).expect("last config on team on");
-    cfg.save_to(&path).unwrap();
-    let loaded = LastConfig::load_from(&path).expect("loaded team on");
+    let loaded = LastConfig::load_from(&path).expect("production save on /team on");
     assert_eq!(loaded.driver, pane.ui.app.driver);
     assert!(loaded.team_on);
 
@@ -3518,9 +3708,7 @@ async fn interactive_main_session_persists_last_config_on_changes() {
         toast_override: None,
     });
     pane.settle().await;
-    let cfg = last_config_from_app(&pane.ui.app).expect("last config on model update");
-    cfg.save_to(&path).unwrap();
-    let loaded = LastConfig::load_from(&path).expect("loaded model update");
+    let loaded = LastConfig::load_from(&path).expect("production save on ModelUpdated");
     assert_eq!(loaded.model.as_deref(), Some("claude-opus-5-5"));
     assert_eq!(loaded.effort.as_deref(), Some("high"));
     assert_eq!(loaded.speed.as_deref(), Some("fast"));
@@ -3528,20 +3716,262 @@ async fn interactive_main_session_persists_last_config_on_changes() {
 
     pane.enter("/team off");
     pane.settle().await;
-    let cfg = last_config_from_app(&pane.ui.app).expect("last config on team off");
-    cfg.save_to(&path).unwrap();
-    let loaded = LastConfig::load_from(&path).expect("loaded team off");
+    let loaded = LastConfig::load_from(&path).expect("production save on /team off");
     assert!(!loaded.team_on);
+    assert_eq!(loaded.model.as_deref(), Some("claude-opus-5-5"));
 
-    // Viewer and headless team sessions must not persist last_config.
-    pane.ui.app.role = PaneRole::Viewer;
-    assert!(!should_save_last_config(&pane.ui.app));
-    pane.ui.app.role = PaneRole::Main;
-    pane.ui.app.team.without_user = true;
-    assert!(!should_save_last_config(&pane.ui.app));
-    pane.ui.app.role = PaneRole::Worker;
-    pane.ui.app.team.without_user = false;
-    assert!(!should_save_last_config(&pane.ui.app));
+    // Viewer, headless team, and worker sessions must not persist last_config on production updates.
+    for (role, without_user, model) in [
+        (PaneRole::Viewer, false, "viewer-model"),
+        (PaneRole::Main, true, "headless-model"),
+        (PaneRole::Worker, false, "worker-model"),
+    ] {
+        let _ = std::fs::remove_file(&path);
+        pane.ui.app.role = role;
+        pane.ui.app.team.without_user = without_user;
+        assert!(!should_save_last_config(&pane.ui.app));
+        let _ = pane.ui.tx.send(InternalMsg::ModelUpdated {
+            session_id: pane.ui.app.session_id.clone(),
+            value: json!({ "model": model, "modelName": model }),
+            show_toast: false,
+            toast_override: None,
+        });
+        pane.settle().await;
+        assert_eq!(
+            LastConfig::load_from(&path),
+            None,
+            "excluded session ({role:?}, without_user={without_user}) must not write last_config"
+        );
+    }
 
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clicking_agents_panel_header_toggles_collapse_and_wheel_scrolls_long_list() {
+    let mut pane = Pane::ready("flow-bg-collapse").await;
+    pane.ui.app.subagents = (1..=6)
+        .map(|i| SubagentState {
+            id: format!("sa-{i}"),
+            child_thread_id: None,
+            native_task_id: None,
+            title: format!("Agent {i}"),
+            prompt: format!("Work {i}"),
+            model: None,
+            status: if i <= 3 { "running" } else { "idle" }.into(),
+            summary: None,
+            activity: None,
+            step_count: 1,
+            started_at: None,
+            started_at_ms: 0,
+            log_path: None,
+            external: false,
+            command: None,
+            entries: Vec::new(),
+            transcript: String::new(),
+            osc_app: None,
+            worker: i > 3,
+        })
+        .collect();
+
+    pane.draw(100, 32);
+    assert!(pane.ui.app.bg_panel_expanded);
+    let open_count = pane
+        .ui
+        .areas
+        .as_ref()
+        .unwrap()
+        .ui_hits
+        .iter()
+        .filter(|hr| matches!(hr.hit, UiHit::OpenSubagent(_)))
+        .count();
+    assert_eq!(open_count, 6);
+
+    // Click the header to collapse.
+    pane.click("Agents 6", 100, 32);
+    assert!(!pane.ui.app.bg_panel_expanded);
+    pane.draw(100, 32);
+    let collapsed_open_count = pane
+        .ui
+        .areas
+        .as_ref()
+        .unwrap()
+        .ui_hits
+        .iter()
+        .filter(|hr| matches!(hr.hit, UiHit::OpenSubagent(_)))
+        .count();
+    assert_eq!(collapsed_open_count, 0);
+
+    // Click the collapsed header to expand again.
+    pane.click("Agents 6", 100, 32);
+    assert!(pane.ui.app.bg_panel_expanded);
+
+    // With 18 agents on a 24-row viewport, wheel scroll moves through the list.
+    for i in 7..=18 {
+        pane.ui.app.subagents.push(SubagentState {
+            id: format!("sa-{i}"),
+            child_thread_id: None,
+            native_task_id: None,
+            title: format!("Agent {i}"),
+            prompt: format!("Work {i}"),
+            model: None,
+            status: "running".into(),
+            summary: None,
+            activity: None,
+            step_count: 1,
+            started_at: None,
+            started_at_ms: 0,
+            log_path: None,
+            external: false,
+            command: None,
+            entries: Vec::new(),
+            transcript: String::new(),
+            osc_app: None,
+            worker: false,
+        });
+    }
+    pane.draw(80, 24);
+    let panel = pane.ui.areas.as_ref().unwrap().bg_panel;
+    assert!(pane.ui.app.bg_list_total > pane.ui.app.bg_list_viewport);
+    assert_eq!(pane.ui.app.bg_list_scroll, 0);
+    pane.mouse(MouseEventKind::ScrollDown, panel.x + 2, panel.y + 1);
+    assert!(pane.ui.app.bg_list_scroll > 0);
+    pane.mouse(MouseEventKind::ScrollUp, panel.x + 2, panel.y + 1);
+    assert_eq!(pane.ui.app.bg_list_scroll, 0);
+}
+
+#[tokio::test]
+async fn task_hook_failure_clears_tracking_when_help_is_open_and_preserves_active_hooks() {
+    let mut pane = Pane::ready("flow-hook-failure-overlay").await;
+    pane.daemon.event(
+        "flow-hook-failure-overlay",
+        "session.status",
+        json!({
+            "backgroundTasks": [
+                {"taskId": "job", "label": "build-job", "kind": "command"},
+                {"taskId": "job-active", "label": "active-job", "kind": "command"},
+                {"taskId": "job-fallback", "label": "fallback-job", "kind": "command"}
+            ]
+        }),
+    );
+    pane.settle().await;
+    pane.ui.app.subagents = vec![
+        SubagentState {
+            id: "sa-fail".into(),
+            child_thread_id: None,
+            native_task_id: None,
+            title: "Subagent Fail".into(),
+            prompt: "Inspect".into(),
+            model: None,
+            status: "running".into(),
+            summary: None,
+            activity: None,
+            step_count: 1,
+            started_at: None,
+            started_at_ms: 0,
+            log_path: None,
+            external: false,
+            command: None,
+            entries: Vec::new(),
+            transcript: String::new(),
+            osc_app: None,
+            worker: false,
+        },
+        SubagentState {
+            id: "sa-active".into(),
+            child_thread_id: None,
+            native_task_id: None,
+            title: "Subagent Active".into(),
+            prompt: "Keep".into(),
+            model: None,
+            status: "running".into(),
+            summary: None,
+            activity: None,
+            step_count: 1,
+            started_at: None,
+            started_at_ms: 0,
+            log_path: None,
+            external: false,
+            command: None,
+            entries: Vec::new(),
+            transcript: String::new(),
+            osc_app: None,
+            worker: false,
+        },
+    ];
+    pane.ui.app.settings.background_task_hook = "exit 1".into();
+    pane.ui.app.settings.subagent_hook = "exit 1".into();
+
+    // 1. Background task hook fails while Help overlay is open: clears active_bg_hooks, keeps Help.
+    pane.click("build-job", 120, 40);
+    assert!(pane.ui.app.active_bg_hooks.contains("job"));
+    pane.ui.app.overlay = Overlay::Help;
+    pane.until("bg hook failure reported", |ui| {
+        ui.app
+            .active_toast()
+            .is_some_and(|s| s.contains("Hook failed"))
+    })
+    .await;
+    assert_eq!(pane.ui.app.overlay, Overlay::Help);
+    assert!(!pane.ui.app.active_bg_hooks.contains("job"));
+    assert_eq!(pane.ui.app.open_bg_task_id, None);
+
+    // 2. Subagent hook fails while Help overlay is open: clears active_subagent_hooks & open_subagent_panes, keeps Help.
+    pane.ui.app.status_toast = None;
+    pane.ui.app.open_subagent_panes.insert("sa-fail".into());
+    pane.ui.app.overlay = Overlay::None;
+    pane.click("Subagent Fail", 120, 40);
+    assert!(pane.ui.app.active_subagent_hooks.contains("sa-fail"));
+    pane.ui.app.overlay = Overlay::Help;
+    pane.until("subagent hook failure reported", |ui| {
+        ui.app
+            .active_toast()
+            .is_some_and(|s| s.contains("Hook failed"))
+    })
+    .await;
+    assert_eq!(pane.ui.app.overlay, Overlay::Help);
+    assert!(!pane.ui.app.active_subagent_hooks.contains("sa-fail"));
+    assert!(!pane.ui.app.open_subagent_panes.contains("sa-fail"));
+    assert_eq!(pane.ui.app.open_subagent_id, None);
+
+    // 3. Legitimate already-active hooks and panes (remove_active_hook = false) are preserved on failed re-open.
+    pane.ui.app.active_bg_hooks.insert("job-active".into());
+    pane.ui.app.active_subagent_hooks.insert("sa-active".into());
+    pane.ui.app.open_subagent_panes.insert("sa-active".into());
+    let _ = pane.ui.tx.send(InternalMsg::TaskHookFailed {
+        id: "job-active".into(),
+        is_subagent: false,
+        remove_active_hook: false,
+        error: "transient".into(),
+    });
+    let _ = pane.ui.tx.send(InternalMsg::TaskHookFailed {
+        id: "sa-active".into(),
+        is_subagent: true,
+        remove_active_hook: false,
+        error: "transient".into(),
+    });
+    pane.settle().await;
+    assert!(pane.ui.app.active_bg_hooks.contains("job-active"));
+    assert!(pane.ui.app.active_subagent_hooks.contains("sa-active"));
+    assert!(pane.ui.app.open_subagent_panes.contains("sa-active"));
+    assert_eq!(pane.ui.app.overlay, Overlay::Help);
+
+    // 4. With Overlay::None, failed hooks still clean up and fall back inline.
+    pane.ui.app.overlay = Overlay::None;
+    pane.ui.app.status_toast = None;
+    pane.click("fallback-job", 120, 40);
+    pane.until("inline bg fallback opened", |ui| {
+        ui.app.open_bg_task_id.as_deref() == Some("job-fallback")
+    })
+    .await;
+    assert!(!pane.ui.app.active_bg_hooks.contains("job-fallback"));
+
+    pane.ui.app.open_bg_task_id = None;
+    pane.ui.app.status_toast = None;
+    pane.click("Subagent Fail", 120, 40);
+    pane.until("inline subagent fallback opened", |ui| {
+        ui.app.open_subagent_id.as_deref() == Some("sa-fail")
+    })
+    .await;
+    assert!(!pane.ui.app.active_subagent_hooks.contains("sa-fail"));
 }

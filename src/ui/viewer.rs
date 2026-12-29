@@ -89,6 +89,7 @@ pub fn render_viewer(
         composer_text_rect: Rect::default(),
         status_drawer: Rect::default(),
         request_card: Rect::default(),
+        bg_panel: Rect::default(),
         bg_terminal: Rect::default(),
         scroll_y,
         prompt_indices,

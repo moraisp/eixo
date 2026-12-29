@@ -1360,4 +1360,324 @@ function openTerm(address, seq, path, ack) {
 
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn open_hook_triggers_focused_connected_remote_herdr_peer() {
+        let Some(python_bin) = find_executable("python3") else {
+            return;
+        };
+        let root = fresh_temp_dir("remote-open-hook");
+        let hook = root.join(HOOK_FILENAME);
+        install_file(&hook, HERDR_HOOK_PY.as_bytes(), 0o755).unwrap();
+
+        let sample_img = root.join("sample.png");
+        fs::write(&sample_img, b"png").unwrap();
+
+        let state_path = root.join("remote-state.json");
+        let call_log = root.join("calls.log");
+        let remote_bin_dir = root.join("remote-bin");
+        fs::create_dir_all(&remote_bin_dir).unwrap();
+
+        // Local herdr-app is focused on a DIFFERENT terminal (`t-other`), not `t2s7`.
+        let fake_local_app = format!(
+            r#"#!{py}
+import json, sys
+if sys.argv[1:2] == ["status"]:
+    print(json.dumps({{"agent": "t-other", "overlays": []}}))
+else:
+    print(json.dumps({{"ok": True}}))
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join("herdr-app"), fake_local_app.as_bytes(), 0o755).unwrap();
+
+        // Remote herdr-app & hc run inside `hc exec --on test-laptop -- ...`.
+        let fake_remote_app = format!(
+            r#"#!{py}
+import json, os, sys
+st_path = os.environ["MOCK_REMOTE_STATE"]
+log_path = os.environ["MOCK_REMOTE_LOG"]
+with open(st_path, "r", encoding="utf-8") as f:
+    st = json.load(f)
+args = sys.argv[1:]
+if args[:1] == ["status"]:
+    print(json.dumps({{
+        "agent": st["remote_agent"],
+        "focused_pane": st.get("remote_pane"),
+        "overlays": st.get("remote_overlays", []),
+    }}))
+elif args[:1] == ["ls"]:
+    print(json.dumps({{
+        "spaces": [{{
+            "id": "desktop/sp1",
+            "tabs": [{{
+                "id": "desktop/tb1",
+                "terminals": [{{"terminal": st.get("remote_pane_term"), "pane": st.get("remote_pane")}}],
+            }}],
+        }}]
+    }}))
+elif args[:3] == ["do", "mod.open", "--name"]:
+    mod = args[3]
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(f"remote-do mod.open {{mod}}\n")
+    st.setdefault("remote_overlays", []).append(mod)
+    if st.get("ack_on_open") and st.get("open_seq"):
+        st["ack_seq"] = st["open_seq"]
+    with open(st_path, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    print(json.dumps({{"ok": True}}))
+else:
+    sys.exit(1)
+"#,
+            py = python_bin.display()
+        );
+        install_file(
+            &remote_bin_dir.join("herdr-app"),
+            fake_remote_app.as_bytes(),
+            0o755,
+        )
+        .unwrap();
+
+        let fake_remote_hc = format!(
+            r#"#!{py}
+import json, sys
+if sys.argv[1:4] == ["machine", "ls", "--json"]:
+    print(json.dumps({{"machines": [{{"id": "core-desktop-123", "name": "test-desktop", "state": "connected"}}]}}))
+else:
+    sys.exit(1)
+"#,
+            py = python_bin.display()
+        );
+        install_file(&remote_bin_dir.join("hc"), fake_remote_hc.as_bytes(), 0o755).unwrap();
+
+        let fake_local_hc = format!(
+            r#"#!{py}
+import json, os, subprocess, sys
+st_path = os.environ["MOCK_REMOTE_STATE"]
+log_path = os.environ["MOCK_REMOTE_LOG"]
+remote_bin = os.environ["MOCK_REMOTE_BIN"]
+with open(st_path, "r", encoding="utf-8") as f:
+    st = json.load(f)
+args = sys.argv[1:]
+if args[:3] == ["machine", "ls", "--json"]:
+    print(json.dumps({{"machines": [{{"id": "core-mac-456", "name": "test-laptop", "state": "connected", "temporary": False}}]}}))
+elif args[:3] == ["server", "status", "--json"]:
+    print(json.dumps({{"core": {{"id": "core-desktop-123", "name": "omarchy"}}}}))
+elif args[:1] == ["label"]:
+    tid, kv = args[1], args[2]
+    k, _, v = kv.partition("=")
+    if k == "eixo.open":
+        if v:
+            st["open_seq"] = str(json.loads(v)["seq"])
+            if st.get("watcher_acks_immediately"):
+                st["ack_seq"] = st["open_seq"]
+        else:
+            st["open_cleared"] = True
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+elif args[:2] == ["get", "--json"]:
+    labels = {{}}
+    if st.get("ack_seq"):
+        labels["eixo.ack"] = st["ack_seq"]
+    print(json.dumps({{"address": args[2], "state": "live", "labels": labels}}))
+elif args[:1] == ["exec"]:
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write("hc-exec " + args[2] + "\n")
+    sep = args.index("--")
+    cmd = args[sep + 1:]
+    env = os.environ.copy()
+    env["PATH"] = remote_bin + ":" + env.get("PATH", "")
+    proc = subprocess.run(cmd, env=env)
+    sys.exit(proc.returncode)
+else:
+    sys.exit(1)
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join("hc"), fake_local_hc.as_bytes(), 0o755).unwrap();
+
+        let img_str = sample_img.to_string_lossy().into_owned();
+        let st_str = state_path.to_string_lossy().into_owned();
+        let log_str = call_log.to_string_lossy().into_owned();
+        let rbin_str = remote_bin_dir.to_string_lossy().into_owned();
+        let run_open = || {
+            let env = [
+                ("HC_TERMINAL_ID", "t2s7"),
+                ("EIXO_OPEN_KIND", "image"),
+                ("EIXO_OPEN_PATH", img_str.as_str()),
+                ("MOCK_REMOTE_STATE", st_str.as_str()),
+                ("MOCK_REMOTE_LOG", log_str.as_str()),
+                ("MOCK_REMOTE_BIN", rbin_str.as_str()),
+            ];
+            python(&root, &hook, &["open"], &env).unwrap()
+        };
+
+        // 1. Remote peer is focused on `test-desktop/t2s7` (even though local herdr-app is on `t-other`):
+        //    hook triggers remote `mod.open --name eixo_viewer` and returns 0 on ACK.
+        fs::write(
+            &state_path,
+            r#"{"remote_agent":"test-desktop/t2s7","remote_overlays":[],"ack_on_open":true}"#,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&call_log);
+        let out = run_open();
+        assert!(
+            out.status.success(),
+            "remote focused peer should open eixo_viewer: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = fs::read_to_string(&call_log).unwrap();
+        assert!(log.contains("hc-exec test-laptop"));
+        assert!(log.contains("remote-do mod.open eixo_viewer"));
+
+        // 2. Remote peer is focused on a DIFFERENT terminal (`test-desktop/t999`):
+        //    hook must NOT call mod.open on remote, clears stale label, and exits 1 for TUI fallback.
+        fs::write(
+            &state_path,
+            r#"{"remote_agent":"test-desktop/t999","remote_overlays":[],"ack_on_open":true}"#,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&call_log);
+        let out = run_open();
+        assert_eq!(out.status.code(), Some(1));
+        let log = fs::read_to_string(&call_log).unwrap();
+        assert!(log.contains("hc-exec test-laptop"));
+        assert!(!log.contains("remote-do mod.open"));
+        let st: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(st["open_cleared"], true);
+
+        // 3. Layout watcher already ACKed during the grace window:
+        //    hook returns 0 immediately without calling `hc exec`.
+        fs::write(
+            &state_path,
+            r#"{"remote_agent":"test-desktop/t2s7","remote_overlays":[],"watcher_acks_immediately":true}"#,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&call_log);
+        let out = run_open();
+        assert!(out.status.success());
+        assert!(
+            !call_log.exists(),
+            "layout watcher ACK must skip hc exec remote trigger"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn viewer_fetch_open_native_omits_dash_dash_and_download_refreshes_mtime() {
+        let Some(python_bin) = find_executable("python3") else {
+            return;
+        };
+        let root = fresh_temp_dir("fetch-open-download");
+        let paths = HerdrPaths {
+            config_dir: root.join("eixo"),
+            herdr_app_home: root.join("herdr-app"),
+        };
+        setup_herdr(&paths, false).unwrap();
+
+        let sample = root.join("pic.png");
+        fs::write(&sample, b"png-bytes").unwrap();
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&sample)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        let opener_log = root.join("opener.log");
+        let opener_name = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let fake_opener = format!(
+            r#"#!{py}
+import os, sys
+args = sys.argv[1:]
+with open(os.environ["MOCK_OPENER_LOG"], "a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\n")
+if "--" in args:
+    print("xdg-open: unexpected option '--'", file=sys.stderr)
+    sys.exit(1)
+if os.environ.get("MOCK_OPENER_FAIL") == "1":
+    print("no application registered", file=sys.stderr)
+    sys.exit(3)
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join(opener_name), fake_opener.as_bytes(), 0o755).unwrap();
+
+        let fetch = paths.viewer_mod_dir().join("fetch.py");
+        let log_str = opener_log.to_string_lossy().into_owned();
+        let sample_str = sample.to_string_lossy().into_owned();
+
+        // 1. open-native passes resolved path directly without `--`.
+        let out = python(
+            &root,
+            &fetch,
+            &["open-native", &format!("--src={sample_str}")],
+            &[("MOCK_OPENER_LOG", log_str.as_str())],
+        )
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "open-native failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(said["ok"], true);
+        let logged = fs::read_to_string(&opener_log).unwrap();
+        assert!(!logged.contains("--"), "must not pass `--` to opener");
+        assert!(logged.trim().ends_with("pic.png"));
+
+        // 2. open-native surfaces immediate opener errors instead of falsely returning ok.
+        let out_fail = python(
+            &root,
+            &fetch,
+            &["open-native", &format!("--src={sample_str}")],
+            &[
+                ("MOCK_OPENER_LOG", log_str.as_str()),
+                ("MOCK_OPENER_FAIL", "1"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out_fail.status.code(), Some(1));
+        let said_fail: serde_json::Value = serde_json::from_slice(&out_fail.stdout).unwrap();
+        assert_eq!(said_fail["ok"], false);
+        assert!(said_fail["error"]
+            .as_str()
+            .unwrap()
+            .contains("no application registered"));
+
+        // 3. download copies to dest-dir with a fresh mtime (not the stale source mtime).
+        let dl_dir = root.join("downloads");
+        let dl_str = dl_dir.to_string_lossy().into_owned();
+        let out_dl = python(
+            &root,
+            &fetch,
+            &[
+                "download",
+                &format!("--src={sample_str}"),
+                "--name=renamed.png",
+                &format!("--dest-dir={dl_str}"),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(out_dl.status.success());
+        let dl_json: serde_json::Value = serde_json::from_slice(&out_dl.stdout).unwrap();
+        assert_eq!(dl_json["ok"], true);
+        let dest = PathBuf::from(dl_json["dest"].as_str().unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"png-bytes");
+        assert!(
+            fs::metadata(&dest).unwrap().modified().unwrap() > long_ago,
+            "downloaded file should have a fresh mtime"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

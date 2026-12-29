@@ -241,7 +241,10 @@ pub(super) fn report_requests(app: &mut AppState, proto: &mut TerminalProto) {
         }
         Some(_) => {}
         None if proto.is_blocked() => {
-            let (state, text) = match app.is_running {
+            let working = app.is_running
+                || (app.role == PaneRole::Main && app.team.will_wake())
+                || app.pending_background_tasks > 0;
+            let (state, text) = match working {
                 true => (OscState::Working, "Resumed"),
                 false => (OscState::Idle, "Ready"),
             };

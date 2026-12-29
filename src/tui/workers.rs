@@ -95,6 +95,7 @@ fn run_team(app: &mut AppState, proto: &mut TerminalProto, client: &BridgeClient
     if app.team.workers.is_empty() && app.team.outbox.is_empty() && app.team.calls.is_empty() {
         // The last one may have been closed, while it waited for the user.
         app.pending_requests.retain(|r| r.asked_by.is_none());
+        clear_stale_working(app, proto);
         return save_team(app);
     }
     let now = Instant::now();
@@ -110,8 +111,30 @@ fn run_team(app: &mut AppState, proto: &mut TerminalProto, client: &BridgeClient
     rest_idle_workers(app, client, now);
     wake_orchestrator(app, proto, client, tx);
     sync_rows(app, proto, tx);
+    clear_stale_working(app, proto);
     save_team(app);
     set_timer(app, tx, now);
+}
+
+/// Drops a lingering `Working` status if executors stopped or closed without waking the
+/// orchestrator.
+fn clear_stale_working(app: &AppState, proto: &mut TerminalProto) {
+    if !app.is_running
+        && !app.team.will_wake()
+        && app.pending_background_tasks == 0
+        && app.activity != ActivityState::Compacting
+        && app.pending_recovery.is_none()
+        && proto.is_working()
+    {
+        proto.report_status(
+            OscState::Idle,
+            &app.osc_app,
+            None,
+            None,
+            Some(&app.title),
+            Some("Ready"),
+        );
+    }
 }
 
 /// Notices that a turn of the orchestrator has ended, however it did.
@@ -133,6 +156,7 @@ fn follow_own_turn(app: &mut AppState) {
         // Nobody waits for these any more. The reports come with a wake instead.
         app.team.calls.clear();
         app.team.labels.clear();
+        app.team.turn_handed_off = false;
         let turn = app.turns.iter().rev().find(|t| t.id == ended);
         app.team.held = turn.is_some_and(|t| t.completed && t.status != "completed");
     }
@@ -221,6 +245,7 @@ pub(super) fn reports_for_turn(app: &mut AppState, prompt: &str) -> String {
         return String::new();
     }
     app.team.held = false;
+    app.team.turn_handed_off = false;
     app.team.given.clear();
     // A command of the harness has to come first in the prompt.
     if prompt.starts_with('/') {
@@ -435,6 +460,7 @@ fn answer_calls(app: &mut AppState, client: &BridgeClient, tx: &Tx, now: Instant
             parts.push(report::join(&reports));
         }
         if let Some(running) = app.team.still_running(Some(&call.workers)) {
+            app.team.turn_handed_off = true;
             parts.push(format!("{running}. End your turn; reports wake you."));
         }
         answer_call(
@@ -634,6 +660,7 @@ fn new_worker(
         pane_kept: false,
         last_edits: None,
         told: 0,
+        looked: 0,
         hinted: Default::default(),
         labels: Vec::new(),
     }
@@ -716,6 +743,7 @@ fn message(
     let running = worker.app.is_running;
     worker.stopped_by_call = false;
     worker.told = 0;
+    worker.looked = 0;
     if without_user && worker.total_turns() >= max_turns {
         return Err(format!(
             "{} has had {max_turns} turns, the most without a user. Finish without it.",
@@ -1759,8 +1787,7 @@ pub(super) fn view_worker(app: &mut AppState, row: &SubagentState, use_hook: boo
     let _ = persist_session_sync(&mut worker.app);
     worker.pane_opened = Some(Instant::now());
     worker.pane_kept = true;
-    app.active_subagent_hooks.insert(row.id.clone());
-    spawn_subagent_hook(app, row, "open", tx, true);
+    spawn_subagent_hook_open(app, row, tx);
 }
 
 // ---- Leaving and coming back ----
@@ -1925,6 +1952,7 @@ pub(super) fn restore_workers(
             pane_kept: false,
             last_edits: None,
             told: 0,
+            looked: 0,
             hinted: Default::default(),
             labels: Vec::new(),
         };
@@ -2012,7 +2040,13 @@ pub(super) fn run_team_command(arg: &str, app: &mut AppState, client: &BridgeCli
             app.set_toast(format!("Stopping {only}…"));
         }
         "close" => close_by_user(app, &only, client, tx),
-        "view" => show_worker(app, &session_id),
+        "view" => {
+            if app.subagents.iter().any(|s| s.id == session_id) {
+                open_subagent_action(&session_id, app, tx, true);
+            } else {
+                show_worker(app, &session_id);
+            }
+        }
         _ => {
             let mode = if action == "ask" {
                 MessageMode::Ask
@@ -2027,7 +2061,15 @@ pub(super) fn run_team_command(arg: &str, app: &mut AppState, client: &BridgeCli
             };
             match message(app, call, true, client) {
                 // The answer is to be seen there.
-                Ok(_) if action == "ask" => show_worker(app, &session_id),
+                Ok(_) if action == "ask" => {
+                    if !app.open_subagent_panes.contains(&session_id) {
+                        if app.subagents.iter().any(|s| s.id == session_id) {
+                            open_subagent_action(&session_id, app, tx, true);
+                        } else {
+                            show_worker(app, &session_id);
+                        }
+                    }
+                }
                 Ok(_) => app.set_toast(format!("Sent to {only} — /team view {only}")),
                 Err(problem) => app.set_toast(problem),
             }

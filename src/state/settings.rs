@@ -65,15 +65,19 @@ pub const MAX_MEDIA_RESYNC_DELAY_MS: u64 = 1000;
 pub const DEFAULT_BG_TERMINAL_MAX_LINES: usize = 12;
 pub const MIN_BG_TERMINAL_MAX_LINES: usize = 4;
 pub const MAX_BG_TERMINAL_MAX_LINES: usize = 30;
-pub const DEFAULT_MAX_VISIBLE_BG_TASKS: usize = 4;
-pub const MIN_MAX_VISIBLE_BG_TASKS: usize = 1;
-pub const MAX_MAX_VISIBLE_BG_TASKS: usize = 12;
 pub const DEFAULT_OPEN_HOOK_TIMEOUT_MS: u64 = 1200;
 pub const MIN_OPEN_HOOK_TIMEOUT_MS: u64 = 100;
 pub const MAX_OPEN_HOOK_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_AUTO_RESUME_MAX_RETRIES: usize = 3;
 pub const MIN_AUTO_RESUME_MAX_RETRIES: usize = 0;
-pub const MAX_AUTO_RESUME_MAX_RETRIES: usize = 10;
+pub const MAX_AUTO_RESUME_MAX_RETRIES: usize = 120;
+
+/// Removed settings that older `settings.json` files may still contain.
+/// Normal loading ignores them, and `eixo customize check` reports a note instead of failing.
+pub const DEPRECATED_SETTINGS: &[(&str, &str)] = &[(
+    "max_visible_bg_tasks",
+    "was removed because the background panel now sizes and scrolls itself. You can delete it from settings.json",
+)];
 pub const DEFAULT_TEAM_MAX_WORKERS: usize = 4;
 pub const DEFAULT_TEAM_AUTO_OPEN_PANES: usize = 2;
 pub const MAX_TEAM_WORKERS: usize = 12;
@@ -256,10 +260,6 @@ fn default_bg_terminal_max_lines() -> usize {
     DEFAULT_BG_TERMINAL_MAX_LINES
 }
 
-fn default_max_visible_bg_tasks() -> usize {
-    DEFAULT_MAX_VISIBLE_BG_TASKS
-}
-
 fn default_open_hook_timeout_ms() -> u64 {
     DEFAULT_OPEN_HOOK_TIMEOUT_MS
 }
@@ -351,16 +351,18 @@ pub fn clamp_bg_terminal_max_lines(lines: usize) -> usize {
     lines.clamp(MIN_BG_TERMINAL_MAX_LINES, MAX_BG_TERMINAL_MAX_LINES)
 }
 
-pub fn clamp_max_visible_bg_tasks(n: usize) -> usize {
-    n.clamp(MIN_MAX_VISIBLE_BG_TASKS, MAX_MAX_VISIBLE_BG_TASKS)
-}
-
 pub fn clamp_open_hook_timeout_ms(ms: u64) -> u64 {
     ms.clamp(MIN_OPEN_HOOK_TIMEOUT_MS, MAX_OPEN_HOOK_TIMEOUT_MS)
 }
 
 pub fn clamp_auto_resume_max_retries(n: usize) -> usize {
     n.clamp(MIN_AUTO_RESUME_MAX_RETRIES, MAX_AUTO_RESUME_MAX_RETRIES)
+}
+
+pub fn deprecated_setting_notice(key: &str) -> Option<&'static str> {
+    DEPRECATED_SETTINGS
+        .iter()
+        .find_map(|(k, notice)| (*k == key).then_some(*notice))
 }
 
 pub fn normalize_open_fallback(raw: &str) -> String {
@@ -781,9 +783,6 @@ pub struct Settings {
     /// Maximum output lines shown inside the built-in bottom background terminal drawer (4–30).
     #[serde(default = "default_bg_terminal_max_lines")]
     pub bg_terminal_max_lines: usize,
-    /// Maximum background task rows stacked above the status bar before summarizing overflow (1–12).
-    #[serde(default = "default_max_visible_bg_tasks")]
-    pub max_visible_bg_tasks: usize,
     /// Optional external shell command hook to view subagents read-only instead of the built-in expanding viewer.
     /// Supports `{log_file}`, `{subagent_id}`, `{task_id}`, `{kind}`, `{label}`, `{model}`, `{prompt}`, `{cwd}`, `{session_id}`, `{driver}`, `{action}`
     /// and matching `EIXO_SUBAGENT_*` / `EIXO_BG_*` environment variables (empty = built-in).
@@ -960,7 +959,6 @@ impl Default for Settings {
             background_task_hook: String::new(),
             background_task_hook_auto: false,
             bg_terminal_max_lines: DEFAULT_BG_TERMINAL_MAX_LINES,
-            max_visible_bg_tasks: DEFAULT_MAX_VISIBLE_BG_TASKS,
             subagent_hook: String::new(),
             subagent_hook_auto: false,
             open_text_in_modal: true,
@@ -1028,7 +1026,6 @@ impl Settings {
         self.media_resync_delay_ms = clamp_media_resync_delay_ms(self.media_resync_delay_ms);
         self.background_task_hook = self.background_task_hook.trim().to_string();
         self.bg_terminal_max_lines = clamp_bg_terminal_max_lines(self.bg_terminal_max_lines);
-        self.max_visible_bg_tasks = clamp_max_visible_bg_tasks(self.max_visible_bg_tasks);
         self.subagent_hook = self.subagent_hook.trim().to_string();
         self.open_hook = self.open_hook.trim().to_string();
         self.open_hook_timeout_ms = clamp_open_hook_timeout_ms(self.open_hook_timeout_ms);
@@ -1594,7 +1591,6 @@ mod tests {
         assert!(parsed.background_task_hook.is_empty());
         assert!(!parsed.background_task_hook_auto);
         assert_eq!(parsed.bg_terminal_max_lines, DEFAULT_BG_TERMINAL_MAX_LINES);
-        assert_eq!(parsed.max_visible_bg_tasks, DEFAULT_MAX_VISIBLE_BG_TASKS);
         assert_eq!(
             parsed.media_min_visible_rows,
             DEFAULT_MEDIA_MIN_VISIBLE_ROWS
@@ -1602,10 +1598,18 @@ mod tests {
         assert_eq!(parsed.media_resync_delay_ms, DEFAULT_MEDIA_RESYNC_DELAY_MS);
         assert_eq!(parsed.media_max_edge_px, DEFAULT_MEDIA_MAX_EDGE_PX);
         assert!(parsed.auto_resume_on_error);
+        assert_eq!(DEFAULT_AUTO_RESUME_MAX_RETRIES, 3);
         assert_eq!(
             parsed.auto_resume_max_retries,
             DEFAULT_AUTO_RESUME_MAX_RETRIES
         );
+        // Explicit retry budgets within 0..=120 (including 0, 30, 120) are preserved; larger values clamp.
+        for (raw, expected) in [(0usize, 0usize), (30, 30), (120, 120), (999, 120)] {
+            let explicit: Settings =
+                serde_json::from_str(&format!(r#"{{"auto_resume_max_retries": {raw}}}"#))
+                    .expect("parse explicit retries");
+            assert_eq!(explicit.normalized().auto_resume_max_retries, expected);
+        }
         assert!(parsed.auto_resume_on_usage_limit);
         assert_eq!(
             parsed.compaction_for("claudeAgent"),
@@ -1704,7 +1708,6 @@ mod tests {
             background_task_hook: "  tmux split-window -v \"tail -n +1 -f {log_file}\"  ".into(),
             background_task_hook_auto: true,
             bg_terminal_max_lines: 99,
-            max_visible_bg_tasks: 0,
             subagent_hook: "  zellij run -- tail -n +1 -f {log_file}  ".into(),
             subagent_hook_auto: true,
             ..Settings::default()
@@ -1719,12 +1722,17 @@ mod tests {
         );
         assert!(loaded.background_task_hook_auto);
         assert_eq!(loaded.bg_terminal_max_lines, MAX_BG_TERMINAL_MAX_LINES);
-        assert_eq!(loaded.max_visible_bg_tasks, MIN_MAX_VISIBLE_BG_TASKS);
         assert_eq!(
             loaded.subagent_hook,
             "zellij run -- tail -n +1 -f {log_file}"
         );
         assert!(loaded.subagent_hook_auto);
+
+        // Legacy settings.json with removed max_visible_bg_tasks still loads cleanly.
+        let legacy: Settings =
+            serde_json::from_str(r#"{"max_visible_bg_tasks": 4, "bg_terminal_max_lines": 16}"#)
+                .expect("legacy settings parse");
+        assert_eq!(legacy.bg_terminal_max_lines, 16);
 
         // Open settings round-trip and normalize cleanly.
         let open_cfg = Settings {

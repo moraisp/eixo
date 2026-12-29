@@ -73,6 +73,15 @@ impl Ui {
                             .min(max_scroll);
                     }
                 } else if matches!(app.overlay, Overlay::None)
+                    && app.bg_panel_expanded
+                    && app.bg_list_viewport > 0
+                    && app.bg_list_total > app.bg_list_viewport
+                    && last_areas
+                        .as_ref()
+                        .is_some_and(|a| rect_contains(a.bg_panel, m.column, m.row))
+                {
+                    app.bg_list_scroll = app.bg_list_scroll.saturating_sub(wheel_lines);
+                } else if matches!(app.overlay, Overlay::None)
                     && last_areas
                         .as_ref()
                         .is_some_and(|a| rect_contains(a.status_drawer, m.column, m.row))
@@ -136,6 +145,19 @@ impl Ui {
                     if app.bg_terminal_scroll == 0 {
                         app.bg_terminal_follow_tail = true;
                     }
+                } else if matches!(app.overlay, Overlay::None)
+                    && app.bg_panel_expanded
+                    && app.bg_list_viewport > 0
+                    && app.bg_list_total > app.bg_list_viewport
+                    && last_areas
+                        .as_ref()
+                        .is_some_and(|a| rect_contains(a.bg_panel, m.column, m.row))
+                {
+                    let max_scroll = app.bg_list_total.saturating_sub(app.bg_list_viewport);
+                    app.bg_list_scroll = app
+                        .bg_list_scroll
+                        .saturating_add(wheel_lines)
+                        .min(max_scroll);
                 } else if matches!(app.overlay, Overlay::None)
                     && last_areas
                         .as_ref()
@@ -365,12 +387,16 @@ impl Ui {
                                 app.todos_expanded = Some(next);
                                 ds.suppress_up = true;
                             }
+                            UiHit::ToggleBgPanel => {
+                                app.toggle_bg_panel();
+                                ds.suppress_up = true;
+                            }
                             UiHit::ToggleStatusDrawer => {
                                 toggle_status_drawer(app, client, tx);
                                 ds.suppress_up = true;
                             }
                             UiHit::OpenBackgroundTask(task_id) => {
-                                open_background_task_action(&task_id, app, client, tx, false);
+                                open_background_task_action(&task_id, app, client, tx, true);
                                 ds.suppress_up = true;
                             }
                             UiHit::KillBackgroundTask(task_id) => {
@@ -378,12 +404,7 @@ impl Ui {
                                 ds.suppress_up = true;
                             }
                             UiHit::OpenSubagent(subagent_id) => {
-                                let use_hook = app
-                                    .subagents
-                                    .iter()
-                                    .find(|s| s.id == subagent_id)
-                                    .is_some_and(|s| s.external || s.worker);
-                                open_subagent_action(&subagent_id, app, tx, use_hook);
+                                open_subagent_action(&subagent_id, app, tx, true);
                                 ds.suppress_up = true;
                             }
                             UiHit::KillSubagent(subagent_id) => {

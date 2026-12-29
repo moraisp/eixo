@@ -355,6 +355,16 @@ pub(super) fn apply_bridge_event(
                 {
                     app.activity = ActivityState::Idle;
                     app.activity_detail = None;
+                    if proto.is_working() && !(app.role == PaneRole::Main && app.team.will_wake()) {
+                        proto.report_status(
+                            OscState::Idle,
+                            &app.osc_app,
+                            None,
+                            None,
+                            Some(&app.title),
+                            Some("Ready"),
+                        );
+                    }
                 }
             }
         }
@@ -1248,25 +1258,7 @@ pub(super) fn apply_bridge_event(
                     proto.report_subagent(&sa.id, OscState::Clear, &app.osc_app, None, None);
                 }
             }
-            if status == "failed" {
-                proto.report_status(
-                    OscState::Error,
-                    &app.osc_app,
-                    None,
-                    None,
-                    Some(&app.title),
-                    Some("Turn failed"),
-                );
-            } else {
-                proto.report_status(
-                    OscState::Done,
-                    &app.osc_app,
-                    None,
-                    None,
-                    Some(&app.title),
-                    Some("Done"),
-                );
-            }
+            let team_waiting = team_waiting_after_turn(app, status);
             match app.role {
                 PaneRole::Main => {
                     let c = client.clone();
@@ -1299,6 +1291,54 @@ pub(super) fn apply_bridge_event(
                 }
             } else if status == "completed" {
                 send_queued(app, proto, client, tx);
+            }
+            if !app.is_running {
+                if status == "failed" {
+                    proto.report_status(
+                        OscState::Error,
+                        &app.osc_app,
+                        None,
+                        None,
+                        Some(&app.title),
+                        Some("Turn failed"),
+                    );
+                } else if team_waiting {
+                    proto.report_status(
+                        OscState::Working,
+                        &app.osc_app,
+                        None,
+                        None,
+                        Some(&app.title),
+                        Some("Waiting on executors"),
+                    );
+                } else if status == "completed" && app.pending_background_tasks > 0 {
+                    proto.report_status(
+                        OscState::Working,
+                        &app.osc_app,
+                        None,
+                        None,
+                        Some(&app.title),
+                        Some("Waiting on background tasks"),
+                    );
+                } else if app.role == PaneRole::Viewer {
+                    proto.report_status(
+                        OscState::Idle,
+                        &app.osc_app,
+                        None,
+                        None,
+                        Some(&app.title),
+                        Some("Idle"),
+                    );
+                } else {
+                    proto.report_status(
+                        OscState::Done,
+                        &app.osc_app,
+                        None,
+                        None,
+                        Some(&app.title),
+                        Some("Done"),
+                    );
+                }
             }
         }
         "turn.recovery_scheduled" => {
@@ -1345,7 +1385,7 @@ pub(super) fn apply_bridge_event(
             app.activity = ActivityState::Idle;
             app.activity_detail = None;
             proto.report_status(
-                OscState::Done,
+                OscState::Clear,
                 &app.osc_app,
                 None,
                 None,
@@ -1384,6 +1424,29 @@ pub(super) fn apply_bridge_event(
         }
         _ => {}
     }
+}
+
+/// Whether this completed orchestrator turn should stay in `Working` (suppressing a `"Done"`
+/// notification) because it only yielded to wait for executors that will wake it again.
+///
+/// Direct user prompts (and wake turns steered by the user) that do not hand off to executors
+/// still notify when they finish, even while earlier executors continue in the background.
+fn team_waiting_after_turn(app: &AppState, status: &str) -> bool {
+    if app.role != PaneRole::Main || status != "completed" || !app.team.will_wake() {
+        return false;
+    }
+    let from_reports = app.turns.last().is_some_and(|t| {
+        t.user_prompt.is_empty()
+            && t.attachments.is_empty()
+            && !t.team_reports.is_empty()
+            && !t.work_timeline.iter().any(|e| {
+                matches!(
+                    e,
+                    crate::state::app::WorkTimelineEntry::Steer { status, .. } if status != "cancelled"
+                )
+            })
+    });
+    from_reports || app.team.turn_handed_off
 }
 
 /// Adds to the output of a command, of which only the end is kept.

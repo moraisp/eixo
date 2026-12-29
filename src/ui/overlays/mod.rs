@@ -7,11 +7,11 @@ use crate::state::history::SessionIndexEntry;
 use crate::state::plugins::CardInput;
 use crate::state::settings::{
     clamp_bg_terminal_max_lines, clamp_collapse_paste_lines, clamp_collapsed_prompt_lines,
-    clamp_double_esc_force_ms, clamp_max_cached_images, clamp_max_visible_bg_tasks,
-    clamp_media_max_edge_px, clamp_media_max_png_kb, clamp_media_min_visible_rows,
-    clamp_media_resync_delay_ms, clamp_mouse_scroll_lines, clamp_quick_return_secs,
-    clamp_resume_window_turns, clamp_toast_duration_secs, clamp_video_max_frame_kb,
-    clamp_video_preview_fps, clamp_visible_work_items, TeamExecutor, TeamKnob,
+    clamp_double_esc_force_ms, clamp_max_cached_images, clamp_media_max_edge_px,
+    clamp_media_max_png_kb, clamp_media_min_visible_rows, clamp_media_resync_delay_ms,
+    clamp_mouse_scroll_lines, clamp_quick_return_secs, clamp_resume_window_turns,
+    clamp_toast_duration_secs, clamp_video_max_frame_kb, clamp_video_preview_fps,
+    clamp_visible_work_items, TeamExecutor, TeamKnob,
 };
 use crate::ui::attachments::{format_bytes, is_effective_remote_session};
 use crate::ui::keybindings::{
@@ -155,6 +155,7 @@ pub enum UiHit {
     SteerQueued,
     EditQueued,
     ToggleTodos,
+    ToggleBgPanel,
     ToggleStatusDrawer,
     OpenBackgroundTask(String),
     KillBackgroundTask(String),

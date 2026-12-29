@@ -223,7 +223,7 @@ pub(super) fn toggle_single_tool(
                 })
                 .map(|sa| sa.id.clone())
             {
-                open_subagent_action(&sa_id, app, tx, false);
+                open_subagent_action(&sa_id, app, tx, true);
                 return;
             }
         }

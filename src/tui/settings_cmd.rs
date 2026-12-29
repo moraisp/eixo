@@ -448,18 +448,6 @@ pub(super) fn adjust_setting_by_id(
             let (val, _) = setting_value_display(app, id);
             persist_settings_with_toast(app, "Bg terminal height", &val);
         }
-        SettingId::MaxVisibleBgTasks => {
-            let cur = clamp_max_visible_bg_tasks(app.settings.max_visible_bg_tasks);
-            app.settings.max_visible_bg_tasks = step_usize_setting(
-                cur,
-                delta,
-                1,
-                crate::state::settings::MIN_MAX_VISIBLE_BG_TASKS,
-                crate::state::settings::MAX_MAX_VISIBLE_BG_TASKS,
-            );
-            let (val, _) = setting_value_display(app, id);
-            persist_settings_with_toast(app, "Visible bg task rows", &val);
-        }
         SettingId::SubagentHook => {
             if delta == 0 {
                 app.settings_editing_text =
@@ -576,10 +564,25 @@ pub(super) fn adjust_setting_by_id(
             let cur = crate::state::settings::clamp_auto_resume_max_retries(
                 app.settings.auto_resume_max_retries,
             );
+            let step = if delta > 0 {
+                if cur < 10 {
+                    1
+                } else if cur < 60 {
+                    5
+                } else {
+                    10
+                }
+            } else if cur <= 10 {
+                1
+            } else if cur <= 60 {
+                5
+            } else {
+                10
+            };
             app.settings.auto_resume_max_retries = step_usize_setting(
                 cur,
                 delta,
-                1,
+                step,
                 crate::state::settings::MIN_AUTO_RESUME_MAX_RETRIES,
                 crate::state::settings::MAX_AUTO_RESUME_MAX_RETRIES,
             );
@@ -997,16 +1000,6 @@ pub(super) fn handle_settings_command(arg: &str, app: &mut AppState, client: &Br
                 None => app.set_toast("Usage: /settings bg_terminal_max_lines <4..30>"),
             }
         }
-        "max_visible_bg_tasks" | "max-visible-bg-tasks" => {
-            match val.as_deref().and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) => {
-                    app.settings.max_visible_bg_tasks = clamp_max_visible_bg_tasks(n);
-                    let (d, _) = setting_value_display(app, SettingId::MaxVisibleBgTasks);
-                    persist_settings_with_toast(app, "Visible bg task rows", &d);
-                }
-                None => app.set_toast("Usage: /settings max_visible_bg_tasks <1..12>"),
-            }
-        }
         "subagent_hook" | "subagent-hook" | "agent_hook" | "agent-hook" => {
             if raw_rest.is_empty() {
                 let cur = app.settings.subagent_hook.trim();
@@ -1214,7 +1207,7 @@ pub(super) fn handle_settings_command(arg: &str, app: &mut AppState, client: &Br
                     persist_settings_with_toast(app, "Auto-resume max retries", &d);
                     sync_recovery_config(app, client);
                 }
-                Err(()) => app.set_toast("Usage: /settings auto_resume_max_retries <0..10|off>"),
+                Err(()) => app.set_toast("Usage: /settings auto_resume_max_retries <0..120|off>"),
             }
         }
         "auto_resume_on_usage_limit" | "auto-resume-on-usage-limit" | "auto_resume_quota" => {

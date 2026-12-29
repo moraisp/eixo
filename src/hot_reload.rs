@@ -143,6 +143,8 @@ pub struct HotReloadSnapshot {
     pub todos: Vec<TodoItem>,
     #[serde(default)]
     pub todos_expanded: Option<bool>,
+    #[serde(default = "default_true")]
+    pub bg_panel_expanded: bool,
     #[serde(default)]
     pub status_bar_expanded: bool,
     #[serde(default)]
@@ -243,6 +245,7 @@ impl HotReloadSnapshot {
             hidden_earlier_turns: app.hidden_earlier_turns,
             todos: app.todos.clone(),
             todos_expanded: app.todos_expanded,
+            bg_panel_expanded: app.bg_panel_expanded,
             status_bar_expanded: app.status_bar_expanded,
             subagents: app.subagents.clone(),
             active_subagent_hooks: app.active_subagent_hooks.iter().cloned().collect(),
@@ -312,6 +315,7 @@ impl HotReloadSnapshot {
         app.hidden_earlier_turns = self.hidden_earlier_turns;
         app.todos = self.todos.clone();
         app.todos_expanded = self.todos_expanded;
+        app.bg_panel_expanded = self.bg_panel_expanded;
         app.status_bar_expanded = self.status_bar_expanded;
         app.subagents = self.subagents.clone();
         app.active_subagent_hooks = self.active_subagent_hooks.iter().cloned().collect();

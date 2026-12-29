@@ -488,6 +488,7 @@ fn hook_failure(
     id: &str,
     is_subagent: bool,
     opens: bool,
+    remove_active_hook: bool,
 ) -> impl FnOnce(String) -> InternalMsg + Send + 'static {
     let id = id.to_string();
     move |error| {
@@ -497,8 +498,32 @@ fn hook_failure(
         InternalMsg::TaskHookFailed {
             id,
             is_subagent,
+            remove_active_hook,
             error,
         }
+    }
+}
+
+/// Clears hook tracking for a failed first open so stale state never remains even if an overlay is open.
+/// Pre-existing active hooks and panes (`remove_active_hook == false`) are preserved on a failed re-open.
+pub(super) fn clear_failed_task_hook(
+    id: &str,
+    is_subagent: bool,
+    remove_active_hook: bool,
+    app: &mut AppState,
+) {
+    if !remove_active_hook {
+        return;
+    }
+    if is_subagent {
+        app.open_subagent_panes.remove(id);
+        app.active_subagent_hooks.remove(id);
+        if let Some(worker) = app.team.by_session_mut(id) {
+            worker.pane_opened = None;
+            worker.pane_kept = false;
+        }
+    } else {
+        app.active_bg_hooks.remove(id);
     }
 }
 
@@ -511,12 +536,6 @@ pub(super) fn open_without_task_hook(
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
     if is_subagent {
-        app.open_subagent_panes.remove(id);
-        if let Some(worker) = app.team.by_session_mut(id) {
-            worker.pane_opened = None;
-            worker.pane_kept = false;
-            app.active_subagent_hooks.remove(id);
-        }
         // Opening it again would close it.
         if app.open_subagent_id.as_deref() != Some(id) {
             open_subagent_action(id, app, tx, false);
@@ -552,13 +571,33 @@ pub(super) fn spawn_bg_task_hook(
     tx: &mpsc::UnboundedSender<InternalMsg>,
     opens: bool,
 ) {
+    spawn_bg_task_hook_inner(app, task, action, tx, opens, false);
+}
+
+pub(super) fn spawn_bg_task_hook_open(
+    app: &mut AppState,
+    task: &BackgroundTaskItem,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let was_new = app.active_bg_hooks.insert(task.task_id.clone());
+    spawn_bg_task_hook_inner(app, task, "open", tx, true, was_new);
+}
+
+fn spawn_bg_task_hook_inner(
+    app: &mut AppState,
+    task: &BackgroundTaskItem,
+    action: &str,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+    opens: bool,
+    remove_active_on_fail: bool,
+) {
     let template = app.settings.background_task_hook.trim();
     if template.is_empty() {
         return;
     }
     let values = bg_task_hook_values(app, task, action);
     let hook = Hook::new(template, "EIXO_BG_", &values, &app.cwd);
-    let on_failure = hook_failure(&task.task_id, false, opens);
+    let on_failure = hook_failure(&task.task_id, false, opens, remove_active_on_fail);
     enqueue_hook(app, hook, on_failure, tx);
     if opens {
         app.set_toast(format!("Opening bg task via hook: {}", task.label));
@@ -771,13 +810,29 @@ pub(super) fn open_background_task_action(
         return;
     };
 
-    if use_hook && !app.settings.background_task_hook.trim().is_empty() {
-        spawn_bg_task_hook(app, &task, "open", tx, true);
-        return;
+    if task.kind == "subagent" {
+        if let Some(sa_id) = app
+            .subagents
+            .iter()
+            .find(|sa| {
+                sa.id == task.task_id
+                    || sa.native_task_id.as_deref() == Some(task.task_id.as_str())
+                    || sa.child_thread_id.as_deref() == Some(task.task_id.as_str())
+            })
+            .map(|sa| sa.id.clone())
+        {
+            open_subagent_action(&sa_id, app, tx, use_hook);
+            return;
+        }
     }
 
     if app.open_bg_task_id.as_deref() == Some(task_id) {
         app.close_bg_terminal();
+        return;
+    }
+
+    if use_hook && !app.settings.background_task_hook.trim().is_empty() {
+        spawn_bg_task_hook_open(app, &task, tx);
         return;
     }
 
@@ -877,13 +932,13 @@ pub(super) fn toggle_bg_terminal_action(
         return;
     }
     if let Some(sa) = app.subagents.iter().find(|s| s.in_bar()).cloned() {
-        open_subagent_action(&sa.id, app, tx, false);
+        open_subagent_action(&sa.id, app, tx, true);
         return;
     }
     if let Some(first) = app.background_tasks.first().cloned() {
-        open_background_task_action(&first.task_id, app, client, tx, false);
+        open_background_task_action(&first.task_id, app, client, tx, true);
     } else if let Some(sa) = app.subagents.last().cloned() {
-        open_subagent_action(&sa.id, app, tx, false);
+        open_subagent_action(&sa.id, app, tx, true);
     } else {
         app.set_toast("No active background tasks or subagents");
     }
@@ -919,6 +974,26 @@ pub(super) fn spawn_subagent_hook(
     tx: &mpsc::UnboundedSender<InternalMsg>,
     opens: bool,
 ) {
+    spawn_subagent_hook_inner(app, sa, action, tx, opens, false);
+}
+
+pub(super) fn spawn_subagent_hook_open(
+    app: &mut AppState,
+    sa: &SubagentState,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let was_new = app.active_subagent_hooks.insert(sa.id.clone());
+    spawn_subagent_hook_inner(app, sa, "open", tx, true, was_new);
+}
+
+fn spawn_subagent_hook_inner(
+    app: &mut AppState,
+    sa: &SubagentState,
+    action: &str,
+    tx: &mpsc::UnboundedSender<InternalMsg>,
+    opens: bool,
+    remove_active_on_fail: bool,
+) {
     let template = app.settings.subagent_hook.trim();
     if template.is_empty() {
         return;
@@ -950,7 +1025,7 @@ pub(super) fn spawn_subagent_hook(
         hook,
         sa.id.clone(),
         action.to_string(),
-        hook_failure(&sa.id, true, opens),
+        hook_failure(&sa.id, true, opens, remove_active_on_fail),
         tx,
     );
     if opens {
@@ -968,17 +1043,17 @@ pub(super) fn open_subagent_action(
         app.set_toast("Subagent not found");
         return;
     };
+    if app.open_subagent_id.as_deref() == Some(subagent_id) {
+        app.close_bg_terminal();
+        return;
+    }
     let use_hook = use_hook && !app.settings.subagent_hook.trim().is_empty();
     if sa.worker {
         view_worker(app, &sa, use_hook, tx);
         return;
     }
     if use_hook {
-        spawn_subagent_hook(app, &sa, "open", tx, true);
-        return;
-    }
-    if app.open_subagent_id.as_deref() == Some(subagent_id) {
-        app.close_bg_terminal();
+        spawn_subagent_hook_open(app, &sa, tx);
         return;
     }
     app.open_subagent_viewer(sa.id);
@@ -1109,7 +1184,16 @@ pub(super) fn handle_bg_command(
                     .or_else(|| app.background_tasks.first().map(|t| t.task_id.clone()))
             };
             if let Some(tid) = target_id {
-                open_background_task_action(&tid, app, client, tx, true);
+                if let Some(task) = app
+                    .background_tasks
+                    .iter()
+                    .find(|t| t.task_id == tid)
+                    .cloned()
+                {
+                    spawn_bg_task_hook_open(app, &task, tx);
+                } else {
+                    app.set_toast("Background task is no longer running");
+                }
             } else {
                 app.set_toast("No matching background task to open");
             }
@@ -1121,7 +1205,7 @@ pub(super) fn handle_bg_command(
                     .and_then(|i| app.background_tasks.get(i))
                     .cloned()
                 {
-                    open_background_task_action(&task.task_id, app, client, tx, false);
+                    open_background_task_action(&task.task_id, app, client, tx, true);
                 } else {
                     app.set_toast(format!(
                         "No background task #{n} ({} active)",

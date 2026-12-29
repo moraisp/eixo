@@ -33,6 +33,7 @@ pub struct LayoutAreas {
     pub composer: Rect,
     pub composer_text_rect: Rect,
     pub status_drawer: Rect,
+    pub bg_panel: Rect,
     pub bg_terminal: Rect,
     /// The card of the request that waits. Empty if there is none.
     pub request_card: Rect,
@@ -347,6 +348,7 @@ pub fn render_app(
         composer_text_rect,
         status_drawer,
         request_card,
+        bg_panel: chunks[3],
         bg_terminal,
         scroll_y,
         prompt_indices,

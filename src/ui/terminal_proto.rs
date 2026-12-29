@@ -393,6 +393,10 @@ impl TerminalProto {
         self.last_state == OscState::Blocked
     }
 
+    pub fn is_working(&self) -> bool {
+        self.last_state == OscState::Working
+    }
+
     /// Reports that something waits for the user. `notifies` also if something else did already.
     pub fn report_blocked(
         &mut self,

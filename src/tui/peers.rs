@@ -29,7 +29,7 @@ pub(super) fn on_peers_call(
     worker.labels.push((text("name").to_string(), label));
     label_calls(&mut worker.labels, &mut worker.app);
     let result = PeersCall::parse(&args).and_then(|call| match call {
-        PeersCall::Look => Ok(Some(look(&app.team, &from))),
+        PeersCall::Look => Ok(Some(look(&mut app.team, &from))),
         PeersCall::Tell { to, text } => tell(app, &from, &to, text, client).map(Some),
         PeersCall::Wait { to } => wait(app, &from, &to, text("callId")),
     });
@@ -43,15 +43,31 @@ pub(super) fn on_peers_call(
     answer_call(client, tx, session_id, call_id, &text, is_error, Vec::new());
 }
 
-fn look(team: &Team, from: &str) -> String {
-    let others = team.workers.iter().filter(|w| w.id != from);
-    let entries: Vec<String> = others
+const LOOK_POLL_NUDGE_AT: usize = 3;
+
+fn look(team: &mut Team, from: &str) -> String {
+    let any_active = team
+        .workers
+        .iter()
+        .any(|w| w.id != from && w.state().is_active());
+    let entries: Vec<String> = team
+        .workers
+        .iter()
+        .filter(|w| w.id != from)
         .map(|w| report::for_peer(w, SAID_WHEN_LOOKING))
         .collect();
     if entries.is_empty() {
         return "No other executor is open.".into();
     }
-    entries.join("\n\n")
+    let looked = team.worker_mut(from).map_or(0, |w| {
+        w.looked += 1;
+        w.looked
+    });
+    let mut text = entries.join("\n\n");
+    if any_active && looked >= LOOK_POLL_NUDGE_AT {
+        text.push_str("\n\nTip: use `peers` wait instead of polling with `look`.");
+    }
+    text
 }
 
 /// The executor that `from` means, which has to be another one.

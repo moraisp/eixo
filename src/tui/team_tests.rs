@@ -402,6 +402,24 @@ async fn an_executor_wakes_one_that_is_done_but_not_one_that_was_stopped() {
 }
 
 #[tokio::test]
+async fn repeated_look_while_sibling_runs_nudges_towards_wait() {
+    let (mut pane, first, second) = Pane::with_two("team-peers-look-nudge").await;
+    for (id, expect_tip) in [("l1", false), ("l2", false), ("l3", true)] {
+        pane.peers(&second, id, json!({ "action": "look" }));
+        let text = pane.answer(id).await;
+        assert_eq!(
+            text.contains("use `peers` wait instead of polling"),
+            expect_tip,
+            "{id}: {text}"
+        );
+    }
+    pane.finish(&first, "Done.");
+    pane.settle().await;
+    pane.peers(&second, "l4", json!({ "action": "look" }));
+    assert!(!pane.answer("l4").await.contains("instead of polling"));
+}
+
+#[tokio::test]
 async fn a_slow_executor_wakes_the_orchestrator() {
     let mut pane = Pane::leading("team-wake").await;
     pane.ui.app.settings.team_inline_wait_secs = 0;
@@ -1185,14 +1203,86 @@ async fn an_idle_executor_makes_room_for_the_pane_of_another() {
     assert_eq!(shown.last().unwrap(), "open c 1", "{shown:?}");
     std::fs::remove_file(&log).unwrap();
 
-    // Without a terminal for the pane, the executor is shown here.
+    // Without a terminal for the pane, a failed first open (worker `b` has no pane yet)
+    // cleans up worker pane state and falls back to showing the executor inline.
     pane.ui.app.settings.subagent_hook = "exit 1".into();
-    open_subagent_action(&c, &mut pane.ui.app, &pane.ui.tx, true);
+    assert!(!pane.ui.app.active_subagent_hooks.contains(&b));
+    open_subagent_action(&b, &mut pane.ui.app, &pane.ui.tx, true);
     while pane.ui.app.team.viewed.is_none() {
         pane.settle().await;
     }
-    let worker = pane.ui.app.team.by_session(&c).unwrap();
-    assert!(!worker.pane_kept && worker.pane_opened.is_none());
+    let worker_b = pane.ui.app.team.by_session(&b).unwrap();
+    assert!(!worker_b.pane_kept && worker_b.pane_opened.is_none());
+    assert!(!pane.ui.app.active_subagent_hooks.contains(&b));
+
+    // When an overlay (such as Help) is open, a failed first open on `b` still clears worker
+    // tracking without hijacking the foreground overlay or switching the viewed worker.
+    pane.ui.app.team.viewed = None;
+    pane.ui.app.status_toast = None;
+    pane.ui.app.open_subagent_panes.insert(b.clone());
+    open_subagent_action(&b, &mut pane.ui.app, &pane.ui.tx, true);
+    pane.ui.app.overlay = Overlay::Help;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pane
+        .ui
+        .app
+        .active_toast()
+        .is_some_and(|s| s.contains("Hook failed"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for worker hook failure toast"
+        );
+        pane.settle().await;
+    }
+    let worker_b = pane.ui.app.team.by_session(&b).unwrap();
+    assert_eq!(pane.ui.app.overlay, Overlay::Help);
+    assert!(pane.ui.app.team.viewed.is_none());
+    assert!(!worker_b.pane_kept && worker_b.pane_opened.is_none());
+    assert!(!pane.ui.app.active_subagent_hooks.contains(&b));
+    assert!(!pane.ui.app.open_subagent_panes.contains(&b));
+
+    // In contrast, a failed re-open on `c` (which already has an active pane) preserves its
+    // pre-existing pane state and active hook instead of clearing them.
+    pane.ui.app.status_toast = None;
+    pane.ui.app.open_subagent_panes.insert(c.clone());
+    assert!(pane.ui.app.active_subagent_hooks.contains(&c));
+    open_subagent_action(&c, &mut pane.ui.app, &pane.ui.tx, true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pane
+        .ui
+        .app
+        .active_toast()
+        .is_some_and(|s| s.contains("Hook failed"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for worker re-open hook failure toast"
+        );
+        pane.settle().await;
+    }
+    let worker_c = pane.ui.app.team.by_session(&c).unwrap();
+    assert_eq!(pane.ui.app.overlay, Overlay::Help);
+    assert!(pane.ui.app.team.viewed.is_none());
+    assert!(worker_c.pane_kept && worker_c.pane_opened.is_some());
+    assert!(pane.ui.app.active_subagent_hooks.contains(&c));
+    assert!(pane.ui.app.open_subagent_panes.contains(&c));
+    pane.ui.app.overlay = Overlay::None;
+
+    // `/team view` uses `subagent_hook` when configured rather than switching inline.
+    pane.ui.app.team.viewed = None;
+    let view_log = std::env::temp_dir().join(format!("eixo-team-view-{}", now_ms()));
+    pane.ui.app.settings.subagent_hook = format!(
+        "echo \"{{action}} ${{EIXO_SUBAGENT_TITLE%% *}}\" >> {}; echo open",
+        view_log.display()
+    );
+    pane.enter("/team view c");
+    pane.settle().await;
+    assert!(pane.ui.app.team.viewed.is_none());
+    assert!(pane.ui.app.hook_runner.flush(Duration::from_secs(5)));
+    let view_logged = std::fs::read_to_string(&view_log).unwrap_or_default();
+    let _ = std::fs::remove_file(&view_log);
+    assert_eq!(view_logged.trim(), "open c");
 }
 
 #[tokio::test]
@@ -1464,4 +1554,220 @@ async fn restored_worker_with_unavailable_history_cannot_open_or_send_turns() {
     assert!(!pane.daemon.has("turn.start"));
 
     drop(held_lease);
+}
+
+fn has_done_notification(sent: &str) -> bool {
+    sent.contains("\x1b]99;")
+        || sent.contains("\x1b]777;notify;")
+        || sent
+            .split("\x1b]9;")
+            .skip(1)
+            .any(|rest| !rest.starts_with("4;"))
+}
+
+fn has_osc7501_done(sent: &str) -> bool {
+    sent.contains("\x1b]7501;state=done")
+}
+
+#[tokio::test]
+async fn team_suppresses_done_on_handoff_and_intermediate_wake_but_notifies_on_user_prompt_and_final_wake(
+) {
+    let mut pane = Pane::leading("team-notify-policy").await;
+    pane.ui.app.settings.team_inline_wait_secs = 0;
+    pane.ui.app.settings.team_wake = "each".into();
+    pane.ui.proto.set_focused(false);
+    let main = pane.main_id();
+
+    // 1. Orchestrator delegates two executors and yields while both still run -> no Done notification.
+    pane.call(
+        "c1",
+        "delegate",
+        json!({ "tasks": ["First task", "Second task"] }),
+    );
+    let (w1, _) = pane.start_worker().await;
+    let (w2, _) = pane.start_worker().await;
+    let answer = pane.answer("c1").await;
+    assert!(
+        answer.contains("End your turn; reports wake you."),
+        "{answer}"
+    );
+
+    pane.ui.proto.sent.borrow_mut().clear();
+    pane.finish(&main, "Waiting on both executors.");
+    pane.settle().await;
+    let after_handoff = pane.ui.proto.sent.borrow().clone();
+    assert!(
+        !has_osc7501_done(&after_handoff) && !has_done_notification(&after_handoff),
+        "handoff yield must not emit Done: {after_handoff:?}"
+    );
+    assert!(pane.ui.proto.is_working());
+
+    // 2. User asks the orchestrator a direct question while executors are still running -> notifies Done.
+    pane.enter("How does auth work?");
+    let user_turn = pane.expect("turn.start").await;
+    pane.daemon.reply(user_turn.id, json!({ "ok": true }));
+    pane.settle().await;
+
+    pane.ui.proto.sent.borrow_mut().clear();
+    pane.finish(&main, "Auth uses signed tokens.");
+    pane.settle().await;
+    let after_user_q = pane.ui.proto.sent.borrow().clone();
+    assert!(
+        has_osc7501_done(&after_user_q) && has_done_notification(&after_user_q),
+        "direct user question must notify Done even while executors run: {after_user_q:?}"
+    );
+
+    // 3. First executor finishes (waking orchestrator while second still runs) -> no Done notification.
+    pane.finish(&w1, "First done.");
+    let wake1 = pane.expect("turn.start").await;
+    pane.daemon.reply(wake1.id, json!({ "ok": true }));
+    pane.settle().await;
+
+    pane.ui.proto.sent.borrow_mut().clear();
+    pane.finish(&main, "Noted first, waiting on second.");
+    pane.settle().await;
+    let after_mid_wake = pane.ui.proto.sent.borrow().clone();
+    assert!(
+        !has_osc7501_done(&after_mid_wake) && !has_done_notification(&after_mid_wake),
+        "intermediate wake with another executor still running must not emit Done: {after_mid_wake:?}"
+    );
+    assert!(pane.ui.proto.is_working());
+
+    // 4. Last executor finishes -> orchestrator summarizes -> notifies Done once.
+    pane.finish(&w2, "Second done.");
+    let wake2 = pane.expect("turn.start").await;
+    pane.daemon.reply(wake2.id, json!({ "ok": true }));
+    pane.settle().await;
+
+    pane.ui.proto.sent.borrow_mut().clear();
+    pane.finish(&main, "All tasks complete.");
+    pane.settle().await;
+    let after_final = pane.ui.proto.sent.borrow().clone();
+    assert!(
+        has_osc7501_done(&after_final) && has_done_notification(&after_final),
+        "final wake after last executor must notify Done: {after_final:?}"
+    );
+
+    history::forget_session(w1);
+    history::forget_session(w2);
+}
+
+#[tokio::test]
+async fn team_notifies_when_executor_question_is_forwarded_to_user() {
+    let mut pane = Pane::leading("team-notify-question").await;
+    pane.ui.app.settings.team_inline_wait_secs = 0;
+    pane.ui.proto.set_focused(false);
+    let main = pane.main_id();
+
+    pane.call("c1", "delegate", json!({ "tasks": ["Ask when unsure"] }));
+    let (worker, _) = pane.start_worker().await;
+    pane.answer("c1").await;
+    pane.finish(&main, "Waiting.");
+    pane.settle().await;
+
+    // Executor asks a question; orchestrator wakes and relays it to the user without answering the executor.
+    let question = json!({ "request": {
+        "id": "q1",
+        "status": "pending",
+        "kind": "question",
+        "isUserInput": true,
+        "title": "Pick database",
+        "questions": [{ "id": "db", "question": "Postgres or SQLite?", "options": [] }],
+    } });
+    pane.daemon
+        .event(&worker, "runtime_request.updated", question);
+    let wake = pane.expect("turn.start").await;
+    pane.daemon.reply(wake.id, json!({ "ok": true }));
+    pane.settle().await;
+
+    pane.ui.proto.sent.borrow_mut().clear();
+    pane.finish(&main, "Do you prefer Postgres or SQLite?");
+    pane.settle().await;
+    let after_relay = pane.ui.proto.sent.borrow().clone();
+    assert!(
+        has_osc7501_done(&after_relay) && has_done_notification(&after_relay),
+        "relaying an unanswered executor question to the user must notify: {after_relay:?}"
+    );
+
+    history::forget_session(worker);
+}
+
+#[tokio::test]
+async fn team_approval_returns_to_working_and_held_team_clears_working() {
+    let mut pane = Pane::leading("team-notify-approval").await;
+    pane.ui.app.settings.team_inline_wait_secs = 0;
+    pane.ui.proto.set_focused(false);
+    let main = pane.main_id();
+
+    pane.call("c1", "delegate", json!({ "tasks": ["Run build"] }));
+    let (worker, _) = pane.start_worker().await;
+    pane.answer("c1").await;
+    pane.finish(&main, "Waiting.");
+    pane.settle().await;
+    assert!(pane.ui.proto.is_working());
+
+    // Executor asks for an approval -> Blocked.
+    let approval = json!({ "request": {
+        "id": "a1", "status": "pending", "kind": "command", "title": "Run cargo test",
+    } });
+    pane.daemon
+        .event(&worker, "runtime_request.updated", approval);
+    pane.settle().await;
+    assert!(pane.ui.proto.is_blocked());
+
+    // User approves -> returns to Working (not Idle) because the executor is still running.
+    pane.key(KeyCode::Char('y'), NONE);
+    let resp = pane.expect("request.respond").await;
+    pane.daemon.reply(resp.id, json!({ "ok": true }));
+    let resolved = json!({ "request": {
+        "id": "a1", "status": "resolved", "kind": "command", "title": "Run cargo test",
+    } });
+    pane.daemon
+        .event(&worker, "runtime_request.updated", resolved);
+    pane.settle().await;
+    assert!(pane.ui.proto.is_working());
+
+    // If the orchestrator is held and the executor finishes without waking it, Working clears cleanly.
+    pane.ui.app.team.held = true;
+    pane.finish(&worker, "Build passed.");
+    pane.settle().await;
+    assert!(!pane.ui.proto.is_working());
+
+    history::forget_session(worker);
+}
+
+#[tokio::test]
+async fn viewer_pane_does_not_emit_osc7501_done() {
+    let mut pane = Pane::ready("team-viewer-no-done").await;
+    pane.ui.app.role = PaneRole::Viewer;
+    pane.ui.app.session_id = "viewed-worker".into();
+    pane.ui.app.is_running = true;
+    pane.ui.proto.set_focused(false);
+
+    pane.ui.proto.sent.borrow_mut().clear();
+    pane.finish("viewed-worker", "Step done.");
+    pane.settle().await;
+    let after_turn = pane.ui.proto.sent.borrow().clone();
+    assert!(
+        !has_osc7501_done(&after_turn) && !has_done_notification(&after_turn),
+        "viewer turn.completed must not emit Done: {after_turn:?}"
+    );
+    assert!(
+        after_turn.contains("\x1b]7501;state=idle"),
+        "{after_turn:?}"
+    );
+
+    pane.ui.proto.sent.borrow_mut().clear();
+    pane.daemon
+        .event("viewed-worker", "session.closed", json!({}));
+    pane.settle().await;
+    let after_close = pane.ui.proto.sent.borrow().clone();
+    assert!(
+        !has_osc7501_done(&after_close) && !has_done_notification(&after_close),
+        "viewer session.closed must not emit Done: {after_close:?}"
+    );
+    assert!(
+        after_close.contains("\x1b]7501;state=clear"),
+        "{after_close:?}"
+    );
 }

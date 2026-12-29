@@ -1909,6 +1909,10 @@ pub struct AppState {
     pub open_bg_task_id: Option<String>,
     pub open_subagent_id: Option<String>,
     pub closed_bg_snapshot: Option<ClosedBgTaskSnapshot>,
+    pub bg_panel_expanded: bool,
+    pub bg_list_scroll: u16,
+    pub bg_list_total: u16,
+    pub bg_list_viewport: u16,
     pub bg_terminal_scroll: u16,
     pub bg_terminal_follow_tail: bool,
     pub bg_terminal_total_lines: u16,
@@ -2677,6 +2681,10 @@ impl AppState {
             open_bg_task_id: None,
             open_subagent_id: None,
             closed_bg_snapshot: None,
+            bg_panel_expanded: true,
+            bg_list_scroll: 0,
+            bg_list_total: 0,
+            bg_list_viewport: 0,
             bg_terminal_scroll: 0,
             bg_terminal_follow_tail: true,
             bg_terminal_total_lines: 0,
@@ -2862,6 +2870,7 @@ impl AppState {
     }
 
     pub fn open_bg_terminal(&mut self, task_id: String) {
+        self.bg_panel_expanded = true;
         self.open_subagent_id = None;
         self.open_bg_task_id = Some(task_id);
         self.bg_terminal_scroll = 0;
@@ -2869,11 +2878,19 @@ impl AppState {
     }
 
     pub fn open_subagent_viewer(&mut self, subagent_id: String) {
+        self.bg_panel_expanded = true;
         self.open_bg_task_id = None;
         self.closed_bg_snapshot = None;
         self.open_subagent_id = Some(subagent_id);
         self.bg_terminal_scroll = 0;
         self.bg_terminal_follow_tail = true;
+    }
+
+    pub fn toggle_bg_panel(&mut self) {
+        self.bg_panel_expanded = !self.bg_panel_expanded;
+        if !self.bg_panel_expanded {
+            self.close_bg_terminal();
+        }
     }
 
     pub fn close_bg_terminal(&mut self) {
