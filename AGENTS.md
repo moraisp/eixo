@@ -16,6 +16,7 @@ How the parts fit together: `docs/architecture.md`.
   - `permissionPolicy.ts`: decides every request. `permissionHook.ts`: the hook of Cursor and agy. `secrets.ts`: runs commands that need a password. `credentials.ts`: sign-ins taken over from other apps.
   - `clientTools.ts`: passes tool calls to the client that offered the tools. `leanHarness.ts`: starts Claude with fewer tools. Neither knows what a team is.
   - `mcpEndpoint.ts`: the MCP server that harnesses call. `subagentTracker.ts`, `commandOutput.ts`: what subagents do and commands print. `backgroundTasks.ts`: the list of `/bg`, `agyCommands.ts`: finds and ends the process of a command that Antigravity runs. `usage.ts`: costs and quotas.
+- `scripts/video/`: makes the demonstration video from the release binary, its daemon and harnesses that answer from a script. `story/storyboard.mjs` has the scenes. How: `scripts/video/README.md`.
 - `scripts/upstream.sh`: gets, updates and reports the provider layer. `vendor/UPSTREAM` pins its commit; after an `update`, commit that file. `scripts/install.sh`: from a clone, or from nothing (`curl … | bash`), to a running `eixo`.
 
 ## Rules that hold everywhere

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+[Watch the demo](README.md#eixo) to see agents build a tide clock, catch a bug and roll back a quick fix. The [recording scripts](scripts/video/README.md) run the real UI and daemon with scripted replies. No provider account is needed.
+
 ### Work across agents
 
 - **See who needs you.** The [Agents panel](assets/screenshots/agents.png) puts active tasks first and counts running, blocked and idle agents. Scroll through a long team or click the header to collapse it to one line.

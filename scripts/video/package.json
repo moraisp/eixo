@@ -1,0 +1,19 @@
+{
+  "name": "eixo-video",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "record": "node record/record.mjs",
+    "render": "node compose/render.mjs",
+    "video": "node record/record.mjs && node compose/render.mjs",
+    "preview": "node compose/preview.mjs"
+  },
+  "dependencies": {
+    "@xterm/headless": "5.5.0",
+    "@xterm/xterm": "5.5.0"
+  }
+}

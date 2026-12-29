@@ -1,0 +1,501 @@
+/* The look of the video. Sizes are for a stage of 1920×1080; the player sets what moves. */
+:root {
+  --ink: #e8ecf4;
+  --dim: #8a93a6;
+  --panel: #0c0f16;
+  --edge: rgba(255, 255, 255, 0.09);
+  --accent: #7aa2ff;
+  --warm: #ffb454;
+  --good: #7bd88f;
+  --sans: "Inter", "Adwaita Sans", "Noto Sans", system-ui, sans-serif;
+  --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "DejaVu Sans Mono", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: #05070b;
+  overflow: hidden;
+}
+
+#stage {
+  position: relative;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  font-family: var(--sans);
+  color: var(--ink);
+  transform-origin: 0 0;
+}
+
+#backdrop {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(900px 620px at 14% 8%, rgba(88, 110, 255, 0.3), transparent 70%),
+    radial-gradient(820px 600px at 92% 96%, rgba(40, 190, 170, 0.2), transparent 70%),
+    radial-gradient(700px 500px at 78% 0%, rgba(190, 90, 255, 0.14), transparent 70%),
+    linear-gradient(160deg, #0a0d16 0%, #06080d 60%, #05070b 100%);
+}
+
+/* A little grain, so the dark gradients do not break into bands when the video is compressed. */
+#backdrop::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0.07;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.9 0'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Behind the caption, so it stays readable when the camera brings the terminal below it. */
+#scrim {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 186px;
+  z-index: 22;
+  background: linear-gradient(to bottom, rgba(5, 7, 11, 0) 0%, rgba(5, 7, 11, 0.86) 42%, #05070b 78%);
+}
+
+#camera {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+}
+
+/* The window of a terminal multiplexer: tabs on top, panes below. */
+#window {
+  position: absolute;
+  border-radius: 16px;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  box-shadow:
+    0 40px 120px rgba(0, 0, 0, 0.6),
+    0 2px 0 rgba(255, 255, 255, 0.04) inset;
+  overflow: hidden;
+  transform-origin: 0 0;
+}
+
+#tabs {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 46px;
+  padding: 0 14px;
+  background: rgba(255, 255, 255, 0.025);
+  border-bottom: 1px solid var(--edge);
+  font-size: 15px;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9px;
+  color: var(--dim);
+  max-width: 460px;
+}
+
+.tab.active {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ink);
+}
+
+.tab .title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tab .state {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #4a5266;
+}
+
+.tab .state.working {
+  background: none;
+  border: 2px solid rgba(122, 162, 255, 0.25);
+  border-top-color: var(--accent);
+}
+
+.tab .state.blocked {
+  background: var(--warm);
+  box-shadow: 0 0 0 4px rgba(255, 180, 84, 0.22);
+}
+
+.tab .state.done {
+  background: var(--good);
+}
+
+.tab .badge {
+  flex: none;
+  display: none;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1a1204;
+  background: var(--warm);
+}
+
+.tab .badge.on {
+  display: block;
+}
+
+#panes {
+  position: relative;
+  display: flex;
+  padding: 12px 14px 14px;
+}
+
+.pane {
+  position: relative;
+  flex: none;
+  isolation: isolate;
+}
+
+#pane-side {
+  margin-left: 13px;
+  padding-left: 13px;
+  border-left: 1px solid var(--edge);
+}
+
+#pane-shell {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  padding: 12px 14px 14px;
+  background: var(--panel);
+}
+
+.term {
+  position: relative;
+}
+
+.term .xterm {
+  padding: 0;
+}
+
+.term .xterm-viewport {
+  overflow: hidden !important;
+  background: transparent !important;
+}
+
+/* Images that the program sent, where it put them. */
+.term .images {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.term .images div {
+  position: absolute;
+  background-repeat: no-repeat;
+}
+
+/* A phone, for the same conversation on the way. */
+#phone {
+  position: absolute;
+  border-radius: 54px;
+  padding: 58px 16px 26px;
+  background: #0b0e14;
+  border: 3px solid #2a3040;
+  outline: 9px solid #090b10;
+  box-shadow: 0 50px 140px rgba(0, 0, 0, 0.7);
+  transform-origin: 0 0;
+}
+
+#phone .island {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  width: 118px;
+  height: 28px;
+  margin-left: -59px;
+  border-radius: 999px;
+  background: #000;
+}
+
+#pointer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  z-index: 20;
+}
+
+#pointer svg {
+  position: absolute;
+  left: -6px;
+  top: -3px;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.6));
+}
+
+#pointer path {
+  fill: #fff;
+  stroke: #10131a;
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+}
+
+#pointer .ripple {
+  position: absolute;
+  left: -30px;
+  top: -30px;
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  border: 3px solid var(--accent);
+  background: rgba(122, 162, 255, 0.18);
+  opacity: 0;
+}
+
+/* What the desktop shows when a terminal asks for attention. */
+#toast {
+  position: absolute;
+  right: 44px;
+  top: 40px;
+  width: 400px;
+  padding: 16px 20px 18px;
+  border-radius: 16px;
+  background: rgba(24, 28, 40, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+  z-index: 30;
+}
+
+#toast .app {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--warm);
+}
+
+#toast .title {
+  margin-top: 5px;
+  font-size: 19px;
+  font-weight: 600;
+}
+
+#toast .body {
+  margin-top: 3px;
+  font-size: 16px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#caption {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 44px;
+  height: 112px;
+  text-align: center;
+  z-index: 25;
+}
+
+#caption .tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 18px 0 5px;
+  border-radius: 999px;
+  font-size: 19px;
+  color: #cfe0ff;
+  background: rgba(122, 162, 255, 0.13);
+  border: 1px solid rgba(122, 162, 255, 0.35);
+}
+
+#caption .tag .mark {
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #06101f;
+  background: var(--accent);
+}
+
+#caption .tag.own {
+  color: #ffe6bf;
+  background: rgba(255, 180, 84, 0.12);
+  border-color: rgba(255, 180, 84, 0.4);
+}
+
+#caption .tag.own .mark {
+  background: var(--warm);
+  color: #1a1204;
+}
+
+#caption .line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  font-size: 40px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  text-shadow: 0 2px 30px rgba(0, 0, 0, 0.6);
+}
+
+#caption .line em {
+  font-style: normal;
+  color: var(--accent);
+}
+
+#keys {
+  position: absolute;
+  right: 60px;
+  bottom: 60px;
+  display: flex;
+  gap: 8px;
+  z-index: 26;
+}
+
+#keys kbd {
+  min-width: 46px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-family: var(--mono);
+  font-size: 19px;
+  text-align: center;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-bottom-width: 3px;
+}
+
+#progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 5px;
+  display: flex;
+  gap: 3px;
+  z-index: 40;
+}
+
+#progress i {
+  position: relative;
+  display: block;
+  height: 100%;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+#progress i b {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  background: linear-gradient(90deg, var(--accent), #9bd0ff);
+}
+
+#end {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 26px;
+  z-index: 50;
+  background:
+    radial-gradient(900px 600px at 50% 40%, rgba(88, 110, 255, 0.28), transparent 70%),
+    linear-gradient(160deg, #0a0d16, #05070b);
+}
+
+#end .word {
+  font-size: 190px;
+  font-weight: 750;
+  letter-spacing: -0.06em;
+  line-height: 1;
+}
+
+#end .claim {
+  max-width: 1300px;
+  font-size: 40px;
+  font-weight: 500;
+  color: #c4ccdc;
+  text-align: center;
+  line-height: 1.3;
+}
+
+#end .install {
+  margin-top: 18px;
+  padding: 16px 26px;
+  border-radius: 14px;
+  font-family: var(--mono);
+  font-size: 22px;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--edge);
+}
+
+/* Only when it is watched in a browser, never in the frames of the video. */
+#controls {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: none;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 16px;
+  font: 14px var(--sans);
+  color: #cfd6e4;
+  background: #11141c;
+}
+
+body.preview #controls {
+  display: flex;
+}
+
+#controls input {
+  flex: 1;
+}
+
+/* A light theme in eixo: what is around the terminal follows. */
+#window.light,
+#window.light #pane-shell,
+#phone.light {
+  --panel: #f7f4ec;
+  --edge: rgba(0, 0, 0, 0.12);
+  background: #f7f4ec;
+}
+
+#window.light #tabs {
+  background: rgba(0, 0, 0, 0.035);
+}
+
+#window.light .tab {
+  color: #7d786c;
+}
+
+#window.light .tab.active {
+  background: rgba(0, 0, 0, 0.07);
+  color: #2b2a27;
+}
+
+#phone.light .island {
+  background: #1a1a1a;
+}

@@ -1,16 +1,14 @@
 # eixo
 
+https://github.com/user-attachments/assets/2b9a6473-84b4-4760-b5cc-80afeaec8511
+
+*2 min 25 sec · [How we recorded the demo with scripted replies](scripts/video/README.md)*
+
 **Switch coding agents mid-conversation or run them as a team.**
 
 eixo brings Claude Code, Codex, Cursor, Antigravity, Pi and OpenCode into one terminal UI. Each keeps its own sign-in and tools.
 
 [Install](#install) · [Rollback](#rollback) · [Teams](#teams) · [Quick reference](docs/guide.md) · [What’s new](CHANGELOG.md#unreleased)
-
-Claude Code adds a tide clock. Press **Alt+A** to hand the conversation to Codex for review. It finds a time that can’t exist.
-
-![Codex reviews the change after a handoff. Search highlights 28:14 in the failing test and the reply. The expected time is 04:14 tomorrow.](assets/screenshots/handoff.png)
-
-**Ctrl+F** finds `28:14` even inside folded output. **Enter** jumps to the next match. **Ctrl+O** shows the changed files.
 
 ## Install
 
@@ -34,6 +32,14 @@ Cursor works without a CLI. Run `eixo cursor` and type `/login`. [More launch op
 Type `@` for files, `/` for eixo commands, `//` for the agent’s own commands and **Ctrl+H** for shortcuts.
 
 **Ask** is the default. **Shift+Tab** changes [permissions](docs/permissions.md). eixo has no sandbox. [Read the security guide](SECURITY.md) before using Bypass or opening an unfamiliar project.
+
+## Switch agents mid-conversation
+
+Claude Code adds a tide clock. Press **Alt+A** to hand the conversation to Codex for review. It finds a time that can’t exist.
+
+![Codex reviews the change after a handoff. Search highlights 28:14 in the failing test and the reply. The expected time is 04:14 tomorrow.](assets/screenshots/handoff.png)
+
+**Ctrl+F** finds `28:14` even inside folded output. **Enter** jumps to the next match. **Ctrl+O** shows the changed files.
 
 ## Rollback
 
