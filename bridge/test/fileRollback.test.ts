@@ -6,6 +6,9 @@ import * as NodePath from "node:path";
 import test from "node:test";
 
 import {
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_SESSION_ENTRIES,
+  DEFAULT_MAX_TURN_ENTRIES,
   SessionFileRollbackStore,
   claudeEditPathsFromToolInput,
   invertExactReplace,
@@ -259,9 +262,17 @@ test("outside-repo rollback: gated behind includeOutsideRepo, supports pre-edit 
   const store = new SessionFileRollbackStore(repo);
   await store.captureBeforeTurn(1);
 
-  // 1. Pre-edit hook captures preSnapFile before edit
+  // 1. Pre-edit hook captures preSnapFile before edit, then completed file_change confirms post-edit state
   store.recordPreEditPaths(1, [preSnapFile]);
   NodeFS.writeFileSync(preSnapFile, "pre-modified\n");
+  store.recordObservedFileChange(1, {
+    id: "item-0",
+    threadId: "t1",
+    type: "file_change",
+    status: "completed",
+    fileName: preSnapFile,
+    operation: "modify",
+  } as any);
 
   // 2. Inverse replace via file_change item
   NodeFS.writeFileSync(invReplaceFile, "hello universe\n");
@@ -744,4 +755,500 @@ test("git repo: two turns with intermediate commit never lets turn 2 hook captur
   const res = await store.rollbackToBeforeTurn(1);
   assert.equal(res.ok, true, res.message);
   assert.equal(NodeFS.readFileSync(fileA, "utf8"), "turn0-head\n", "must restore turn 1 target HEAD, not turn 2 hook capture");
+});
+
+for (const gitMode of [true, false]) {
+  test(`safety: rollback refuses deletion when an oversized pre-turn file was skipped and renamed (git=${gitMode})`, async (t) => {
+    const dir = gitMode ? initGitRepo(t) : makeTempDir(t, "eixo-rb-oversized-nongit-");
+    const store = new SessionFileRollbackStore(dir);
+    const original = NodePath.join(dir, "original.bin");
+    const moved = NodePath.join(dir, "moved.bin");
+    NodeFS.writeFileSync(original, "pre-existing data");
+    NodeFS.truncateSync(original, DEFAULT_MAX_FILE_BYTES + 1);
+
+    const snapshot = await store.captureBeforeTurn(1);
+    assert.equal(snapshot.mode, gitMode ? "git" : "nongit");
+
+    NodeFS.renameSync(original, moved);
+
+    const pre = await store.preflightRollback(1);
+    assert.equal(pre.ok, false, "preflight must fail closed when skipped capture would trigger deletions");
+    assert.match(pre.message ?? "", /skipped/i);
+
+    const res = await store.rollbackToBeforeTurn(1);
+    assert.equal(res.ok, false);
+    assert.ok(
+      [original, moved].some((p) => NodeFS.existsSync(p) && NodeFS.statSync(p).size === DEFAULT_MAX_FILE_BYTES + 1),
+      "the only copy of the renamed oversized file must be preserved",
+    );
+  });
+
+  test(`safety: rollback refuses when an oversized pre-turn file is renamed over an existing snapshotted file (git=${gitMode})`, async (t) => {
+    const dir = gitMode ? initGitRepo(t) : makeTempDir(t, "eixo-rb-oversized-overwrite-nongit-");
+    const trackedDest = NodePath.join(dir, "tracked.txt");
+    const dirtyDest = NodePath.join(dir, "dirty.txt");
+    NodeFS.writeFileSync(trackedDest, "tracked-original\n");
+    NodeFS.writeFileSync(dirtyDest, "dirty-original\n");
+    if (gitMode) {
+      git(dir, "add", "tracked.txt");
+      git(dir, "commit", "-q", "-m", "init");
+    }
+
+    const original = NodePath.join(dir, "original.bin");
+    NodeFS.writeFileSync(original, "pre-existing oversized bytes");
+    NodeFS.truncateSync(original, DEFAULT_MAX_FILE_BYTES + 1);
+
+    const store = new SessionFileRollbackStore(dir);
+    await store.captureBeforeTurn(1);
+
+    // Rename oversized file directly over the clean tracked (or non-git snapshotted) destination: no deletion candidate!
+    NodeFS.renameSync(original, trackedDest);
+
+    const pre = await store.preflightRollback(1);
+    assert.equal(pre.ok, false, "preflight must fail closed when skipped source is missing");
+    assert.match(pre.message ?? "", /missing or replaced/i);
+
+    const res = await store.rollbackToBeforeTurn(1);
+    assert.equal(res.ok, false);
+    assert.equal(
+      NodeFS.statSync(trackedDest).size,
+      DEFAULT_MAX_FILE_BYTES + 1,
+      "destination holding the only remaining copy of oversized file must not be overwritten",
+    );
+
+    // Also cover when a small dummy file is written back at original.bin while oversized bytes live in dirtyDest
+    NodeFS.renameSync(trackedDest, dirtyDest);
+    NodeFS.writeFileSync(original, "small-replacement");
+
+    const preReplaced = await store.preflightRollback(1);
+    assert.equal(preReplaced.ok, false, "preflight must fail closed when skipped source is replaced");
+    const resReplaced = await store.rollbackToBeforeTurn(1);
+    assert.equal(resReplaced.ok, false);
+    assert.equal(
+      NodeFS.statSync(dirtyDest).size,
+      DEFAULT_MAX_FILE_BYTES + 1,
+      "dirty destination holding oversized file must not be overwritten",
+    );
+  });
+
+  test(`safety: stationary skipped oversized file still allows ordinary rollback of other files (git=${gitMode})`, async (t) => {
+    const dir = gitMode ? initGitRepo(t) : makeTempDir(t, "eixo-rb-stationary-nongit-");
+    const appFile = NodePath.join(dir, "app.txt");
+    NodeFS.writeFileSync(appFile, "v0\n");
+    if (gitMode) {
+      git(dir, "add", "app.txt");
+      git(dir, "commit", "-q", "-m", "init");
+    }
+
+    const hugeFile = NodePath.join(dir, "huge.bin");
+    NodeFS.writeFileSync(hugeFile, Buffer.alloc(512, 0x41));
+
+    const store = new SessionFileRollbackStore(dir, { maxFileBytes: 128 });
+    await store.captureBeforeTurn(1);
+
+    // huge.bin stays stationary; app.txt is edited and created.txt is added
+    NodeFS.writeFileSync(appFile, "v1\n");
+    const createdFile = NodePath.join(dir, "created.txt");
+    NodeFS.writeFileSync(createdFile, "temp\n");
+
+    const pre = await store.preflightRollback(1);
+    assert.equal(pre.ok, true, pre.message);
+
+    const res = await store.rollbackToBeforeTurn(1);
+    assert.equal(res.ok, false, "stationary skipped file still marks rollback incomplete");
+    assert.equal(NodeFS.readFileSync(appFile, "utf8"), "v0\n");
+    assert.equal(NodeFS.existsSync(createdFile), false);
+    assert.equal(NodeFS.statSync(hugeFile).size, 512);
+    assert.ok(res.skipped.some((s) => s.includes("huge.bin")));
+  });
+}
+
+test("git repo: changed .git/info/exclude fails preflight closed and preserves previously ignored files", async (t) => {
+  const repo = initGitRepo(t);
+  const store = new SessionFileRollbackStore(repo);
+  const exclude = NodePath.join(repo, ".git", "info", "exclude");
+  NodeFS.mkdirSync(NodePath.join(repo, ".git", "info"), { recursive: true });
+  NodeFS.writeFileSync(exclude, "local-config\n");
+  const path = NodePath.join(repo, "local-config");
+  NodeFS.writeFileSync(path, "original");
+
+  const snapshot = await store.captureBeforeTurn(1);
+  assert.equal(snapshot.mode, "git");
+  assert.equal(snapshot.entries.has("local-config"), false);
+
+  NodeFS.writeFileSync(exclude, "");
+
+  const pre = await store.preflightRollback(1);
+  assert.equal(pre.ok, false, "preflight must refuse implicit deletions after .git/info/exclude changed");
+  assert.match(pre.message ?? "", /ignore\/exclude rules changed/i);
+
+  const res = await store.rollbackToBeforeTurn(1);
+  assert.equal(res.ok, false);
+  assert.ok(NodeFS.existsSync(path), "a previously ignored file must not be deleted");
+  assert.equal(NodeFS.readFileSync(path, "utf8"), "original");
+});
+
+test("git repo: changed core.excludesfile fails preflight closed and preserves previously ignored files", async (t) => {
+  const repo = initGitRepo(t);
+  const excludesFile = NodePath.join(makeTempDir(t, "eixo-rb-excludes-"), "global-ignore");
+  NodeFS.writeFileSync(excludesFile, "global-ignored.txt\n");
+  git(repo, "config", "core.excludesfile", excludesFile);
+
+  const ignoredPath = NodePath.join(repo, "global-ignored.txt");
+  NodeFS.writeFileSync(ignoredPath, "keep-global-ignored");
+
+  const store = new SessionFileRollbackStore(repo);
+  const snapshot = await store.captureBeforeTurn(1);
+  assert.equal(snapshot.mode, "git");
+  assert.equal(snapshot.entries.has("global-ignored.txt"), false);
+
+  NodeFS.writeFileSync(excludesFile, "");
+
+  const pre = await store.preflightRollback(1);
+  assert.equal(pre.ok, false);
+  assert.match(pre.message ?? "", /ignore\/exclude rules changed/i);
+
+  const res = await store.rollbackToBeforeTurn(1);
+  assert.equal(res.ok, false);
+  assert.equal(NodeFS.readFileSync(ignoredPath, "utf8"), "keep-global-ignored");
+});
+
+test("git repo: changed .git/info/exclude still allows non-destructive restore of tracked files", async (t) => {
+  const repo = initGitRepo(t);
+  NodeFS.writeFileSync(NodePath.join(repo, "tracked.txt"), "v0\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "init");
+
+  const exclude = NodePath.join(repo, ".git", "info", "exclude");
+  NodeFS.mkdirSync(NodePath.join(repo, ".git", "info"), { recursive: true });
+  NodeFS.writeFileSync(exclude, "*.tmp\n");
+
+  const store = new SessionFileRollbackStore(repo);
+  await store.captureBeforeTurn(1);
+
+  NodeFS.writeFileSync(exclude, "*.tmp\n*.bak\n");
+  NodeFS.writeFileSync(NodePath.join(repo, "tracked.txt"), "v1\n");
+
+  const pre = await store.preflightRollback(1);
+  assert.equal(pre.ok, true, pre.message);
+
+  const res = await store.rollbackToBeforeTurn(1);
+  assert.equal(res.ok, true, res.message);
+  assert.equal(NodeFS.readFileSync(NodePath.join(repo, "tracked.txt"), "utf8"), "v0\n");
+});
+
+test("outside-repo rollback: pre_snapshot skips when post-edit state is unobserved or independently modified", async (t) => {
+  const repo = initGitRepo(t);
+  const outDir = makeTempDir(t, "eixo-rb-out-post-");
+  const unobservedPath = NodePath.join(outDir, "unobserved.txt");
+  const modifiedAfterPath = NodePath.join(outDir, "modified-after.txt");
+  const verifiedPath = NodePath.join(outDir, "verified.txt");
+
+  NodeFS.writeFileSync(unobservedPath, "original");
+  NodeFS.writeFileSync(modifiedAfterPath, "original");
+  NodeFS.writeFileSync(verifiedPath, "original");
+
+  const store = new SessionFileRollbackStore(repo);
+  await store.captureBeforeTurn(1);
+
+  // 1. Pre-edit snapshot without observed completed file_change (unverified post-edit state)
+  store.recordPreEditPaths(1, [unobservedPath]);
+  NodeFS.writeFileSync(unobservedPath, "agent");
+  NodeFS.writeFileSync(unobservedPath, "later independent edit");
+
+  // 2. Pre-edit snapshot WITH observed completed file_change, followed by an independent later edit
+  store.recordPreEditPaths(1, [modifiedAfterPath]);
+  NodeFS.writeFileSync(modifiedAfterPath, "agent");
+  store.recordObservedFileChange(1, {
+    id: "fc-mod-after",
+    threadId: "t1",
+    type: "file_change",
+    status: "completed",
+    fileName: modifiedAfterPath,
+    operation: "modify",
+  } as any);
+  NodeFS.writeFileSync(modifiedAfterPath, "later independent edit");
+
+  // 3. Pre-edit snapshot WITH observed completed file_change and NO later edit -> safely restored
+  store.recordPreEditPaths(1, [verifiedPath]);
+  NodeFS.writeFileSync(verifiedPath, "agent");
+  store.recordObservedFileChange(1, {
+    id: "fc-verified",
+    threadId: "t1",
+    type: "file_change",
+    status: "completed",
+    fileName: verifiedPath,
+    operation: "modify",
+  } as any);
+
+  const res = await store.rollbackToBeforeTurn(1, { includeOutsideRepo: true });
+  assert.equal(res.ok, false);
+  assert.equal(NodeFS.readFileSync(unobservedPath, "utf8"), "later independent edit");
+  assert.equal(NodeFS.readFileSync(modifiedAfterPath, "utf8"), "later independent edit");
+  assert.equal(NodeFS.readFileSync(verifiedPath, "utf8"), "original");
+  assert.equal(res.outsideRestored, 1);
+  assert.equal(res.skipped.length, 2);
+});
+
+test("outside-repo rollback: inverse_created preserves a file modified independently after creation", async (t) => {
+  const repo = initGitRepo(t);
+  const outDir = makeTempDir(t, "eixo-rb-out-create-");
+  const changedCreated = NodePath.join(outDir, "created-then-edited.txt");
+  const untouchedCreated = NodePath.join(outDir, "created-untouched.txt");
+
+  const store = new SessionFileRollbackStore(repo);
+  await store.captureBeforeTurn(1);
+
+  NodeFS.writeFileSync(changedCreated, "agent created\n");
+  store.recordObservedFileChange(1, {
+    id: "fc-create-1",
+    threadId: "t1",
+    type: "file_change",
+    status: "completed",
+    fileName: changedCreated,
+    operation: "create",
+  } as any);
+  // Independent later edit after agent created the file
+  NodeFS.writeFileSync(changedCreated, "agent created\nuser added important notes\n");
+
+  NodeFS.writeFileSync(untouchedCreated, "agent untouched\n");
+  store.recordObservedFileChange(1, {
+    id: "fc-create-2",
+    threadId: "t1",
+    type: "file_change",
+    status: "completed",
+    fileName: untouchedCreated,
+    operation: "create",
+  } as any);
+
+  const res = await store.rollbackToBeforeTurn(1, { includeOutsideRepo: true });
+  assert.equal(res.ok, false);
+  assert.equal(
+    NodeFS.readFileSync(changedCreated, "utf8"),
+    "agent created\nuser added important notes\n",
+    "independently modified created file must not be deleted",
+  );
+  assert.equal(NodeFS.existsSync(untouchedCreated), false, "untouched created file is removed");
+  assert.equal(res.outsideRemoved, 1);
+  assert.equal(res.skipped.length, 1);
+  assert.ok(res.skipped[0]!.includes(changedCreated));
+});
+
+test("metadata budget: evicts oldest snapshots when maxSessionEntries is exceeded and keeps newest turns restorable", async (t) => {
+  assert.ok(DEFAULT_MAX_SESSION_ENTRIES > 0);
+  assert.ok(DEFAULT_MAX_TURN_ENTRIES > 0);
+  const repo = initGitRepo(t);
+  for (let i = 0; i < 6; i += 1) {
+    NodeFS.writeFileSync(NodePath.join(repo, `u${i}.txt`), "hello");
+  }
+
+  const store = new SessionFileRollbackStore(repo, { maxSessionEntries: 15, maxTurnsRetained: 64 });
+  for (let turn = 1; turn <= 5; turn += 1) {
+    const snap = await store.captureBeforeTurn(turn);
+    assert.equal(snap.mode, "git");
+    assert.equal(snap.entries.size, 6);
+  }
+
+  assert.deepEqual(store.capturedTurns, [4, 5], "oldest turns evicted to stay within maxSessionEntries");
+  assert.equal(store.retainedEntryCount, 12);
+  assert.equal(store.blobBytes, 5, "identical 5-byte files deduplicate to one blob");
+
+  const evictedPre = await store.preflightRollback(1);
+  assert.equal(evictedPre.ok, false);
+  assert.match(evictedPre.message ?? "", /no pre-turn snapshot/i);
+
+  // Retained turn 4 still rolls back cleanly
+  NodeFS.writeFileSync(NodePath.join(repo, "u0.txt"), "changed");
+  const res = await store.rollbackToBeforeTurn(4);
+  assert.equal(res.ok, true, res.message);
+  assert.equal(NodeFS.readFileSync(NodePath.join(repo, "u0.txt"), "utf8"), "hello");
+});
+
+for (const gitMode of [true, false]) {
+  test(`metadata cap: per-turn entry limit fails capture closed without treating uncaptured files as absent (git=${gitMode})`, async (t) => {
+    const dir = gitMode ? initGitRepo(t) : makeTempDir(t, "eixo-rb-cap-nongit-");
+    for (let i = 0; i < 10; i += 1) {
+      NodeFS.writeFileSync(NodePath.join(dir, `f${i}.txt`), `data-${i}`);
+    }
+
+    const store = new SessionFileRollbackStore(dir, { maxTurnEntries: 5 });
+    const snap = await store.captureBeforeTurn(1);
+    assert.equal(snap.mode, "unavailable");
+    assert.match(snap.unavailableReason ?? "", /limit/i);
+
+    const pre = await store.preflightRollback(1);
+    assert.equal(pre.ok, false);
+    const res = await store.rollbackToBeforeTurn(1);
+    assert.equal(res.ok, false);
+    for (let i = 0; i < 10; i += 1) {
+      assert.equal(NodeFS.readFileSync(NodePath.join(dir, `f${i}.txt`), "utf8"), `data-${i}`);
+    }
+  });
+}
+
+test("deferred capture: rejected capture at metadata capacity never evicts valid prior rollback history", async (t) => {
+  const repo = initGitRepo(t);
+  for (let i = 0; i < 4; i += 1) {
+    NodeFS.writeFileSync(NodePath.join(repo, `f${i}.txt`), "v0");
+  }
+
+  const store = new SessionFileRollbackStore(repo, { maxSessionEntries: 8 });
+  await store.captureBeforeTurn(1);
+  await store.captureBeforeTurn(2);
+  assert.deepEqual(store.capturedTurns, [1, 2]);
+  assert.equal(store.retainedEntryCount, 8);
+
+  // Prepare turn 3 with deferCommit: true and then discard it (simulating rejected turn admission).
+  const prepared = await store.captureBeforeTurn(3, { deferCommit: true });
+  assert.deepEqual(store.capturedTurns, [1, 2], "deferred capture must not evict prior turns before commit");
+  store.discardPreparedTurn(prepared);
+  assert.deepEqual(store.capturedTurns, [1, 2], "discarding deferred capture preserves prior turns");
+  assert.equal((await store.preflightRollback(1)).ok, true);
+
+  // Committing a prepared turn 3 DOES evict turn 1 to stay within maxSessionEntries.
+  const prepared2 = await store.captureBeforeTurn(3, { deferCommit: true });
+  store.commitCapturedTurn(prepared2);
+  assert.deepEqual(store.capturedTurns, [2, 3]);
+  assert.equal(store.retainedEntryCount, 8);
+});
+
+for (const gitMode of [true, false]) {
+  test(`async capture: cooperatively yields to the event loop during the file capture phase (git=${gitMode})`, async (t) => {
+    const dir = gitMode ? initGitRepo(t) : makeTempDir(t, "eixo-rb-async-nongit-");
+    const realDir = NodeFS.realpathSync(dir);
+    for (let i = 0; i < 160; i += 1) {
+      NodeFS.writeFileSync(NodePath.join(dir, `f${String(i).padStart(3, "0")}.txt`), `v0-${i}`);
+    }
+
+    const store = new SessionFileRollbackStore(dir);
+    let inFilePhase = false;
+    let filePhaseTicks = 0;
+    let running = true;
+
+    const origLstat = NodeFS.promises.lstat;
+    t.mock.method(
+      NodeFS.promises,
+      "lstat",
+      function (this: typeof NodeFS.promises, p: NodeFS.PathLike, ...rest: Array<unknown>) {
+        if (String(p).startsWith(realDir)) inFilePhase = true;
+        return (origLstat as (...args: Array<unknown>) => Promise<NodeFS.Stats>).call(this, p, ...rest);
+      },
+    );
+
+    const pump = () => {
+      if (!running) return;
+      if (inFilePhase) filePhaseTicks += 1;
+      setImmediate(pump);
+    };
+    setImmediate(pump);
+
+    let snap;
+    try {
+      snap = await store.captureBeforeTurn(1);
+    } finally {
+      running = false;
+    }
+
+    assert.equal(snap.mode, gitMode ? "git" : "nongit");
+    assert.equal(snap.entries.size, 160);
+    assert.ok(
+      filePhaseTicks >= 3,
+      `expected cooperative event-loop yields during file capture phase, got ${filePhaseTicks} ticks`,
+    );
+
+    // Verify captured files restore properly
+    NodeFS.writeFileSync(NodePath.join(dir, "f000.txt"), "edited");
+    NodeFS.writeFileSync(NodePath.join(dir, "f159.txt"), "edited");
+    const res = await store.rollbackToBeforeTurn(1);
+    assert.equal(res.ok, true, res.message);
+    assert.equal(NodeFS.readFileSync(NodePath.join(dir, "f000.txt"), "utf8"), "v0-0");
+    assert.equal(NodeFS.readFileSync(NodePath.join(dir, "f159.txt"), "utf8"), "v0-159");
+  });
+}
+
+test("metadata cap: mid-turn hook and observed-file metadata are bounded and overflow blocks partial external inverse rollback", async (t) => {
+  const repo = initGitRepo(t);
+  NodeFS.writeFileSync(NodePath.join(repo, "in.txt"), "v0\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "init");
+
+  const outDir = makeTempDir(t, "eixo-rb-meta-overflow-");
+  const outFile = NodePath.join(outDir, "ext.txt");
+  NodeFS.writeFileSync(outFile, "step0\n");
+
+  const store = new SessionFileRollbackStore(repo, { maxTurnEntries: 4, maxSessionEntries: 6 });
+
+  // Turn 1: record one valid outside-repo inverse edit (step0 -> step1)
+  await store.captureBeforeTurn(1);
+  NodeFS.writeFileSync(outFile, "step1\n");
+  store.recordObservedFileChange(1, {
+    id: "t1-item-1",
+    threadId: "t1",
+    type: "file_change",
+    status: "completed",
+    fileName: outFile,
+    oldStr: "step0",
+    newStr: "step1",
+  } as any);
+  assert.ok(store.retainedEntryCount <= 6);
+
+  // Turn 2: flood observed file_change items and pre-edit hooks beyond maxTurnEntries=4
+  await store.captureBeforeTurn(2);
+  NodeFS.writeFileSync(outFile, "step2\n");
+  for (let i = 0; i < 20; i += 1) {
+    const p = NodePath.join(outDir, `extra-${i}.txt`);
+    NodeFS.writeFileSync(p, `x-${i}`);
+    store.stagePreEditPaths(2, [p]);
+    store.recordObservedFileChange(2, {
+      id: `t2-item-${i}`,
+      threadId: "t1",
+      type: "file_change",
+      status: "completed",
+      fileName: p,
+      operation: "create",
+    } as any);
+  }
+  assert.ok(
+    store.retainedEntryCount <= 6,
+    `retained metadata must stay within maxSessionEntries=6, got ${store.retainedEntryCount}`,
+  );
+
+  // Rolling back to before Turn 1 with includeOutsideRepo: true must NOT silently apply partial
+  // external inverse history (outFile must stay preserved at "step2\n", ok: false).
+  const res = await store.rollbackToBeforeTurn(1, { includeOutsideRepo: true });
+  assert.equal(res.ok, false);
+  assert.equal(NodeFS.readFileSync(outFile, "utf8"), "step2\n");
+  assert.ok(res.skipped.some((s) => /partial external inverse/i.test(s)));
+});
+
+test("async capture: rejects a file that grows between lstat enumeration and bounded read instead of storing a torn copy", async (t) => {
+  const repo = initGitRepo(t);
+  const growing = NodePath.join(repo, "growing.bin");
+  const realGrowing = NodePath.join(NodeFS.realpathSync(repo), "growing.bin");
+  NodeFS.writeFileSync(growing, "small");
+
+  // Deterministically grow the file past the 256 KiB small-batch bound right after lstat sees 5 bytes.
+  const origLstat = NodeFS.promises.lstat;
+  let grew = false;
+  t.mock.method(
+    NodeFS.promises,
+    "lstat",
+    async function (this: typeof NodeFS.promises, p: NodeFS.PathLike, ...rest: Array<unknown>) {
+      const st = await (origLstat as (...args: Array<unknown>) => Promise<NodeFS.Stats>).call(this, p, ...rest);
+      if (!grew && String(p) === realGrowing) {
+        grew = true;
+        NodeFS.writeFileSync(growing, Buffer.alloc(300 * 1024, 0x42));
+      }
+      return st;
+    },
+  );
+
+  const store = new SessionFileRollbackStore(repo);
+  const snap = await store.captureBeforeTurn(1);
+  assert.equal(grew, true);
+  assert.equal(snap.mode, "git");
+  const entry = snap.entries.get("growing.bin");
+  assert.ok(entry && entry.kind === "skipped_special", `expected skipped_special for grown file, got ${entry?.kind}`);
+  assert.match(entry.detail, /size changed|grew/i);
+  assert.equal(store.blobBytes, 0, "no torn partial blob may be stored");
 });

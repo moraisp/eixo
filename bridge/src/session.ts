@@ -92,6 +92,8 @@ export interface TuiSession {
   pendingInterrupt: boolean;
   /** Unique per open session instance so reopening the same sessionId never collides on attemptId. */
   readonly runNonce: string;
+  /** Strictly monotonic per-execution counter (never reset by rewind) for runId, attemptId, and rootNodeId. */
+  nextRunExecutionSeq: number;
   activeRunOrdinal: number;
   activeProviderTurnOrdinal: number;
   pendingRequests: Set<string>;
@@ -188,6 +190,8 @@ export interface TuiSession {
   startingTurn: boolean;
   /** True while `session.rewind` is running so concurrent turns or rewinds cannot race. */
   rewinding: boolean;
+  /** Serializes in-flight pre-turn rollback captures so an interrupted capture cannot overwrite or discard a replacement turn's snapshot. */
+  capturingTurn: Promise<void> | null;
   /** Per-turn workspace & outside-repo file rollback store. */
   readonly fileRollback: SessionFileRollbackStore;
   /** Changes whenever a turn start is stopped or replaced, so a start in flight can tell. */

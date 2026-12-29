@@ -470,20 +470,135 @@ test("Cursor default model picks 'default' (Auto) instead of 'auto-high' (Ultra)
   ]);
 });
 
-test("selectCheapTitleModelSelection stays within the active provider on OpenCode local models", () => {
+test("selectCheapTitleModelSelection stays within the active provider on OpenCode and Pi across empty, mismatched, and same-prefix catalogs", () => {
+  const opencodeInstance = defaultInstanceIdForDriver(ProviderDriverKind.make("opencode"));
+  const piInstance = defaultInstanceIdForDriver(ProviderDriverKind.make("pi"));
+
   const opencodeModels: ReadonlyArray<ServerProviderModel> = [
     { slug: "opencode/big-pickle", name: "Big Pickle", isCustom: false, capabilities: null },
+    { slug: "opencode/claude-opus-4-6", name: "Claude Opus 4.6", isCustom: false, capabilities: null },
+    { slug: "openai/gpt-5-mini", name: "GPT-5 Mini", isCustom: false, capabilities: null },
     { slug: "omarchy-local/inkling-2-mini-llamacpp-cuda", name: "Inkling 2 Mini", isCustom: true, capabilities: null },
+    { slug: "ollama/qwen3-72b", name: "Qwen 3 72B", isCustom: true, capabilities: null },
+    { slug: "ollama/qwen3-mini", name: "Qwen 3 Mini", isCustom: true, capabilities: null },
   ];
+
+  // Empty catalog: local OpenCode model must stay on its own provider, never opencode/big-pickle.
+  const emptyLocal = selectCheapTitleModelSelection({
+    driverKind: "opencode",
+    activeSelection: { instanceId: opencodeInstance, model: "ollama/local" },
+    models: [],
+  });
+  assert.equal(emptyLocal.model, "ollama/local");
+
+  // Empty catalog: same-prefix OpenCode model may use the opencode/ preferred default.
+  const emptySamePrefix = selectCheapTitleModelSelection({
+    driverKind: "opencode",
+    activeSelection: { instanceId: opencodeInstance, model: "opencode/claude-opus-4-6" },
+    models: [],
+  });
+  assert.equal(emptySamePrefix.model, "opencode/big-pickle");
+
+  // Empty or populated catalog with unprefixed active model on OpenCode must not route to opencode/big-pickle.
+  for (const models of [[], opencodeModels]) {
+    const unprefixed = selectCheapTitleModelSelection({
+      driverKind: "opencode",
+      activeSelection: { instanceId: opencodeInstance, model: "local-only" },
+      models,
+    });
+    assert.equal(unprefixed.model, "local-only");
+  }
+
+  // Stale/mismatched catalog (only other providers present): must fall back to active model.
+  const staleMismatched = selectCheapTitleModelSelection({
+    driverKind: "opencode",
+    activeSelection: { instanceId: opencodeInstance, model: "ollama/local" },
+    models: opencodeModels.filter((m) => !m.slug.startsWith("ollama/")),
+  });
+  assert.equal(staleMismatched.model, "ollama/local");
+
+  // Same-prefix catalog with single local model stays on that model.
   const localTitle = selectCheapTitleModelSelection({
     driverKind: "opencode",
     activeSelection: {
-      instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("opencode")),
+      instanceId: opencodeInstance,
       model: "omarchy-local/inkling-2-mini-llamacpp-cuda",
     },
     models: opencodeModels,
   });
   assert.equal(localTitle.model, "omarchy-local/inkling-2-mini-llamacpp-cuda");
+
+  // Same-prefix catalog with a cheaper sibling in the same provider picks that sibling.
+  const samePrefixCheap = selectCheapTitleModelSelection({
+    driverKind: "opencode",
+    activeSelection: { instanceId: opencodeInstance, model: "ollama/qwen3-72b" },
+    models: opencodeModels,
+  });
+  assert.equal(samePrefixCheap.model, "ollama/qwen3-mini");
+
+  // Same-prefix opencode/* picks opencode/big-pickle from catalog.
+  const opencodeSamePrefix = selectCheapTitleModelSelection({
+    driverKind: "opencode",
+    activeSelection: { instanceId: opencodeInstance, model: "opencode/claude-opus-4-6" },
+    models: opencodeModels,
+  });
+  assert.equal(opencodeSamePrefix.model, "opencode/big-pickle");
+
+  // Pi stays on active model across empty, stale/mismatched, and default selections.
+  for (const [model, models] of [
+    ["ollama/local", []],
+    ["ollama/local", opencodeModels.filter((m) => !m.slug.startsWith("ollama/"))],
+    ["default", opencodeModels],
+  ] as const) {
+    const piSel = selectCheapTitleModelSelection({
+      driverKind: "pi",
+      activeSelection: { instanceId: piInstance, model },
+      models,
+    });
+    assert.equal(piSel.model, model);
+  }
+});
+
+test("selectCheapTitleModelSelection preserves intentional cold-start defaults for single-provider drivers", () => {
+  const codexCold = selectCheapTitleModelSelection({
+    driverKind: "codex",
+    activeSelection: {
+      instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("codex")),
+      model: "gpt-6.3-astra",
+    },
+    models: [],
+  });
+  assert.equal(codexCold.model, "gpt-6-luna");
+
+  const cursorCold = selectCheapTitleModelSelection({
+    driverKind: "cursor",
+    activeSelection: {
+      instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("cursor")),
+      model: "grok-4.7",
+    },
+    models: [],
+  });
+  assert.equal(cursorCold.model, "composer-2.5");
+
+  const claudeCold = selectCheapTitleModelSelection({
+    driverKind: "claudeAgent",
+    activeSelection: {
+      instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("claudeAgent")),
+      model: "claude-opus-5-6",
+    },
+    models: [],
+  });
+  assert.equal(claudeCold.model, "claude-haiku-5-5");
+
+  const agyCold = selectCheapTitleModelSelection({
+    driverKind: "antigravity",
+    activeSelection: {
+      instanceId: defaultInstanceIdForDriver(ProviderDriverKind.make("antigravity")),
+      model: "gemini-4-neon",
+    },
+    models: [],
+  });
+  assert.equal(agyCold.model, "antigravity-default");
 });
 
 test("selectCheapTitleModelSelection downgrades flagship Opus/xhigh to Haiku/mini at low effort", () => {

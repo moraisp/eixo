@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import * as Effect from "effect/Effect";
 
 import { BridgeFixture, FakeHarness, until } from "./fakeDriver.ts";
+import { SessionFileRollbackStore } from "../src/fileRollback.ts";
 import { ItemDetails, MAX_ITEM_CHARS } from "../src/itemDetails.ts";
 import { McpEndpoint } from "../src/mcpEndpoint.ts";
 import * as ServerSettings from "../../vendor/t3code/apps/server/src/serverSettings.ts";
@@ -1382,4 +1383,423 @@ test("session.rewind with rollbackFiles: true surfaces partial file errors with 
   assert.equal(res.filesOk, false);
   assert.match(res.message ?? "", /^Warning: conversation rewound, but 1 file failed to roll back/i);
   assert.equal(NodeFS.readFileSync(NodePath.join(repo, "app.txt", "nested.txt"), "utf8"), "keep\n");
+});
+
+test("startTurn, resumeTurn, and concurrent rewind are rejected while rewind preflight is pending, and released after success or failure", async (t) => {
+  const repo = initTempGitRepo(t);
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, { cwd: repo });
+
+  await fx.turn(harness, sessionId, "first", { uiTurn: 1 });
+  const t1File = NodePath.join(repo, "t1.txt");
+  NodeFS.writeFileSync(t1File, "created-in-t1\n");
+
+  const proto = SessionFileRollbackStore.prototype;
+  const origPreflight = proto.preflightRollback;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(
+    proto,
+    "preflightRollback",
+    async function (this: SessionFileRollbackStore, turn: number) {
+      entered.resolve();
+      await release.promise;
+      return origPreflight.call(this, turn);
+    },
+    { times: 1 },
+  );
+
+  const rewindPromise = bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  await entered.promise;
+  try {
+    await assert.rejects(
+      bridge.startTurn({ sessionId, text: "second", uiTurn: 2 }),
+      /rewind/i,
+    );
+    await assert.rejects(
+      bridge.resumeTurn({ sessionId }),
+      /rewind/i,
+    );
+    const secondRewind = await bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+    assert.equal(secondRewind.ok, false);
+    assert.match(secondRewind.message ?? "", /rewind/i);
+    assert.deepEqual(harness.prompts, ["first"], "no turn may dispatch while rewind is pending");
+    assert.equal(fx.of("turn.started").length, 1);
+  } finally {
+    release.resolve();
+  }
+
+  const rewound = await rewindPromise;
+  assert.equal(rewound.ok, true);
+  assert.equal(rewound.filesOk, true);
+  assert.equal(rewound.remainingTurns, 0);
+  assert.equal(NodeFS.existsSync(t1File), false);
+
+  // After a successful rewind finishes, new turns are admitted again.
+  await fx.turn(harness, sessionId, "after-success", { uiTurn: 1 });
+  assert.deepEqual(harness.prompts, ["first", "after-success"]);
+
+  // Failed rewind preflight also releases the session cleanly.
+  const enteredFail = Promise.withResolvers<void>();
+  const releaseFail = Promise.withResolvers<void>();
+  t.mock.method(
+    proto,
+    "preflightRollback",
+    async function () {
+      enteredFail.resolve();
+      await releaseFail.promise;
+      return { ok: false, message: "preflight blocked" };
+    },
+    { times: 1 },
+  );
+
+  const failedRewindPromise = bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  await enteredFail.promise;
+  try {
+    await assert.rejects(
+      bridge.startTurn({ sessionId, text: "blocked-during-failed-rewind", uiTurn: 2 }),
+      /rewind/i,
+    );
+  } finally {
+    releaseFail.resolve();
+  }
+
+  const failedRewind = await failedRewindPromise;
+  assert.equal(failedRewind.ok, false);
+  assert.match(failedRewind.message ?? "", /preflight blocked/);
+
+  await fx.turn(harness, sessionId, "after-failure", { uiTurn: 2 });
+  assert.deepEqual(harness.prompts, ["first", "after-success", "after-failure"]);
+});
+
+test("rewind is rejected during turn start and background compaction while prompts still wait for background compaction", async (t) => {
+  const repo = initTempGitRepo(t);
+  const { harness, fx, bridge, sessionId } = await setup(
+    t,
+    (h) => {
+      h.canCompact = true;
+      h.openStarted = Promise.withResolvers<void>();
+      h.openGate = Promise.withResolvers<void>();
+    },
+    { cwd: repo },
+  );
+
+  // Ordering: turn starting (runtime opening) first, rewind second.
+  const start1 = bridge.startTurn({ sessionId, text: "opening", uiTurn: 1 });
+  await harness.openStarted!.promise;
+  const duringStart = await bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  assert.equal(duringStart.ok, false);
+  assert.match(duringStart.message ?? "", /active turn/i);
+  harness.openGate!.resolve();
+  harness.openGate = null;
+  harness.openStarted = null;
+  await start1;
+  await harness.runtime.finish("completed");
+  await until("turn 1 done", () => fx.of("turn.completed").length === 1);
+
+  // Background compaction running: rewind is rejected, while a user prompt waits and runs afterward.
+  const compactRes = await bridge.compactSession({ sessionId, backgroundAuto: true });
+  assert.equal(compactRes.ok, true);
+
+  const duringCompact = await bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  assert.equal(duringCompact.ok, false);
+  assert.match(duringCompact.message ?? "", /active turn/i);
+
+  const waitingPrompt = bridge.startTurn({ sessionId, text: "after-bg-compact", uiTurn: 2 });
+  await settle();
+  assert.deepEqual(harness.prompts, ["opening", "/compact"], "prompt waits for background compaction");
+
+  await harness.runtime.finish("completed");
+  await waitingPrompt;
+  assert.deepEqual(harness.prompts, ["opening", "/compact", "after-bg-compact"]);
+  await harness.runtime.finish("completed");
+  await until("prompt after compaction done", () => fx.of("turn.completed").length === 3);
+});
+
+test("replacement, repeated-rewind, resume, and continuation turns keep unique execution IDs on the same open thread", async (t) => {
+  const repo = initTempGitRepo(t);
+  const { harness, fx, bridge, sessionId } = await setup(t, () => {}, { cwd: repo });
+
+  const captureIds = () => {
+    const input = harness.runtime.active!.input;
+    return {
+      threadId: input.threadId,
+      runOrdinal: input.runOrdinal,
+      runId: String(input.runId),
+      attemptId: String(input.attemptId),
+      rootNodeId: String(input.rootNodeId),
+    };
+  };
+
+  const seenRunIds = new Set<string>();
+  const seenAttemptIds = new Set<string>();
+  const seenRootNodeIds = new Set<string>();
+  const recordUnique = (label: string, ids: ReturnType<typeof captureIds>, expectedNoncePrefix: string) => {
+    assert.equal(seenRunIds.has(ids.runId), false, `${label}: duplicate runId ${ids.runId}`);
+    assert.equal(seenAttemptIds.has(ids.attemptId), false, `${label}: duplicate attemptId ${ids.attemptId}`);
+    assert.equal(seenRootNodeIds.has(ids.rootNodeId), false, `${label}: duplicate rootNodeId ${ids.rootNodeId}`);
+    assert.ok(ids.runId.startsWith(`run:${expectedNoncePrefix}:`), `${label}: runNonce changed`);
+    assert.ok(ids.attemptId.startsWith(`attempt:${expectedNoncePrefix}:`), `${label}: attempt nonce changed`);
+    assert.ok(ids.rootNodeId.startsWith(`node:${expectedNoncePrefix}:`), `${label}: node nonce changed`);
+    seenRunIds.add(ids.runId);
+    seenAttemptIds.add(ids.attemptId);
+    seenRootNodeIds.add(ids.rootNodeId);
+  };
+
+  // Turn 1
+  await bridge.startTurn({ sessionId, text: "turn-1", uiTurn: 1 });
+  const t1 = captureIds();
+  const noncePrefix = t1.runId.slice("run:".length, t1.runId.lastIndexOf(":"));
+  recordUnique("turn-1", t1, noncePrefix);
+  await harness.runtime.finish("completed");
+  await until("t1 done", () => fx.of("turn.completed").length === 1);
+
+  // Turn 2
+  await bridge.startTurn({ sessionId, text: "turn-2", uiTurn: 2 });
+  const t2 = captureIds();
+  assert.equal(t2.threadId, t1.threadId);
+  assert.equal(t2.runOrdinal, 2);
+  recordUnique("turn-2", t2, noncePrefix);
+  await harness.runtime.finish("completed");
+  await until("t2 done", () => fx.of("turn.completed").length === 2);
+
+  // Rewind turn 2 with rollbackFiles and submit replacement #1 on same open thread.
+  const rw1 = await bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  assert.equal(rw1.ok, true);
+  assert.equal(rw1.mode, "native");
+  assert.equal(rw1.remainingTurns, 1);
+
+  await bridge.startTurn({ sessionId, text: "replacement-1", uiTurn: 2 });
+  const rep1 = captureIds();
+  assert.equal(rep1.threadId, t1.threadId, "same open provider thread preserved");
+  assert.equal(rep1.runOrdinal, 2, "visible history ordinal preserved");
+  recordUnique("replacement-1", rep1, noncePrefix);
+  await harness.runtime.finish("completed");
+  await until("rep1 done", () => fx.of("turn.completed").length === 3);
+
+  // Repeated rewind and replacement #2 on same open thread.
+  const rw2 = await bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  assert.equal(rw2.ok, true);
+  assert.equal(rw2.mode, "native");
+
+  await bridge.startTurn({ sessionId, text: "replacement-2", uiTurn: 2 });
+  const rep2 = captureIds();
+  assert.equal(rep2.threadId, t1.threadId);
+  assert.equal(rep2.runOrdinal, 2);
+  recordUnique("replacement-2", rep2, noncePrefix);
+  await harness.runtime.finish("completed");
+  await until("rep2 done", () => fx.of("turn.completed").length === 4);
+
+  // Resume after rewind also gets fresh execution IDs.
+  await bridge.resumeTurn({ sessionId });
+  const resumed = captureIds();
+  assert.equal(resumed.threadId, t1.threadId);
+  recordUnique("resume", resumed, noncePrefix);
+  await harness.runtime.finish("completed");
+  await until("resume done", () => fx.of("turn.completed").length === 5);
+
+  // Continuation after rewind also gets fresh execution IDs.
+  await harness.offerContinuation({
+    id: "cont-after-rewind",
+    threadId: t1.threadId,
+    detail: "bg done",
+    delivery: "message_text",
+  } as any);
+  await until("continuation started", () => harness.runtime.active !== null);
+  const cont = captureIds();
+  assert.equal(cont.threadId, t1.threadId);
+  recordUnique("continuation", cont, noncePrefix);
+  await harness.runtime.finish("completed");
+  await until("continuation done", () => fx.of("turn.completed").length === 6);
+  assert.equal(seenRunIds.size, 6);
+});
+
+/** Captures recovery timers in `[minDelayMs, maxDelayMs]` so tests can fire or assert cancellation deterministically. */
+function captureRecoveryTimers(t: TestContext, minDelayMs = 20_000, maxDelayMs = 55_000) {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const captured: Array<{ readonly delayMs: number; cleared: boolean; fire: () => void }> = [];
+  const handles = new Map<object, (typeof captured)[number]>();
+
+  globalThis.setTimeout = ((fn: (...args: Array<any>) => void, delay?: number, ...args: Array<any>) => {
+    const ms = Number(delay ?? 0);
+    if (ms >= minDelayMs && ms <= maxDelayMs) {
+      const entry = {
+        delayMs: ms,
+        cleared: false,
+        fire: () => {
+          if (!entry.cleared) fn(...args);
+        },
+      };
+      const handle = { unref: () => handle, ref: () => handle };
+      captured.push(entry);
+      handles.set(handle, entry);
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    }
+    return realSetTimeout(fn, delay, ...args);
+  }) as typeof setTimeout;
+
+  globalThis.clearTimeout = ((handle: ReturnType<typeof setTimeout> | undefined) => {
+    const entry = handle && typeof handle === "object" ? handles.get(handle) : undefined;
+    if (entry) {
+      entry.cleared = true;
+      return;
+    }
+    realClearTimeout(handle);
+  }) as typeof clearTimeout;
+
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  });
+  return captured;
+}
+
+async function emitAgyNetworkBanner(harness: FakeHarness, id: string) {
+  await harness.runtime.emit({
+    type: "turn_item.updated",
+    turnItem: {
+      id,
+      threadId: harness.runtime.active!.input.threadId,
+      type: "assistant_message",
+      status: "completed",
+      text: "There was a network issue connecting to the server, please try again.",
+    },
+  });
+  await harness.runtime.finish("completed");
+}
+
+test("lowering auto-recovery retry budget updates status or cancels scheduled Antigravity retry deterministically", async (t) => {
+  const timers = captureRecoveryTimers(t);
+
+  // Case 1: Antigravity network banner schedules retry, then maxRetries=0 cancels timer before dispatch.
+  {
+    const harness = new FakeHarness("antigravity");
+    const fx = new BridgeFixture(harness);
+    t.after(() => fx.dispose());
+    const cwd = NodePath.join(fx.root, "workspace");
+    NodeFS.mkdirSync(cwd);
+    const { sessionId } = await fx.bridge.createSession({
+      driver: "antigravity",
+      cwd,
+      recoveryConfig: { autoResumeOnError: true, retryBaseDelayMs: 25_000 },
+    });
+
+    await fx.bridge.startTurn({ sessionId, text: "first" });
+    await emitAgyNetworkBanner(harness, "agy-net-banner");
+    await until("recovery scheduled", () => fx.of("turn.recovery_scheduled").length === 1);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0]!.cleared, false);
+
+    const { config } = await fx.bridge.setRecoveryConfig({ sessionId, autoResumeMaxRetries: 0 });
+    assert.equal(config.autoResumeMaxRetries, 0);
+    assert.equal(timers[0]!.cleared, true, "recovery timer must be cancelled immediately");
+    assert.equal(fx.of("turn.recovery_cleared").at(-1)?.reason, "disabled");
+    assert.equal((await fx.bridge.attachSession(sessionId)).session?.pendingRecovery, null);
+    timers[0]!.fire();
+    assert.deepEqual(harness.prompts, ["first"]);
+    assert.equal(fx.of("turn.started").length, 1);
+  }
+
+  // Case 2: Attempt 2 is pending; lowering maxRetries from 3 -> 2 updates status, then 2 -> 1 cancels as budget_exceeded.
+  {
+    const baseTimerCount = timers.length;
+    const harness = new FakeHarness("antigravity");
+    const fx = new BridgeFixture(harness);
+    t.after(() => fx.dispose());
+    const cwd = NodePath.join(fx.root, "workspace");
+    NodeFS.mkdirSync(cwd);
+    const { sessionId } = await fx.bridge.createSession({
+      driver: "antigravity",
+      cwd,
+      recoveryConfig: { autoResumeOnError: true, autoResumeMaxRetries: 3, retryBaseDelayMs: 25_000 },
+    });
+
+    await fx.bridge.startTurn({ sessionId, text: "first" });
+    await emitAgyNetworkBanner(harness, "banner-1");
+    await until("attempt 1 scheduled", () => timers.length === baseTimerCount + 1);
+
+    // Deterministically fire attempt 1 timer and fail it with another network banner.
+    timers[baseTimerCount]!.fire();
+    await until("attempt 1 started", () => fx.of("turn.started").length === 2);
+    await emitAgyNetworkBanner(harness, "banner-2");
+    await until("attempt 2 scheduled", () => timers.length === baseTimerCount + 2);
+    const timer2 = timers[baseTimerCount + 1]!;
+    assert.equal(timer2.cleared, false);
+
+    // Lowering budget to 2 keeps attempt 2 armed and notifies client with updated maxAttempts.
+    await fx.bridge.setRecoveryConfig({ sessionId, autoResumeMaxRetries: 2 });
+    assert.equal(timer2.cleared, false);
+    assert.equal(fx.of("turn.recovery_scheduled").at(-1)?.maxAttempts, 2);
+    assert.equal((await fx.bridge.attachSession(sessionId)).session?.pendingRecovery?.maxAttempts, 2);
+
+    // Lowering budget below pending attempt 2 cancels timer and notifies client.
+    await fx.bridge.setRecoveryConfig({ sessionId, autoResumeMaxRetries: 1 });
+    assert.equal(timer2.cleared, true);
+    assert.equal(fx.of("turn.recovery_cleared").at(-1)?.reason, "budget_exceeded");
+    assert.equal((await fx.bridge.attachSession(sessionId)).session?.pendingRecovery, null);
+    timer2.fire();
+    assert.equal(fx.of("turn.started").length, 2, "attempt 2 must not execute after lowering maxRetries to 1");
+  }
+
+  // Case 3: External settings.json change to 0 before timer fires -> re-evaluated at execution and suppressed.
+  {
+    const baseTimerCount = timers.length;
+    const harness = new FakeHarness("antigravity");
+    const fx = new BridgeFixture(harness);
+    t.after(() => fx.dispose());
+    const cwd = NodePath.join(fx.root, "workspace");
+    NodeFS.mkdirSync(cwd);
+    const { sessionId } = await fx.bridge.createSession({
+      driver: "antigravity",
+      cwd,
+      recoveryConfig: { autoResumeOnError: true, retryBaseDelayMs: 25_000 },
+    });
+
+    await fx.bridge.startTurn({ sessionId, text: "first" });
+    await emitAgyNetworkBanner(harness, "banner-disk");
+    await until("disk recovery scheduled", () => timers.length === baseTimerCount + 1);
+
+    NodeFS.writeFileSync(
+      NodePath.join(fx.root, "config", "settings.json"),
+      JSON.stringify({ auto_resume_max_retries: 0 }),
+    );
+    timers[baseTimerCount]!.fire();
+    assert.equal(fx.of("turn.recovery_cleared").at(-1)?.reason, "disabled");
+    assert.equal((await fx.bridge.attachSession(sessionId)).session?.pendingRecovery, null);
+    assert.deepEqual(harness.prompts, ["first"]);
+    assert.equal(fx.of("turn.started").length, 1);
+  }
+
+  // Case 4: usage_limit recovery with resetAt stays armed when error retries are disabled,
+  // and is only cancelled when autoResumeOnUsageLimit is turned off.
+  {
+    const baseTimerCount = timers.length;
+    const harness = new FakeHarness("fake");
+    const fx = new BridgeFixture(harness);
+    t.after(() => fx.dispose());
+    const cwd = NodePath.join(fx.root, "workspace");
+    NodeFS.mkdirSync(cwd);
+    const { sessionId } = await fx.bridge.createSession({
+      driver: "fake",
+      cwd,
+      recoveryConfig: { autoResumeOnUsageLimit: true },
+    });
+
+    await fx.bridge.startTurn({ sessionId, text: "quota-turn" });
+    const resetAt = new Date(Date.now() + 30_000).toISOString();
+    await harness.runtime.finish("failed", {
+      failure: { class: "usage_limit", message: "Quota reached", resetAt },
+    });
+    await until("usage limit scheduled", () => timers.length === baseTimerCount + 1);
+    const quotaTimer = timers[baseTimerCount]!;
+
+    await fx.bridge.setRecoveryConfig({ sessionId, autoResumeOnError: false, autoResumeMaxRetries: 0 });
+    assert.equal(quotaTimer.cleared, false, "usage_limit reset timer stays armed");
+    assert.equal(fx.of("turn.recovery_cleared").length, 0);
+
+    await fx.bridge.setRecoveryConfig({ sessionId, autoResumeOnUsageLimit: false });
+    assert.equal(quotaTimer.cleared, true);
+    assert.equal(fx.of("turn.recovery_cleared").at(-1)?.reason, "disabled");
+    assert.equal((await fx.bridge.attachSession(sessionId)).session?.pendingRecovery, null);
+  }
 });

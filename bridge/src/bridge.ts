@@ -248,6 +248,8 @@ import {
   RESUME_FALLBACK_PROMPT,
   decideAutoRecovery,
   executeTurnResumeWithFallback,
+  isAntigravityNetworkIssueBanner,
+  pendingRecoveryCancellationReason,
   resolveTurnRecoveryConfig,
   type ResumeExecutionMode,
   type TurnFailureInfo,
@@ -1665,6 +1667,7 @@ export class Bridge {
       activeProviderTurnId: null,
       pendingInterrupt: false,
       runNonce: NodeCrypto.randomUUID().slice(0, 8),
+      nextRunExecutionSeq: 0,
       activeRunOrdinal: 0,
       activeProviderTurnOrdinal: 0,
       pendingRequests: new Set(),
@@ -1736,6 +1739,7 @@ export class Bridge {
       closing: null,
       stopping: null,
       rewinding: false,
+      capturingTurn: null,
       fileRollback: new SessionFileRollbackStore(params.cwd),
       hadPriorTurns: Boolean(params.nativeThreadId),
       mcpToken,
@@ -3280,11 +3284,39 @@ export class Bridge {
       event = { ...event, status: "completed" };
     }
     session.silentTurnId = null;
-    session.harnessState = event.status === "failed" ? "error" : "warm";
+    const lastFoldEntry = session.turnFoldEntries.at(-1);
+    const lastStreamedAssistant =
+      lastFoldEntry === undefined && session.lastAssistantTextByItem.size > 0
+        ? Array.from(session.lastAssistantTextByItem.values()).at(-1)
+        : undefined;
+    const lastAssistantText =
+      lastFoldEntry?.kind === "assistant"
+        ? lastFoldEntry.text
+        : lastStreamedAssistant;
+    const agyNetworkBannerFailure: TurnFailureInfo | null =
+      !wasAutoCompact &&
+      event.status === "completed" &&
+      session.driverKind === "antigravity" &&
+      typeof lastAssistantText === "string" &&
+      isAntigravityNetworkIssueBanner(lastAssistantText)
+        ? {
+            class: "transport_error",
+            message: "There was a network issue connecting to Antigravity. Retry this turn.",
+            code: "NETWORK_ERROR",
+            retryable: true,
+          }
+        : null;
+    const effectiveStatus = agyNetworkBannerFailure ? "failed" : event.status;
+    const effectiveFailure: TurnFailureInfo | null =
+      agyNetworkBannerFailure ??
+      (effectiveStatus === "failed"
+        ? ((event.failure as TurnFailureInfo | null | undefined) ?? null)
+        : null);
+    session.harnessState = effectiveStatus === "failed" ? "error" : "warm";
     session.lastActivityMs = Date.now();
     const retainedAssistantIds = computeRetainedAssistantIds(session.turnFoldEntries);
     // Codex says so by nothing else: what still runs when the turn is over goes on in the background.
-    if (event.status === "completed" && this.#promoteDetachedTurnCommands(session, null, true)) {
+    if (effectiveStatus === "completed" && this.#promoteDetachedTurnCommands(session, null, true)) {
       this.#emitBackgroundTasks(session);
     }
     this.#clearTurnState(session);
@@ -3297,7 +3329,7 @@ export class Bridge {
             this.#clearTurnTimeline(session);
             this.#accumulateTurnUsage(session);
             const compacting = session.pendingPromptText.startsWith("/compact");
-            if (compacting) this.#onCompactionTurnEnd(session, event.status, event.providerTurnId);
+            if (compacting) this.#onCompactionTurnEnd(session, effectiveStatus, event.providerTurnId);
             session.compaction = null;
             if (compacting) {
               // The next turn grows from what the compaction left.
@@ -3310,7 +3342,7 @@ export class Bridge {
               session.prevRunUsedTokens = curUsed;
             }
             if (!wasAutoCompact) {
-              const cutOff = event.status === "failed" || event.status === "interrupted";
+              const cutOff = effectiveStatus === "failed" || effectiveStatus === "interrupted";
               for (const [tid, detached] of session.midTurnBgCommands) {
                 const cached = session.itemDetailCache.get(detached.itemId);
                 const goesOn = cutOff
@@ -3330,48 +3362,42 @@ export class Bridge {
               session.latestTodos = pauseActiveTodoSteps(session.latestTodos);
               if (hasUnfinishedTodoSteps(session.latestTodos)) {
                 session.todosSyncHintReason =
-                  event.status === "completed" ? "resume_incomplete" : "resume_after_interrupt";
+                  effectiveStatus === "completed" ? "resume_incomplete" : "resume_after_interrupt";
               } else {
                 session.todosSyncHintReason = null;
               }
             }
             if (!wasAutoCompact) {
-              session.lastFailure =
-                event.status === "failed"
-                  ? ((event.failure as TurnFailureInfo | null | undefined) ?? null)
-                  : null;
-              if (event.status === "completed") {
+              session.lastFailure = effectiveFailure;
+              if (effectiveStatus === "completed") {
                 session.autoResumeAttempt = 0;
                 session.lastUsageLimitResetAt = null;
                 this.#cancelPendingRecovery(session, "completed");
-              } else if (event.status === "interrupted") {
+              } else if (effectiveStatus === "interrupted") {
                 session.autoResumeAttempt = 0;
                 this.#cancelPendingRecovery(session, "interrupted");
               }
             }
             this.#push("turn.completed", session.sessionId, {
-              status: event.status,
-              failure: event.status === "failed" ? event.failure : null,
+              status: effectiveStatus,
+              failure: effectiveFailure,
               nativeThreadId: session.providerThread?.nativeThreadRef?.nativeId ?? null,
               retainedAssistantIds,
               pendingBackgroundTasks: session.pendingBackgroundTaskCount,
               backgroundTasks: session.backgroundTasks,
               canResume:
                 !wasAutoCompact &&
-                (event.status === "failed" || event.status === "interrupted"),
+                (effectiveStatus === "failed" || effectiveStatus === "interrupted"),
               supportsNativeResume: Boolean(session.activeRuntime?.runtime.resumeTurn),
               ...(wasAutoCompact ? { isBackgroundCompaction: true } : {}),
             });
             this.#emitSessionStatus(session);
             this.#scheduleIdleReap(session);
-            if (!wasAutoCompact && event.status === "failed" && !this.#disposed) {
-              this.#maybeScheduleAutoRecovery(
-                session,
-                event.failure as TurnFailureInfo | null | undefined,
-              );
+            if (!wasAutoCompact && effectiveStatus === "failed" && !this.#disposed) {
+              this.#maybeScheduleAutoRecovery(session, effectiveFailure);
             }
             if (wasAutoCompact) this.#finishAutoCompaction(session);
-            else if (event.status !== "completed") this.#clearPendingContinuations(session);
+            else if (effectiveStatus !== "completed") this.#clearPendingContinuations(session);
             // A waiting continuation goes first; its own end triggers compaction again.
             const continuing = session.pendingContinuations.length > 0;
             if (continuing) queueMicrotask(() => this.#dispatchNextContinuation(session));
@@ -3385,7 +3411,7 @@ export class Bridge {
             }
             if (
               !wasAutoCompact &&
-              event.status === "completed" &&
+              effectiveStatus === "completed" &&
               !session.titleGenerated &&
               session.pendingPromptText &&
               !session.pendingPromptText.trim().startsWith("/compact")
@@ -3395,7 +3421,7 @@ export class Bridge {
             if (
               !wasAutoCompact &&
               !continuing &&
-              event.status === "completed" &&
+              effectiveStatus === "completed" &&
               !session.pendingPromptText.trim().startsWith("/compact")
             ) {
               this.#maybeAutoCompact(session);
@@ -3523,7 +3549,8 @@ export class Bridge {
       session.pendingRequests.size > 0 ||
       session.pendingContinuations.length > 0 ||
       session.pendingBackgroundTaskCount > 0 ||
-      session.backgroundTasks.length > 0
+      session.backgroundTasks.length > 0 ||
+      (session.pendingRecovery !== null && session.pendingRecovery.kind !== "usage_limit")
     ) {
       this.#scheduleIdleReap(session);
       return;
@@ -3665,8 +3692,29 @@ export class Bridge {
     }
   }
 
+  /**
+   * Single admission check for turn starts, resumes, continuations, compactions and rewinds.
+   * When `allowWaitingForBackgroundCompaction` is true, a prompt or resume may wait for an
+   * in-flight background compaction (`autoCompacting`), while still refusing concurrent turns,
+   * turn starts, and rewinds.
+   */
+  #busyReason(
+    session: TuiSession,
+    opts?: { readonly allowWaitingForBackgroundCompaction?: boolean },
+  ): "rewinding" | "turn_running" | null {
+    if (session.rewinding) return "rewinding";
+    if (session.startingTurn) return "turn_running";
+    if (session.activeTurnId !== null) {
+      if (opts?.allowWaitingForBackgroundCompaction && session.autoCompacting) {
+        return null;
+      }
+      return "turn_running";
+    }
+    return null;
+  }
+
   #isBusy(session: TuiSession): boolean {
-    return session.startingTurn || session.activeTurnId !== null || session.rewinding;
+    return this.#busyReason(session) !== null;
   }
 
   #clearIdleTimers(session: TuiSession): void {
@@ -3776,8 +3824,12 @@ export class Bridge {
     aborted: T,
     run: (assertCurrent: () => void, isCurrent: () => boolean) => Promise<T>,
   ): Promise<T> {
-    // A prompt may wait for background compaction, but never for another turn.
-    if (session.startingTurn || (session.activeTurnId !== null && !session.autoCompacting)) {
+    // A prompt or resume may wait for background compaction, but never for another turn or a rewind.
+    const busy = this.#busyReason(session, { allowWaitingForBackgroundCompaction: true });
+    if (busy === "rewinding") {
+      throw new Error("A rewind is already in progress");
+    }
+    if (busy !== null) {
       throw new Error("A turn is already running");
     }
     session.startEpoch += 1;
@@ -3813,10 +3865,11 @@ export class Bridge {
   /** Marks a turn as running and returns the part of the adapter input every kind of turn shares. */
   #beginTurn(session: TuiSession, providerThread: OrchestrationV2ProviderThread) {
     const nativeThreadHasTurns = hasSpoken(session);
+    session.nextRunExecutionSeq += 1;
     session.activeRunOrdinal += 1;
     session.activeProviderTurnOrdinal += 1;
     session.hadPriorTurns = true;
-    const suffix = `${session.sessionId}:${session.runNonce}:${session.activeRunOrdinal}`;
+    const suffix = `${session.sessionId}:${session.runNonce}:${session.nextRunExecutionSeq}`;
     const runId = RunId.make(`run:${suffix}`);
     session.activeTurnId = runId;
     session.activeProviderTurnId = null;
@@ -3854,8 +3907,7 @@ export class Bridge {
       if (
         pendingRec &&
         pendingRec.kind === "transient_network" &&
-        !session.startingTurn &&
-        session.activeTurnId === null &&
+        !this.#isBusy(session) &&
         session.pendingRequests.size === 0 &&
         pendingRec.retryAtMs > Date.now() + 1_000
       ) {
@@ -3873,8 +3925,7 @@ export class Bridge {
       if (
         shouldRelease &&
         session.activeRuntime === entry &&
-        !session.startingTurn &&
-        session.activeTurnId === null &&
+        !this.#isBusy(session) &&
         session.pendingRequests.size === 0
       ) {
         await this.#releaseSessionRuntime(session, "reaped");
@@ -3909,6 +3960,17 @@ export class Bridge {
         this.#push("turn.recovery_cleared", session.sessionId, { reason: "superseded" });
         return;
       }
+      const effective = resolveTurnRecoveryConfig(this.#paths.configDir, session.recoveryOverrides);
+      const cancelReason = pendingRecoveryCancellationReason(rec, effective);
+      if (cancelReason) {
+        session.pendingRecovery = null;
+        this.#push("turn.recovery_cleared", session.sessionId, { reason: cancelReason });
+        return;
+      }
+      const effectiveMaxAttempts =
+        rec.kind === "usage_limit" && rec.resetAt !== null
+          ? rec.maxAttempts
+          : effective.autoResumeMaxRetries;
       if (rec.kind === "usage_limit" && rec.resetAt) {
         session.lastUsageLimitResetAt = rec.resetAt;
       } else {
@@ -3919,7 +3981,7 @@ export class Bridge {
       const summary =
         rec.kind === "usage_limit"
           ? "Auto-resuming after quota reset..."
-          : `Auto-retrying turn (${rec.attempt}/${rec.maxAttempts})...`;
+          : `Auto-retrying turn (${rec.attempt}/${effectiveMaxAttempts})...`;
       void this.#executeResumeTurn(session, {
         reason: rec.kind === "usage_limit" ? "auto_usage_limit" : "auto_network",
         reopenRuntime: rec.reopenRuntime,
@@ -5422,6 +5484,7 @@ export class Bridge {
         await this.#refreshCodexCompactionConfig(session, { force: true });
       }
       assertCurrent();
+      assertExpectedMode();
       const { entry, wasReaped } = await this.#ensureReady(session);
       assertCurrent();
 
@@ -5429,13 +5492,44 @@ export class Bridge {
       if (decision === "apply") await this.#applyPreparedCompaction(session, entry);
       else if (decision === "discard") this.#discardPreparedCompaction(session);
       assertCurrent();
+      assertExpectedMode();
 
       const hadHandoff = Boolean(session.handoffContext);
       const handoff = await this.#injectHandoff(session, entry, isCurrent);
       assertCurrent();
       assertExpectedMode();
+      if (!session.providerThread) throw new Error("The harness did not open a conversation.");
+
+      // Serialize in-flight rollback captures on this session so an interrupted capture
+      // settles and cleans up before a replacement turn captures for the same uiTurn.
+      while (session.capturingTurn) {
+        await session.capturingTurn;
+        assertCurrent();
+        assertExpectedMode();
+      }
+      if (!session.providerThread) throw new Error("The harness did not open a conversation.");
+
+      // Prepare rollback snapshot before mutating turn state or one-shot context, then
+      // revalidate session liveness and effective mode immediately before committing/dispatching.
+      const captureDone = Promise.withResolvers<void>();
+      session.capturingTurn = captureDone.promise;
+      let preparedSnapshot: Awaited<ReturnType<SessionFileRollbackStore["captureBeforeTurn"]>>;
+      try {
+        preparedSnapshot = await session.fileRollback.captureBeforeTurn(uiTurn, { deferCommit: true });
+        try {
+          assertCurrent();
+          assertExpectedMode();
+          if (!session.providerThread) throw new Error("The harness did not open a conversation.");
+          session.fileRollback.commitCapturedTurn(preparedSnapshot);
+        } catch (err) {
+          session.fileRollback.discardPreparedTurn(preparedSnapshot);
+          throw err;
+        }
+      } finally {
+        if (session.capturingTurn === captureDone.promise) session.capturingTurn = null;
+        captureDone.resolve();
+      }
       const providerThread = session.providerThread;
-      if (!providerThread) throw new Error("The harness did not open a conversation.");
 
       this.#cancelPendingRecovery(session, "new_turn");
       session.autoResumeAttempt = 0;
@@ -5456,9 +5550,6 @@ export class Bridge {
         ...session.turnStarts.filter((mark) => mark.uiTurn < uiTurn),
         { uiTurn, providerTurns: session.providerTurns.length },
       ];
-
-      await session.fileRollback.captureBeforeTurn(uiTurn);
-      assertCurrent();
 
       if (shouldAutoClearCompletedTodosOnUserTurn(session.latestTodos)) {
         this.#emitTodosUpdate(session, null, null, []);
@@ -5517,7 +5608,7 @@ export class Bridge {
           session.turnStarts = prevTurnStarts;
           session.hadPriorTurns = prevHadPriorTurns;
           session.transcriptSummary.length = Math.min(session.transcriptSummary.length, prevTranscriptLen);
-          session.fileRollback.discardTurn(uiTurn);
+          session.fileRollback.discardPreparedTurn(preparedSnapshot);
         }
         throw err;
       }
@@ -5647,11 +5738,28 @@ export class Bridge {
     };
     session.recoveryOverrides = nextOverrides;
     const effective = resolveTurnRecoveryConfig(this.#paths.configDir, session.recoveryOverrides);
-    if (!effective.autoResumeOnError && session.pendingRecovery?.kind !== "usage_limit") {
-      this.#cancelPendingRecovery(session, "disabled");
-    }
-    if (!effective.autoResumeOnUsageLimit && session.pendingRecovery?.kind === "usage_limit") {
-      this.#cancelPendingRecovery(session, "disabled");
+    const pending = session.pendingRecovery;
+    if (pending) {
+      const cancelReason = pendingRecoveryCancellationReason(pending, effective);
+      if (cancelReason) {
+        this.#cancelPendingRecovery(session, cancelReason);
+      } else if (
+        (pending.kind !== "usage_limit" || pending.resetAt === null) &&
+        pending.maxAttempts !== effective.autoResumeMaxRetries
+      ) {
+        const updated = { ...pending, maxAttempts: effective.autoResumeMaxRetries };
+        session.pendingRecovery = updated;
+        this.#push("turn.recovery_scheduled", session.sessionId, {
+          kind: updated.kind,
+          reason: updated.reason,
+          attempt: updated.attempt,
+          maxAttempts: updated.maxAttempts,
+          retryAtMs: updated.retryAtMs,
+          delayMs: Math.max(0, updated.retryAtMs - Date.now()),
+          resetAt: updated.resetAt,
+          message: updated.message,
+        });
+      }
     }
     if (session.driverKind === "claudeAgent") {
       await this.#syncClaudeNativeSettings(session);
@@ -5678,7 +5786,12 @@ export class Bridge {
         session.lastUsageLimitResetAt = null;
       }
       this.#cancelPendingRecovery(session, opts.reason === "manual" ? "manual_resume" : "executing");
-      if (opts.reopenRuntime && session.providerThread) {
+      if (
+        opts.reopenRuntime &&
+        session.providerThread &&
+        session.pendingBackgroundTaskCount === 0 &&
+        session.backgroundTasks.length === 0
+      ) {
         await this.#releaseSessionRuntime(session, "reaped");
         assertCurrent();
       }
@@ -7609,7 +7722,11 @@ export class Bridge {
     if (this.#disposed || session.closing) {
       return { ok: false, message: "Session is closing." };
     }
-    if (this.#isBusy(session)) {
+    const busy = this.#busyReason(session);
+    if (busy === "rewinding") {
+      return { ok: false, message: "A rewind is already in progress." };
+    }
+    if (busy !== null) {
       return { ok: false, message: "Wait for the active turn to finish before rewinding." };
     }
     const requested = Math.max(1, Math.floor(Number(params.turns ?? 1) || 1));
@@ -7622,6 +7739,12 @@ export class Bridge {
 
     session.rewinding = true;
     try {
+      while (session.capturingTurn) {
+        await session.capturingTurn;
+      }
+      if (this.#disposed || this.#sessions.get(params.sessionId) !== session) {
+        return { ok: false, message: "Session is closing." };
+      }
       if (shouldRollbackFiles) {
         const preflight = await session.fileRollback.preflightRollback(targetUiTurn);
         if (!preflight.ok) {
@@ -7761,6 +7884,10 @@ export class Bridge {
       return result;
     } finally {
       session.rewinding = false;
+      if (this.#sessions.get(session.sessionId) === session && !this.#isBusy(session)) {
+        this.#scheduleIdleReap(session);
+        this.#dispatchNextContinuation(session);
+      }
     }
   }
 

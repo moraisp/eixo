@@ -7,6 +7,7 @@ with numbers when it needs an explanation.
 
 ```bash
 node scripts/bench-bridge.mjs                                                              # daemon, and its start
+node scripts/bench-rollback.mjs                                                            # rollback capture, gaps, memory
 cargo test --release -- --ignored --nocapture --test-threads=1 perf_bench_rust_suite       # TUI
 node scripts/e2e.mjs --harness antigravity,claude,codex --only context_hygiene             # live, calls models
 ```
@@ -138,6 +139,31 @@ harnesses really got: no text twice, no tools that do not work here, nothing in 
 - **Left as it is:** no limit on frames per second. 400 tool events within 65 ms draw 64 frames, which no harness
   sends for long. Text that scrolls repaints the lines that moved, which is what fills the 136 KB/s.
 
+### File rollback capture and metadata retention
+
+2026-12-29, `node scripts/bench-rollback.mjs` on Linux (Node.js 26.13) with isolated temporary Git and non-Git fixtures.
+Before the change, `captureBeforeTurn` ran synchronous `lstatSync` / `readFileSync` loops across all dirty/untracked
+files and capped only blob bytes (150 MiB) and turn count (64), allowing 5,000 tiny identical files × 64 turns to retain
+320,000 metadata entries. Now capture runs in bounded async batches of 32 files (using `O_NOFOLLOW` + `fstat` identity
+checks, bounded reads, per-batch parent-directory revalidation across `setImmediate` yields), enforces a 20,000-entry
+per-turn hard cap (failing closed as `unavailable` rather than dropping entries, and capping mid-turn hook/observed
+metadata), and evicts oldest turns beyond 50,000 retained session entries.
+
+| `scripts/bench-rollback.mjs` | Before | After |
+| --- | ---: | ---: |
+| Warm empty Git capture (median of 15) | 3.49 ms | 3.56 ms |
+| Git 5,000 untracked 5 B files: wall time (median of 9, 5,000 entries verified) | 27.46 ms | 88.05 ms |
+| Git 5,000 untracked 5 B files: longest 1 ms timer gap (median / max) | 24.08 / 24.75 ms | 3.88 / 4.91 ms |
+| Git 5,000 files × 64 turns: retained entries (kept / evicted) | 320,000 (64 / 0) | 50,000 (10 / 54) |
+| Git 5,000 files × 64 turns: retained heap after forced GC (5 B unique blobs) | 22.81 MiB | 4.40 MiB |
+| Non-Git 1,000 5 B files: wall time (median of 7, 1,000 entries verified) | 6.30 ms | 18.75 ms |
+| Non-Git 1,000 5 B files: longest 1 ms timer gap (median / max) | 5.59 / 6.18 ms | 1.53 / 2.21 ms |
+
+- Cooperative batching with `O_NOFOLLOW | O_NONBLOCK` + `fstat` single-buffer bounded reads trades extra capture wall time
+  on large dirty trees for ~6× shorter event-loop stalls on the shared daemon (83 timer ticks serviced during a 5,000-file
+  capture vs 3 before).
+- Pre-edit hooks (`stagePreEditPaths` / `recordPreEditPaths`) remain synchronous for single-file safety.
+
 ## Tokens
 
 2026-12-24, input of the first request in an empty folder, with the same prompt and settings:
@@ -231,3 +257,4 @@ Requests are turns plus tool calls, so an estimate.
 | 2026-12-25 | Harnesses get the skill `customize-eixo` themselves, in place of a rule that names it | About 70 tokens more per session (Claude: 161 for 92) |
 | 2026-12-27 | [Release readiness audit](release-readiness.md#performance) | Streaming frame 0.46 ms, daemon start 340 ms / 205 MB. Reading the last 20 turns and preparing handoff took 1.56 ms at 100 turns and 100.11 ms at 5,000 turns with 16 KiB prompts |
 | 2026-12-27 | Release-blocker fixes (mode gating, exclusive session lease, durable eviction and recovery) | Single run after fixes: idle frame 0.33 ms, streaming 0.40 ms, save 60 turns 3.14 ms, load 20 of 60 1.05 ms. Daemon 400 tool updates 1.86 ms, 200 stream deltas 3.02 ms, start 352 ms / 204 MB |
+| 2026-12-29 | File rollback metadata cap (50k session / 20k turn entries) and bounded async capture batching | `scripts/bench-rollback.mjs` (5,000 untracked 5 B files): 1 ms timer gap 24.08 → 3.88 ms (non-Git 1k files 5.59 → 1.53 ms); 64-turn retained entries 320k → 50k (10 kept, 54 evicted) and retained heap 22.81 → 4.40 MiB |

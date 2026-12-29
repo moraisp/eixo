@@ -188,7 +188,13 @@ export class FakeHarness {
             threadId: input.threadId,
             providerTurn: { id, providerThreadId, status, ...turn },
           });
-          await emit({ type: "turn.terminal", providerThreadId, providerTurnId: id, status, failure: null });
+          await emit({
+            type: "turn.terminal",
+            providerThreadId,
+            providerTurnId: id,
+            status,
+            failure: turn.failure ?? null,
+          });
         },
         crash: (message) => Effect.runPromise(Queue.fail(events, new Error(message))).then(() => {}),
       };
@@ -332,9 +338,19 @@ export class BridgeFixture {
   }
 
   /** Runs one prompt to its end. */
-  async turn(harness: FakeHarness, sessionId: string, text: string, opts: { uiTurn?: number; usage?: unknown } = {}) {
+  async turn(
+    harness: FakeHarness,
+    sessionId: string,
+    text: string,
+    opts: { uiTurn?: number; usage?: unknown; expectedMode?: string } = {},
+  ) {
     const done = this.of("turn.completed").length;
-    await this.bridge.startTurn({ sessionId, text, ...(opts.uiTurn ? { uiTurn: opts.uiTurn } : {}) });
+    await this.bridge.startTurn({
+      sessionId,
+      text,
+      ...(opts.uiTurn ? { uiTurn: opts.uiTurn } : {}),
+      ...(opts.expectedMode !== undefined ? { expectedMode: opts.expectedMode } : {}),
+    });
     await harness.runtime.finish("completed", opts.usage ? { tokenUsage: opts.usage } : {});
     await until("turn.completed", () => this.of("turn.completed").length > done);
   }

@@ -225,3 +225,65 @@ test("an event that breaks its handler does not end the harness", async (t) => {
   assert.deepEqual(fx.of("session.error"), []);
   assert.equal(harness.closed, 0);
 });
+
+test("an Antigravity turn ending on the standalone network banner fails and schedules recovery", async (t) => {
+  const harness = new FakeHarness("antigravity");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "antigravity",
+    cwd: "/tmp",
+    headless: true,
+    recoveryConfig: { autoResumeOnError: true, autoResumeMaxRetries: 5, retryBaseDelayMs: 5_000 },
+  });
+  await fx.bridge.startTurn({ sessionId, text: "u1" });
+  await until("the turn", () => harness.runtime.active !== null);
+  const { id, input } = harness.runtime.active!;
+  await harness.runtime.emit({
+    type: "turn_item.updated",
+    turnItem: {
+      id: "msg-1",
+      threadId: input.threadId,
+      type: "assistant_message",
+      status: "completed",
+      text: "\n⚠ There was a network issue connecting to the server, please try again.\n",
+    },
+  });
+  await harness.runtime.finish("completed");
+  await until("turn.completed", () => fx.of("turn.completed").length === 1);
+  assert.equal(fx.of("turn.completed").at(-1).status, "failed");
+  assert.equal(fx.of("turn.completed").at(-1).failure?.class, "transport_error");
+  await until("recovery scheduled", () => fx.of("turn.recovery_scheduled").length === 1);
+  assert.equal(fx.of("turn.recovery_scheduled").at(-1).kind, "transient_network");
+  assert.equal(fx.of("turn.recovery_scheduled").at(-1).maxAttempts, 5);
+  fx.bridge.cancelRecovery({ sessionId });
+});
+
+test("an Antigravity reply that only quotes the network banner stays completed", async (t) => {
+  const harness = new FakeHarness("antigravity");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "antigravity",
+    cwd: "/tmp",
+    headless: true,
+    recoveryConfig: { autoResumeOnError: true, autoResumeMaxRetries: 5, retryBaseDelayMs: 5_000 },
+  });
+  await fx.bridge.startTurn({ sessionId, text: "u1" });
+  await until("the turn", () => harness.runtime.active !== null);
+  const { input } = harness.runtime.active!;
+  await harness.runtime.emit({
+    type: "turn_item.updated",
+    turnItem: {
+      id: "msg-1",
+      threadId: input.threadId,
+      type: "assistant_message",
+      status: "completed",
+      text: "The log showed `⚠ There was a network issue connecting to the server, please try again.` six times.",
+    },
+  });
+  await harness.runtime.finish("completed");
+  await until("turn.completed", () => fx.of("turn.completed").length === 1);
+  assert.equal(fx.of("turn.completed").at(-1).status, "completed");
+  assert.equal(fx.of("turn.recovery_scheduled").length, 0);
+});

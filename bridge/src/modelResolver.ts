@@ -551,13 +551,21 @@ export function selectCheapTitleModelSelection(input: {
 
   // On multi-provider harnesses (`provider/model` slugs), stay within the active model's provider
   // so local/custom sessions (e.g. `omarchy-local/*`, `ollama/*`) never send prompts to a remote provider.
-  const activeSlash = activeSelection.model.indexOf("/");
+  const isMultiProviderDriver = driverKind === "opencode" || driverKind === "pi";
+  const trimmedActiveModel = activeSelection.model.trim();
+  const activeSlash = trimmedActiveModel.indexOf("/");
   const activeProviderPrefix =
-    activeSlash > 0 ? activeSelection.model.slice(0, activeSlash + 1).toLowerCase() : null;
-  const scopedModels =
-    activeProviderPrefix && (driverKind === "opencode" || driverKind === "pi")
+    activeSlash > 0 ? trimmedActiveModel.slice(0, activeSlash + 1).toLowerCase() : null;
+  const scopedModels = isMultiProviderDriver
+    ? activeProviderPrefix
       ? models.filter((m) => m.slug.toLowerCase().startsWith(activeProviderPrefix))
-      : models;
+      : []
+    : models;
+  const preferredMatchesActiveProvider = Boolean(
+    preferredDefault &&
+      activeProviderPrefix &&
+      preferredDefault.toLowerCase().startsWith(activeProviderPrefix),
+  );
 
   const findInCatalog = (slug: string, list: ReadonlyArray<ServerProviderModel> = scopedModels): ServerProviderModel | undefined => {
     const lower = slug.toLowerCase();
@@ -584,16 +592,20 @@ export function selectCheapTitleModelSelection(input: {
       }
       if (chosenModel) {
         modelSlug = chosenModel.slug;
-      } else if (driverKind === "claudeAgent" || driverKind === "antigravity" || models.length === 0) {
+      } else if (
+        driverKind === "claudeAgent" ||
+        driverKind === "antigravity" ||
+        (models.length === 0 && (!isMultiProviderDriver || preferredMatchesActiveProvider))
+      ) {
         // ClaudeTextGeneration resolves haiku aliases via routeModelCatalog; Antigravity resolves its default alias.
         modelSlug = preferredDefault;
       } else {
-        chosenModel = findInCatalog(activeSelection.model, models);
+        chosenModel = findInCatalog(activeSelection.model, scopedModels);
         modelSlug = activeSelection.model;
       }
     }
   } else {
-    chosenModel = findInCatalog(activeSelection.model, models);
+    chosenModel = findInCatalog(activeSelection.model, scopedModels);
     modelSlug = activeSelection.model;
   }
 

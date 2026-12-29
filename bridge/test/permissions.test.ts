@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import test, { type TestContext } from "node:test";
 
+import { DEFAULT_MAX_TURNS_RETAINED, SessionFileRollbackStore } from "../src/fileRollback.ts";
 import { BridgeFixture, FakeHarness, until } from "./fakeDriver.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 40));
@@ -604,7 +605,7 @@ test("startTurn enforces expectedMode before any provider call, including bypass
 
   // Matching mode succeeds.
   await fx.bridge.setMode({ sessionId, interactionMode: "default", runtimeMode: "approval-required" });
-  await fx.turn(harness, sessionId, "allowed in ask", { expectedMode: "ask" } as Record<string, unknown>);
+  await fx.turn(harness, sessionId, "allowed in ask", { expectedMode: "ask" });
   assert.equal(harness.prompts.length, 1);
 
   // Global bypassAll lifts Ask -> Bypass, so expectedMode "ask" is rejected while "bypass" matches.
@@ -617,7 +618,7 @@ test("startTurn enforces expectedMode before any provider call, including bypass
 
   // Plan is stronger than global bypassAll, so expectedMode "plan" succeeds even with bypassAll on.
   await fx.bridge.setMode({ sessionId, interactionMode: "plan" });
-  await fx.turn(harness, sessionId, "plan under bypassAll", { expectedMode: "plan" } as Record<string, unknown>);
+  await fx.turn(harness, sessionId, "plan under bypassAll", { expectedMode: "plan" });
   assert.equal(harness.prompts.length, 2);
 
   // Intervening mode change while startTurn is preparing (e.g. reopening runtime) aborts before provider startTurn.
@@ -640,4 +641,277 @@ test("startTurn enforces expectedMode before any provider call, including bypass
   harness.openStarted = null;
   await assert.rejects(pending, /Permission mode is Bypass, expected Ask/);
   assert.equal(harness.prompts.length, 2, "intervening mode change must abort before provider startTurn");
+});
+
+test("global bypassAll change during snapshot capture rejects Ask prompt and preserves state", async (t) => {
+  const harness = new FakeHarness("fake");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const cwd = NodePath.join(fx.root, "workspace");
+  NodeFS.mkdirSync(cwd);
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "fake",
+    cwd,
+    interactionMode: "default",
+    runtimeMode: "approval-required",
+    handoffContext: "kept prior handoff",
+    instructions: "kept one-shot instructions",
+  });
+
+  const proto = SessionFileRollbackStore.prototype;
+  const origCapture = proto.captureBeforeTurn;
+  t.mock.method(
+    proto,
+    "captureBeforeTurn",
+    async function (
+      this: SessionFileRollbackStore,
+      ...args: Parameters<SessionFileRollbackStore["captureBeforeTurn"]>
+    ) {
+      const snapshot = await origCapture.apply(this, args);
+      await fx.bridge.setPermissions({ bypassAll: true });
+      return snapshot;
+    },
+    { times: 1 },
+  );
+
+  await assert.rejects(
+    fx.bridge.startTurn({ sessionId, text: "review only", expectedMode: "ask" }),
+    /Bypass \(global bypass is active\), expected Ask/,
+  );
+  assert.deepEqual(harness.prompts, [], "provider must not receive prompt after mode changed during capture");
+  assert.deepEqual(fx.of("turn.started"), [], "rejected prompt must not emit turn.started");
+  const rewind = await fx.bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  assert.equal(rewind.ok, false, "rejected prompt must leave no rollback snapshot");
+
+  // Restoring Ask and submitting again must still carry the preserved one-shot handoff and instructions.
+  await fx.bridge.setPermissions({ bypassAll: false });
+  await fx.turn(harness, sessionId, "retry in ask", { expectedMode: "ask" });
+  assert.equal(harness.prompts.length, 1);
+  assert.match(harness.prompts[0]!, /kept prior handoff/);
+  assert.match(harness.prompts[0]!, /kept one-shot instructions/);
+});
+
+test("interrupting or closing during snapshot capture leaves no phantom mark or snapshot and preserves prior history", async (t) => {
+  const harness = new FakeHarness("fake");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const cwd = NodePath.join(fx.root, "workspace");
+  NodeFS.mkdirSync(cwd);
+  const file = NodePath.join(cwd, "note.txt");
+  NodeFS.writeFileSync(file, "before-t1\n");
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "fake",
+    cwd,
+    interactionMode: "default",
+    runtimeMode: "approval-required",
+  });
+
+  // Turn 1 completes and modifies note.txt.
+  await fx.bridge.startTurn({ sessionId, text: "turn 1", expectedMode: "ask" });
+  NodeFS.writeFileSync(file, "after-t1\n");
+  await harness.runtime.finish("completed");
+  await until("turn 1 done", () => fx.of("turn.completed").length === 1);
+
+  // Interrupt turn 2 while snapshot capture is in flight.
+  const proto = SessionFileRollbackStore.prototype;
+  const origCapture = proto.captureBeforeTurn;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(
+    proto,
+    "captureBeforeTurn",
+    async function (
+      this: SessionFileRollbackStore,
+      ...args: Parameters<SessionFileRollbackStore["captureBeforeTurn"]>
+    ) {
+      const snapshot = await origCapture.apply(this, args);
+      entered.resolve();
+      await release.promise;
+      return snapshot;
+    },
+    { times: 1 },
+  );
+
+  const turn2 = fx.bridge.startTurn({ sessionId, text: "turn 2", expectedMode: "ask" });
+  await entered.promise;
+  const interrupted = await fx.bridge.interruptTurn({ sessionId });
+  assert.equal(interrupted.interrupted, true);
+  release.resolve();
+  const res = await turn2;
+  assert.equal(res.interrupted, true);
+  assert.equal(res.runId, null);
+  assert.equal(harness.prompts.length, 1, "interrupted turn 2 must not reach provider");
+  assert.equal(fx.of("turn.started").length, 1, "interrupted turn 2 must not emit turn.started");
+
+  // Rewinding 1 turn must still rewind turn 1 cleanly (no phantom turn 2 mark or snapshot).
+  const rewound = await fx.bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  assert.equal(rewound.ok, true);
+  assert.equal(rewound.filesOk, true);
+  assert.equal(rewound.remainingTurns, 0);
+  assert.equal(NodeFS.readFileSync(file, "utf8"), "before-t1\n");
+
+  // Closing the session while snapshot capture is in flight also aborts cleanly without dispatching.
+  const enteredClose = Promise.withResolvers<void>();
+  const releaseClose = Promise.withResolvers<void>();
+  t.mock.method(
+    proto,
+    "captureBeforeTurn",
+    async function (
+      this: SessionFileRollbackStore,
+      ...args: Parameters<SessionFileRollbackStore["captureBeforeTurn"]>
+    ) {
+      const snapshot = await origCapture.apply(this, args);
+      enteredClose.resolve();
+      await releaseClose.promise;
+      return snapshot;
+    },
+    { times: 1 },
+  );
+  const turn3 = fx.bridge.startTurn({ sessionId, text: "turn 3", expectedMode: "ask" });
+  await enteredClose.promise;
+  const closePromise = fx.bridge.closeSession(sessionId);
+  releaseClose.resolve();
+  const [res3] = await Promise.all([turn3, closePromise]);
+  assert.equal(res3.interrupted, true);
+  assert.equal(res3.runId, null);
+  assert.equal(harness.prompts.length, 1);
+});
+
+test("stale interrupted capture cannot overwrite or discard a replacement turn's snapshot for the same uiTurn", async (t) => {
+  const harness = new FakeHarness("fake");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const cwd = NodePath.join(fx.root, "workspace");
+  NodeFS.mkdirSync(cwd);
+  const file = NodePath.join(cwd, "note.txt");
+  NodeFS.writeFileSync(file, "stale-state\n");
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "fake",
+    cwd,
+    interactionMode: "default",
+    runtimeMode: "approval-required",
+  });
+
+  const proto = SessionFileRollbackStore.prototype;
+  const origCapture = proto.captureBeforeTurn;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let captureCalls = 0;
+  t.mock.method(
+    proto,
+    "captureBeforeTurn",
+    async function (
+      this: SessionFileRollbackStore,
+      ...args: Parameters<SessionFileRollbackStore["captureBeforeTurn"]>
+    ) {
+      captureCalls += 1;
+      const callNum = captureCalls;
+      const snapshot = await origCapture.apply(this, args);
+      if (callNum === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return snapshot;
+    },
+  );
+
+  // Start 1 is held inside captureBeforeTurn(1) after capturing "stale-state".
+  const staleStart = fx.bridge.startTurn({ sessionId, text: "stale", uiTurn: 1, expectedMode: "ask" });
+  await entered.promise;
+
+  // Interrupt Start 1 and submit a replacement for the same uiTurn without awaiting staleStart.
+  const interrupted = await fx.bridge.interruptTurn({ sessionId });
+  assert.equal(interrupted.interrupted, true);
+  NodeFS.writeFileSync(file, "replacement-pre-state\n");
+  const replacementStart = fx.bridge.startTurn({ sessionId, text: "replacement", uiTurn: 1, expectedMode: "ask" });
+  await settle();
+  assert.equal(captureCalls, 1, "replacement must wait on in-flight stale capture before starting its own");
+
+  // Finish the stale capture after replacement is parked on the capture barrier.
+  release.resolve();
+  const [staleRes, replacementRes] = await Promise.all([staleStart, replacementStart]);
+  assert.equal(staleRes.interrupted, true);
+  assert.equal(staleRes.runId, null);
+  assert.ok(replacementRes.runId, "replacement turn must start");
+  assert.deepEqual(harness.prompts, ["replacement"]);
+  assert.equal(fx.of("turn.started").length, 1);
+
+  // Complete replacement turn after editing note.txt, then rewind and verify replacement's snapshot survived.
+  NodeFS.writeFileSync(file, "after-replacement\n");
+  await harness.runtime.finish("completed");
+  await until("replacement completed", () => fx.of("turn.completed").length === 2);
+
+  const rewound = await fx.bridge.rewindSession({ sessionId, turns: 1, rollbackFiles: true });
+  assert.equal(rewound.ok, true, "replacement snapshot must not have been discarded by stale capture");
+  assert.equal(rewound.filesOk, true);
+  assert.equal(
+    NodeFS.readFileSync(file, "utf8"),
+    "replacement-pre-state\n",
+    "replacement snapshot must not have been overwritten by stale capture",
+  );
+});
+
+test("rejected capture at rollback capacity does not evict the oldest retained turn snapshot", async (t) => {
+  const harness = new FakeHarness("fake");
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const cwd = NodePath.join(fx.root, "workspace");
+  NodeFS.mkdirSync(cwd);
+  const file = NodePath.join(cwd, "history.txt");
+  NodeFS.writeFileSync(file, "before-turn-1\n");
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "fake",
+    cwd,
+    interactionMode: "default",
+    runtimeMode: "approval-required",
+  });
+
+  // Fill the rollback store to exact capacity (turns 1..DEFAULT_MAX_TURNS_RETAINED).
+  await fx.turn(harness, sessionId, "turn 1", { uiTurn: 1, expectedMode: "ask" });
+  NodeFS.writeFileSync(file, "after-turn-1\n");
+  for (let i = 2; i <= DEFAULT_MAX_TURNS_RETAINED; i += 1) {
+    await fx.turn(harness, sessionId, `turn ${i}`, { uiTurn: i, expectedMode: "ask" });
+  }
+
+  // Turn 65 is rejected mid-capture by a global bypassAll change; turn 1 must remain retained.
+  const proto = SessionFileRollbackStore.prototype;
+  const origCapture = proto.captureBeforeTurn;
+  t.mock.method(
+    proto,
+    "captureBeforeTurn",
+    async function (
+      this: SessionFileRollbackStore,
+      ...args: Parameters<SessionFileRollbackStore["captureBeforeTurn"]>
+    ) {
+      const snapshot = await origCapture.apply(this, args);
+      await fx.bridge.setPermissions({ bypassAll: true });
+      return snapshot;
+    },
+    { times: 1 },
+  );
+
+  await assert.rejects(
+    fx.bridge.startTurn({
+      sessionId,
+      text: "rejected-at-capacity",
+      uiTurn: DEFAULT_MAX_TURNS_RETAINED + 1,
+      expectedMode: "ask",
+    }),
+    /Bypass \(global bypass is active\), expected Ask/,
+  );
+
+  // Rewinding all 64 completed turns back to before turn 1 must succeed and restore "before-turn-1".
+  const rewound = await fx.bridge.rewindSession({
+    sessionId,
+    turns: DEFAULT_MAX_TURNS_RETAINED,
+    totalVisibleTurns: DEFAULT_MAX_TURNS_RETAINED,
+    rollbackFiles: true,
+  });
+  assert.equal(rewound.ok, true, "turn 1 snapshot must not have been evicted by rejected turn 65");
+  assert.equal(rewound.filesOk, true);
+  assert.equal(NodeFS.readFileSync(file, "utf8"), "before-turn-1\n");
 });

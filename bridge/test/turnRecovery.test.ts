@@ -13,7 +13,10 @@ import {
   computeRetryBackoffMs,
   decideAutoRecovery,
   executeTurnResumeWithFallback,
+  isAntigravityNetworkIssueBanner,
   isResumeUnsupportedError,
+  isTransientNetworkMessage,
+  pendingRecoveryCancellationReason,
   resolveTurnRecoveryConfig,
   type TurnRecoveryConfig,
 } from "../src/turnRecovery.ts";
@@ -31,14 +34,18 @@ describe("turnRecovery", () => {
     try {
       const def = resolveTurnRecoveryConfig(tmpDir);
       assert.equal(def.autoResumeOnError, true);
-      assert.equal(def.autoResumeMaxRetries, DEFAULT_AUTO_RESUME_MAX_RETRIES);
+      assert.equal(DEFAULT_AUTO_RESUME_MAX_RETRIES, 3);
+      assert.equal(def.autoResumeMaxRetries, 3);
       assert.equal(def.autoResumeOnUsageLimit, true);
+      assert.equal(clampAutoResumeMaxRetries(0), 0);
+      assert.equal(clampAutoResumeMaxRetries(30), 30);
+      assert.equal(clampAutoResumeMaxRetries(120), 120);
 
       NodeFS.writeFileSync(
         NodePath.join(tmpDir, "settings.json"),
         JSON.stringify({
           auto_resume_on_error: false,
-          auto_resume_max_retries: 99,
+          auto_resume_max_retries: 999,
           auto_resume_on_usage_limit: false,
         }),
       );
@@ -166,6 +173,32 @@ describe("turnRecovery", () => {
     assert.equal(a3.reason, "max_retries_exhausted");
 
     assert.equal(computeRetryBackoffMs(10, 2_000), MAX_RETRY_DELAY_MS);
+    assert.equal(MAX_RETRY_DELAY_MS, 60_000);
+    assert.equal(computeRetryBackoffMs(4, 2_000), 32_000);
+    assert.equal(computeRetryBackoffMs(5, 2_000), 60_000);
+  });
+
+  it("recognizes Antigravity network issue banners and DNS/unreachable network errors", () => {
+    assert.equal(
+      isAntigravityNetworkIssueBanner("\n⚠ There was a network issue connecting to the server, please try again.\n"),
+      true,
+    );
+    assert.equal(
+      isAntigravityNetworkIssueBanner("There was a network issue connecting to the server, please try again."),
+      true,
+    );
+    assert.equal(
+      isAntigravityNetworkIssueBanner(
+        "The log said: ⚠ There was a network issue connecting to the server, please try again.",
+      ),
+      false,
+    );
+    assert.equal(isTransientNetworkMessage("There was a network issue connecting to Antigravity."), true);
+    assert.equal(
+      isTransientNetworkMessage('dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host'),
+      true,
+    );
+    assert.equal(isTransientNetworkMessage("connect: network is unreachable"), true);
   });
 
   it("does not auto-retry permanent, permission, validation, or retryable=false errors", () => {
@@ -261,5 +294,74 @@ describe("turnRecovery", () => {
       /ECONNRESET during resume/,
     );
     assert.equal(fallbackCalls, 3);
+  });
+
+  it("pendingRecoveryCancellationReason enforces budgets and keeps usage_limit policy separate", () => {
+    const netPending = { kind: "transient_network" as const, attempt: 2, resetAt: null };
+    assert.equal(pendingRecoveryCancellationReason(netPending, DEFAULT_CFG), null);
+    assert.equal(
+      pendingRecoveryCancellationReason(netPending, { ...DEFAULT_CFG, autoResumeMaxRetries: 2 }),
+      null,
+    );
+    assert.equal(
+      pendingRecoveryCancellationReason(netPending, { ...DEFAULT_CFG, autoResumeMaxRetries: 1 }),
+      "budget_exceeded",
+    );
+    assert.equal(
+      pendingRecoveryCancellationReason(netPending, { ...DEFAULT_CFG, autoResumeMaxRetries: 0 }),
+      "disabled",
+    );
+    assert.equal(
+      pendingRecoveryCancellationReason(netPending, { ...DEFAULT_CFG, autoResumeOnError: false }),
+      "disabled",
+    );
+    assert.equal(
+      pendingRecoveryCancellationReason(netPending, { ...DEFAULT_CFG, autoResumeOnUsageLimit: false }),
+      null,
+    );
+
+    const quotaResetPending = {
+      kind: "usage_limit" as const,
+      attempt: 1,
+      resetAt: "2026-12-29T12:00:00.000Z",
+    };
+    assert.equal(
+      pendingRecoveryCancellationReason(quotaResetPending, {
+        ...DEFAULT_CFG,
+        autoResumeOnError: false,
+        autoResumeMaxRetries: 0,
+      }),
+      null,
+    );
+    assert.equal(
+      pendingRecoveryCancellationReason(quotaResetPending, {
+        ...DEFAULT_CFG,
+        autoResumeOnUsageLimit: false,
+      }),
+      "disabled",
+    );
+
+    const rateLimitBackoffPending = { kind: "usage_limit" as const, attempt: 2, resetAt: null };
+    assert.equal(
+      pendingRecoveryCancellationReason(rateLimitBackoffPending, {
+        ...DEFAULT_CFG,
+        autoResumeOnError: false,
+      }),
+      null,
+    );
+    assert.equal(
+      pendingRecoveryCancellationReason(rateLimitBackoffPending, {
+        ...DEFAULT_CFG,
+        autoResumeMaxRetries: 1,
+      }),
+      "budget_exceeded",
+    );
+    assert.equal(
+      pendingRecoveryCancellationReason(rateLimitBackoffPending, {
+        ...DEFAULT_CFG,
+        autoResumeMaxRetries: 0,
+      }),
+      "disabled",
+    );
   });
 });

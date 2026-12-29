@@ -4,10 +4,10 @@ export const RESUME_FALLBACK_PROMPT = "Continue where you left off.";
 
 export const DEFAULT_AUTO_RESUME_MAX_RETRIES = 3;
 export const MIN_AUTO_RESUME_MAX_RETRIES = 0;
-export const MAX_AUTO_RESUME_MAX_RETRIES = 10;
+export const MAX_AUTO_RESUME_MAX_RETRIES = 120;
 
 export const DEFAULT_RETRY_BASE_DELAY_MS = 2_000;
-export const MAX_RETRY_DELAY_MS = 30_000;
+export const MAX_RETRY_DELAY_MS = 60_000;
 export const USAGE_LIMIT_RESET_BUFFER_MS = 2_000;
 export const MAX_USAGE_LIMIT_WAIT_MS = 24 * 60 * 60 * 1000;
 
@@ -34,6 +34,37 @@ export interface TurnFailureInfo {
 }
 
 export type TurnRecoveryKind = "usage_limit" | "transient_network" | "retryable_error";
+
+export interface PendingRecoveryCheck {
+  readonly kind: TurnRecoveryKind;
+  readonly attempt: number;
+  readonly resetAt: string | null;
+}
+
+/**
+ * Checks whether an already-scheduled recovery attempt is still allowed under `config`.
+ * Returns `null` when allowed, or the cancellation reason (`"disabled"` or `"budget_exceeded"`).
+ */
+export function pendingRecoveryCancellationReason(
+  pending: PendingRecoveryCheck,
+  config: TurnRecoveryConfig,
+): "disabled" | "budget_exceeded" | null {
+  if (pending.kind === "usage_limit") {
+    if (!config.autoResumeOnUsageLimit) return "disabled";
+    if (pending.resetAt === null) {
+      if (config.autoResumeMaxRetries <= 0) return "disabled";
+      if (pending.attempt > config.autoResumeMaxRetries) return "budget_exceeded";
+    }
+    return null;
+  }
+  if (!config.autoResumeOnError || config.autoResumeMaxRetries <= 0) {
+    return "disabled";
+  }
+  if (pending.attempt > config.autoResumeMaxRetries) {
+    return "budget_exceeded";
+  }
+  return null;
+}
 
 export type TurnRecoveryDecision =
   | {
@@ -103,7 +134,18 @@ const PERMANENT_ERROR_RE =
   /\b(unauthorized|forbidden|invalid[_ ]?api[_ ]?key|authentication failed|not logged in|invalid[_ ]?request|context[_ ]?length|prompt is too long|request too large|400 bad request|401|403|404|413|422)\b/i;
 
 const TRANSIENT_NETWORK_RE =
-  /\b(econnreset|econnrefused|etimedout|enotfound|eai_again|epipe|ehostunreach|enetunreach|socket hang up|fetch failed|network error|network changed|connection closed|connection reset|connection lost|connection refused|stream closed|unexpected eof|eof before|tls handshake|broken pipe|timed out|timeout)\b/i;
+  /\b(econnreset|econnrefused|etimedout|enotfound|eai_again|epipe|ehostunreach|enetunreach|socket hang up|fetch failed|network error|network issue|network changed|network is unreachable|no such host|connection closed|connection reset|connection lost|connection refused|stream closed|unexpected eof|eof before|tls handshake|broken pipe|timed out|timeout)\b/i;
+
+const ANTIGRAVITY_NETWORK_ISSUE_BANNER_RE =
+  /^(?:⚠\uFE0F?\s*)?There was a network issue connecting to the server, please try again\.$/;
+
+/**
+ * Matches Antigravity's standalone chat error banner emitted when a post-settle wakeup fails
+ * without a `session/prompt` in flight (so upstream `watchPromptOutcome` never ran).
+ */
+export function isAntigravityNetworkIssueBanner(text: string): boolean {
+  return ANTIGRAVITY_NETWORK_ISSUE_BANNER_RE.test(text.trim());
+}
 
 const TRANSIENT_SERVER_RE =
   /\b(502|503|504|529|bad gateway|service unavailable|gateway timeout|overloaded|temporarily unavailable|internal server error|try again later|rate[_ ]?limit|too many requests|429)\b/i;

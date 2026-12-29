@@ -94,19 +94,32 @@ a bounded per-turn workspace snapshot store (`bridge/src/fileRollback.ts`):
 - **Workspace snapshot scope:** restoration rolls the workspace back to the pre-turn snapshot. Any uncommitted edits made
   by the user or other sessions since the target turn can also be lost, and new files created since then will be removed.
   Git index and commits (`HEAD`) are unaffected (it never runs `git reset`, `git clean`, or `git checkout`).
-- **Git repositories:** snapshots dirty, staged, untracked, and deleted files before each turn (capped at 10 MiB/file,
-  50 MiB/turn, 150 MiB/session deduplicated, 64 turns) and restores clean tracked files from pre-turn `HEAD` using
-  read-only git commands. Pre-turn uncommitted edits and untouched ignored files are preserved. If `HEAD` moved during
+- **Git repositories:** snapshots dirty, staged, untracked, and deleted files in bounded async batches before each turn
+  (capped at 10 MiB/file, 50 MiB/turn, 150 MiB/session deduplicated blobs, 20,000 entries/turn, 50,000 retained metadata
+  entries across up to 64 turns) and restores clean tracked files from pre-turn `HEAD` using read-only git commands.
+  When retained metadata exceeds 50,000 entries, the oldest snapshots are evicted (keeping at least the newest turn);
+  if a single capture exceeds the per-turn entry cap it is recorded as `unavailable` (failing preflight closed rather
+  than dropping files). Pre-turn uncommitted edits and untouched ignored files are preserved. If `HEAD` moved during
   rolled-back turns, working-tree files are still restored and the status message notes that `git reset` was not run.
-- **Non-git folders:** takes a bounded workspace snapshot (up to 2,000 files, skipping `.git`, `node_modules`, `target`,
-  `.venv`, `dist`, `build`, etc.) and refuses full capture on `/` or the home directory (or when caps are exceeded).
+- **Non-git folders:** takes a bounded async workspace snapshot (up to 2,000 files, skipping `.git`, `node_modules`,
+  `target`, `.venv`, `dist`, `build`, etc., subject to the same session-wide 50,000-entry eviction budget) and refuses
+  full capture on `/` or the home directory (or when caps are exceeded).
 - **Outside-repo files (`includeOutsideRepo`, default off):** never scans the filesystem broadly; only restores tracked
   outside-repo edits captured via pre-edit hooks (Cursor, Antigravity, Claude `canUseTool`) or unambiguous `file_change`
-  inverses. Unobserved shell or external edits outside the repo may go unreported and unrecovered; observed but
-  unrecoverable edits (e.g. externally modified files) are skipped and reported in the daemon's result message.
-- **Limits & partial failures:** turns from earlier/resumed daemon sessions or evicted past 64 turns have no snapshot;
-  `session.rollback` fails preflight (`ok: false`) and leaves both conversation and files untouched. Busy or closing
-  sessions are refused. If the conversation was already rewound but file restoration partially failed (`filesOk: false`),
+  inverses. At application time, pre-edit snapshots and created-file records verify the expected post-edit content
+  fingerprint captured when the completed `file_change` item was observed, while exact-replace and unified-diff records
+  use strict inverse matching against the current file contents. Unobserved shell or external edits outside the repo may
+  go unreported and unrecovered; observed edits whose post-edit fingerprint was not captured, whose file was
+  independently modified afterward, or whose inverse match is ambiguous are skipped, preserved on disk, and reported in
+  the daemon's warning.
+- **Limits, preflight safety & partial failures:** before rewinding the conversation, `session.rollback` runs workspace
+  preflight checks and fails closed (`ok: false`, leaving both conversation and files untouched) when a snapshot is
+  missing (earlier/resumed daemon session or evicted past 64 turns), when the workspace or Git root identity changed,
+  when any pre-turn skipped file (over 10 MiB, memory budget, or special/unreadable entry) is missing or replaced on
+  disk (preventing overwrites or deletions of a renamed copy), or when external Git ignore rules (`.git/info/exclude` or
+  `core.excludesFile`) changed and rollback would delete untracked files. Stationary skipped files still allow ordinary
+  restores of other files while reporting an incomplete rollback warning. Busy or closing sessions are also refused. If
+  the conversation was already rewound and file restoration partially failed or skipped ambiguous files (`filesOk: false`),
   the TUI updates the conversation and surfaces the daemon's warning first.
 
 A prompt that starts with `//` goes to the harness as its own command, without anything added.

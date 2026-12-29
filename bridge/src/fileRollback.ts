@@ -25,10 +25,15 @@ export const DEFAULT_MAX_TURN_BYTES = 50 * 1024 * 1024; // 50 MiB per turn
 export const DEFAULT_MAX_SESSION_BYTES = 150 * 1024 * 1024; // 150 MiB total unique blobs per session
 export const DEFAULT_MAX_NON_GIT_FILES = 2_000;
 export const DEFAULT_MAX_TURNS_RETAINED = 64;
+export const DEFAULT_MAX_TURN_ENTRIES = 20_000; // hard safety cap per capture (metadata entries)
+export const DEFAULT_MAX_SESSION_ENTRIES = 50_000; // hard safety cap on retained metadata entries across turns
 
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const GIT_LS_TREE_BATCH_SIZE = 200;
+const CAPTURE_BATCH_SIZE = 32;
+const CAPTURE_CONCURRENT_READ_MAX_BYTES = 256 * 1024;
+const NON_GIT_WALK_YIELD_INTERVAL = 16;
 
 const EXCLUDED_NON_GIT_DIRS = new Set([
   ".git",
@@ -51,6 +56,8 @@ export interface FileRollbackLimits {
   readonly maxSessionBytes?: number;
   readonly maxNonGitFiles?: number;
   readonly maxTurnsRetained?: number;
+  readonly maxTurnEntries?: number;
+  readonly maxSessionEntries?: number;
 }
 
 interface ResolvedLimits {
@@ -59,6 +66,8 @@ interface ResolvedLimits {
   readonly maxSessionBytes: number;
   readonly maxNonGitFiles: number;
   readonly maxTurnsRetained: number;
+  readonly maxTurnEntries: number;
+  readonly maxSessionEntries: number;
 }
 
 function resolveLimits(limits?: FileRollbackLimits): ResolvedLimits {
@@ -67,8 +76,24 @@ function resolveLimits(limits?: FileRollbackLimits): ResolvedLimits {
     maxTurnBytes: limits?.maxTurnBytes ?? DEFAULT_MAX_TURN_BYTES,
     maxSessionBytes: limits?.maxSessionBytes ?? DEFAULT_MAX_SESSION_BYTES,
     maxNonGitFiles: limits?.maxNonGitFiles ?? DEFAULT_MAX_NON_GIT_FILES,
-    maxTurnsRetained: limits?.maxTurnsRetained ?? DEFAULT_MAX_TURNS_RETAINED,
+    maxTurnsRetained: Math.max(1, limits?.maxTurnsRetained ?? DEFAULT_MAX_TURNS_RETAINED),
+    maxTurnEntries: Math.max(1, limits?.maxTurnEntries ?? DEFAULT_MAX_TURN_ENTRIES),
+    maxSessionEntries: Math.max(1, limits?.maxSessionEntries ?? DEFAULT_MAX_SESSION_ENTRIES),
   };
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function snapshotEntryCount(snap: TurnSnapshot): number {
+  return (
+    snap.entries.size +
+    snap.outsideEdits.length +
+    snap.ignoredInsideEdits.length +
+    snap.stagedPreSnapshots.size +
+    snap.observedItemIds.size
+  );
 }
 
 interface RootIdentity {
@@ -77,17 +102,47 @@ interface RootIdentity {
   readonly realPath: string;
 }
 
+export interface ExternalIgnoreFingerprint {
+  readonly excludePath: string | null;
+  readonly excludeHash: string;
+  readonly globalExcludesPath: string | null;
+  readonly globalExcludesHash: string;
+}
+
+export type PostEditFingerprint =
+  | { readonly kind: "absent" }
+  | { readonly kind: "file"; readonly sha256: string; readonly size: number }
+  | { readonly kind: "symlink"; readonly target: string }
+  | { readonly kind: "unverified"; readonly reason: string };
+
+export interface SkippedFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+}
+
 export type CapturedEntry =
   | { readonly kind: "absent" }
   | { readonly kind: "file"; readonly blobHash: string; readonly mode: number; readonly size: number }
   | { readonly kind: "symlink"; readonly target: string }
-  | { readonly kind: "skipped_too_large"; readonly size: number }
-  | { readonly kind: "skipped_budget"; readonly size: number }
-  | { readonly kind: "skipped_special"; readonly detail: string };
+  | { readonly kind: "skipped_too_large"; readonly size: number; readonly identity?: SkippedFileIdentity }
+  | { readonly kind: "skipped_budget"; readonly size: number; readonly identity?: SkippedFileIdentity }
+  | { readonly kind: "skipped_special"; readonly detail: string; readonly identity?: SkippedFileIdentity };
 
 export type OutsideEditRecord =
-  | { readonly kind: "pre_snapshot"; readonly absPath: string; readonly canonicalParent: string; readonly entry: CapturedEntry }
-  | { readonly kind: "inverse_created"; readonly absPath: string; readonly canonicalParent: string }
+  | {
+      readonly kind: "pre_snapshot";
+      readonly absPath: string;
+      readonly canonicalParent: string;
+      readonly entry: CapturedEntry;
+      expectedPost?: PostEditFingerprint;
+    }
+  | {
+      readonly kind: "inverse_created";
+      readonly absPath: string;
+      readonly canonicalParent: string;
+      readonly expectedPost: PostEditFingerprint;
+    }
   | { readonly kind: "inverse_replace"; readonly absPath: string; readonly canonicalParent: string; readonly oldStr: string; readonly newStr: string }
   | { readonly kind: "inverse_diff"; readonly absPath: string; readonly canonicalParent: string; readonly diffStr: string }
   | { readonly kind: "unrecoverable"; readonly absPath: string; readonly reason: string };
@@ -106,6 +161,7 @@ export interface TurnSnapshot {
   readonly rootDir: string;
   readonly rootIdentity: RootIdentity | null;
   readonly headCommit: string | null;
+  readonly externalIgnoreFingerprint: ExternalIgnoreFingerprint | null;
   readonly entries: Map<string, CapturedEntry>;
   readonly unavailableReason?: string;
   readonly captureWarnings: Array<string>;
@@ -115,6 +171,7 @@ export interface TurnSnapshot {
   readonly stagedPreSnapshots: Map<string, StagedPreSnapshot>;
   readonly preCapturedPaths: Set<string>;
   readonly observedItemIds: Set<string>;
+  outsideMetadataOverflow: boolean;
 }
 
 export interface FileRollbackPreflight {
@@ -456,6 +513,137 @@ function isIgnoreRulePath(relPath: string): boolean {
   return base === ".gitignore" || relPath === ".git/info/exclude";
 }
 
+const MAX_IGNORE_RULE_FILE_BYTES = 2 * 1024 * 1024;
+
+function hashIgnoreRuleFile(absPath: string): string {
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.statSync(absPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "absent";
+    return `error:${code ?? "stat-failed"}`;
+  }
+  if (!stat.isFile()) return "error:not-a-file";
+  if (stat.size > MAX_IGNORE_RULE_FILE_BYTES) return "error:too-large";
+  try {
+    const content = NodeFS.readFileSync(absPath);
+    return NodeCrypto.createHash("sha256").update(content).digest("hex");
+  } catch (err) {
+    return `error:${(err as NodeJS.ErrnoException).code ?? "read-failed"}`;
+  }
+}
+
+async function fingerprintExternalIgnoreRules(repoRoot: string): Promise<ExternalIgnoreFingerprint> {
+  const [excludeRes, globalRes] = await Promise.all([
+    runGitText(repoRoot, ["rev-parse", "--git-path", "info/exclude"]),
+    runGitText(repoRoot, ["config", "--path", "--get", "core.excludesfile"]),
+  ]);
+
+  let excludePath: string | null = null;
+  let excludeHash: string;
+  if (excludeRes.ok && excludeRes.stdout.trim().length > 0) {
+    excludePath = NodePath.resolve(repoRoot, excludeRes.stdout.trim());
+    excludeHash = hashIgnoreRuleFile(excludePath);
+  } else {
+    excludeHash = "error:git-path-failed";
+  }
+
+  let globalExcludesPath: string | null = null;
+  let globalExcludesHash: string;
+  if (globalRes.ok && globalRes.stdout.trim().length > 0) {
+    globalExcludesPath = NodePath.resolve(repoRoot, globalRes.stdout.trim());
+    globalExcludesHash = hashIgnoreRuleFile(globalExcludesPath);
+  } else if (!globalRes.ok && globalRes.exitCode === 1) {
+    const xdg = process.env.XDG_CONFIG_HOME?.trim();
+    const defaultGlobal = xdg
+      ? NodePath.join(xdg, "git", "ignore")
+      : NodePath.join(NodeOS.homedir(), ".config", "git", "ignore");
+    globalExcludesPath = NodePath.resolve(defaultGlobal);
+    globalExcludesHash = hashIgnoreRuleFile(globalExcludesPath);
+  } else {
+    globalExcludesHash = "error:git-config-failed";
+  }
+
+  return { excludePath, excludeHash, globalExcludesPath, globalExcludesHash };
+}
+
+function externalIgnoreRulesChanged(
+  before: ExternalIgnoreFingerprint | null,
+  after: ExternalIgnoreFingerprint | null,
+): boolean {
+  if (!before || !after) return true;
+  if (before.excludeHash.startsWith("error:") || after.excludeHash.startsWith("error:")) return true;
+  if (before.globalExcludesHash.startsWith("error:") || after.globalExcludesHash.startsWith("error:")) return true;
+  if (before.excludePath !== after.excludePath || before.excludeHash !== after.excludeHash) return true;
+  if (before.globalExcludesPath !== after.globalExcludesPath || before.globalExcludesHash !== after.globalExcludesHash) {
+    return true;
+  }
+  return false;
+}
+
+function capturePostEditFingerprint(absPath: string, maxFileBytes: number): PostEditFingerprint {
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.lstatSync(absPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "absent" };
+    return { kind: "unverified", reason: `could not inspect post-edit state (${code ?? "stat failed"})` };
+  }
+  if (stat.isSymbolicLink()) {
+    try {
+      return { kind: "symlink", target: NodeFS.readlinkSync(absPath) };
+    } catch {
+      return { kind: "unverified", reason: "could not read post-edit symlink target" };
+    }
+  }
+  if (stat.isDirectory()) {
+    return { kind: "unverified", reason: "post-edit path is a directory" };
+  }
+  if (!stat.isFile()) {
+    return { kind: "unverified", reason: "post-edit path is not a regular file" };
+  }
+  if (stat.size > maxFileBytes) {
+    return { kind: "unverified", reason: "post-edit file exceeds size limit for verification" };
+  }
+  try {
+    const content = NodeFS.readFileSync(absPath);
+    if (content.length > maxFileBytes) {
+      return { kind: "unverified", reason: "post-edit file exceeds size limit for verification" };
+    }
+    const sha256 = NodeCrypto.createHash("sha256").update(content).digest("hex");
+    return { kind: "file", sha256, size: content.length };
+  } catch (err) {
+    return {
+      kind: "unverified",
+      reason: `could not read post-edit state (${(err as NodeJS.ErrnoException).code ?? "read failed"})`,
+    };
+  }
+}
+
+function formatPathPreview(paths: ReadonlyArray<string>): string {
+  const preview = paths.slice(0, 2).join(", ");
+  const more = paths.length > 2 ? ` (+${paths.length - 2} more)` : "";
+  return `${preview}${more}`;
+}
+
+function formatSkippedSourceMissingRefusal(missingPaths: ReadonlyArray<string>): string {
+  return (
+    `File rollback refused: pre-turn snapshot skipped ${plural(missingPaths.length, "file")} ` +
+    `(${formatPathPreview(missingPaths)}) that ${missingPaths.length === 1 ? "is" : "are"} now missing or replaced, ` +
+    `so restoring or deleting workspace files could destroy the only remaining copy.`
+  );
+}
+
+function formatExternalIgnoreRefusal(implicitDeletions: ReadonlyArray<string>): string {
+  return (
+    `File rollback refused: Git ignore/exclude rules changed since the pre-turn snapshot, ` +
+    `so deleting ${plural(implicitDeletions.length, "untracked file")} ` +
+    `(${formatPathPreview(implicitDeletions)}) is unsafe (previously ignored files could be lost).`
+  );
+}
+
 function getRootIdentity(rootDir: string): RootIdentity | null {
   try {
     const realPath = NodeFS.realpathSync(rootDir);
@@ -512,6 +700,35 @@ function verifyNoSymlinkAncestorsBelow(absPath: string, baseDir: string): string
       const st = NodeFS.lstatSync(cur);
       if (st.isSymbolicLink()) return `Refusing to traverse symlink ancestor: ${cur}`;
       if (!st.isDirectory()) return `Conflicting non-directory ancestor: ${cur}`;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      return `Cannot inspect ancestor ${cur}: ${(err as NodeJS.ErrnoException).code ?? "error"}`;
+    }
+  }
+  return null;
+}
+
+async function verifyNoSymlinkAncestorsBelowAsync(
+  absPath: string,
+  baseDir: string,
+  verifiedDirs: Set<string>,
+): Promise<string | null> {
+  const rel = NodePath.relative(baseDir, absPath);
+  if (!rel || rel.startsWith("..") || NodePath.isAbsolute(rel)) {
+    return `Path escapes workspace root: ${absPath}`;
+  }
+  const parts = rel.split(NodePath.sep);
+  let cur = baseDir;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const part = parts[i]!;
+    if (part.toLowerCase() === ".git") return `Refusing path inside .git: ${absPath}`;
+    cur = NodePath.join(cur, part);
+    if (verifiedDirs.has(cur)) continue;
+    try {
+      const st = await NodeFS.promises.lstat(cur);
+      if (st.isSymbolicLink()) return `Refusing to traverse symlink ancestor: ${cur}`;
+      if (!st.isDirectory()) return `Conflicting non-directory ancestor: ${cur}`;
+      verifiedDirs.add(cur);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
       return `Cannot inspect ancestor ${cur}: ${(err as NodeJS.ErrnoException).code ?? "error"}`;
@@ -602,6 +819,29 @@ function isUnsafeNonGitRoot(dir: string): string | null {
   return null;
 }
 
+const OPEN_NOFOLLOW_FLAGS =
+  NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0) | (NodeFS.constants.O_NONBLOCK ?? 0);
+
+type StatClassification =
+  | { readonly kind: "regular"; readonly identity: SkippedFileIdentity }
+  | { readonly kind: "symlink"; readonly identity: SkippedFileIdentity }
+  | { readonly kind: "entry"; readonly entry: CapturedEntry; readonly warningDetail?: string };
+
+function classifyStatForCapture(stat: NodeFS.Stats, limits: ResolvedLimits): StatClassification {
+  const identity: SkippedFileIdentity = { dev: stat.dev, ino: stat.ino, size: stat.size };
+  if (stat.isSymbolicLink()) return { kind: "symlink", identity };
+  if (stat.isDirectory()) return { kind: "entry", entry: { kind: "skipped_special", detail: "directory", identity } };
+  if (!stat.isFile()) return { kind: "entry", entry: { kind: "skipped_special", detail: "non-regular file", identity } };
+  if (stat.size > limits.maxFileBytes) {
+    return {
+      kind: "entry",
+      entry: { kind: "skipped_too_large", size: stat.size, identity },
+      warningDetail: "exceeds size limit",
+    };
+  }
+  return { kind: "regular", identity };
+}
+
 function capturePathEntry(
   absPath: string,
   blobs: BlobStore,
@@ -616,53 +856,116 @@ function capturePathEntry(
     if (code === "ENOENT" || code === "ENOTDIR") return { kind: "absent" };
     return { kind: "skipped_special", detail: code ?? "stat failed" };
   }
-  if (stat.isSymbolicLink()) {
+  const classified = classifyStatForCapture(stat, limits);
+  if (classified.kind === "entry") return classified.entry;
+  if (classified.kind === "symlink") {
     try {
       return { kind: "symlink", target: NodeFS.readlinkSync(absPath) };
     } catch {
-      return { kind: "skipped_special", detail: "unreadable symlink" };
+      return { kind: "skipped_special", detail: "unreadable symlink", identity: classified.identity };
     }
   }
-  if (stat.isDirectory()) {
-    return { kind: "skipped_special", detail: "directory" };
-  }
-  if (!stat.isFile()) {
-    return { kind: "skipped_special", detail: "non-regular file" };
-  }
-  if (stat.size > limits.maxFileBytes) {
-    return { kind: "skipped_too_large", size: stat.size };
-  }
   if (budget.turnBytesUsed + stat.size > limits.maxTurnBytes) {
-    return { kind: "skipped_budget", size: stat.size };
+    return { kind: "skipped_budget", size: stat.size, identity: classified.identity };
   }
   let content: Buffer;
   try {
     content = NodeFS.readFileSync(absPath);
   } catch (err) {
-    return { kind: "skipped_special", detail: (err as NodeJS.ErrnoException).code ?? "read failed" };
+    return { kind: "skipped_special", detail: (err as NodeJS.ErrnoException).code ?? "read failed", identity: classified.identity };
   }
+  const actualIdentity: SkippedFileIdentity = { dev: stat.dev, ino: stat.ino, size: content.length };
   if (content.length > limits.maxFileBytes) {
-    return { kind: "skipped_too_large", size: content.length };
+    return { kind: "skipped_too_large", size: content.length, identity: actualIdentity };
   }
   const hash = blobs.put(content);
   if (hash === null) {
-    return { kind: "skipped_budget", size: content.length };
+    return { kind: "skipped_budget", size: content.length, identity: actualIdentity };
   }
   budget.turnBytesUsed += content.length;
   return { kind: "file", blobHash: hash, mode: stat.mode & 0o777, size: content.length };
 }
 
-function walkNonGitFiles(
+type BoundedReadResult =
+  | { readonly kind: "ok"; readonly content: Buffer; readonly identity: SkippedFileIdentity }
+  | { readonly kind: "too_large"; readonly size: number; readonly identity: SkippedFileIdentity }
+  | { readonly kind: "special"; readonly detail: string; readonly identity: SkippedFileIdentity };
+
+/**
+ * Opens a regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK`), verifies `fstat`
+ * matches the expected `(dev, ino, size)` regular file, and reads into a single `size + 1` byte
+ * buffer bounded by `maxBytes` so concurrent growth or truncation is rejected rather than storing
+ * a torn partial file or exceeding batch memory bounds.
+ */
+async function readRegularFileNoFollowBounded(
+  absPath: string,
+  expectedStat: NodeFS.Stats,
+  maxBytes: number,
+  maxFileBytes: number,
+): Promise<BoundedReadResult> {
+  const baseIdentity: SkippedFileIdentity = { dev: expectedStat.dev, ino: expectedStat.ino, size: expectedStat.size };
+  let fh: NodeFS.promises.FileHandle | null = null;
+  try {
+    fh = await NodeFS.promises.open(absPath, OPEN_NOFOLLOW_FLAGS);
+    const fstat = await fh.stat();
+    const fIdentity: SkippedFileIdentity = { dev: fstat.dev, ino: fstat.ino, size: fstat.size };
+    if (!fstat.isFile()) {
+      return { kind: "special", detail: "non-regular file", identity: fIdentity };
+    }
+    if (fstat.dev !== expectedStat.dev || fstat.ino !== expectedStat.ino) {
+      return { kind: "special", detail: "file identity changed during capture", identity: fIdentity };
+    }
+    if (fstat.size > maxFileBytes) {
+      return { kind: "too_large", size: fstat.size, identity: fIdentity };
+    }
+    if (fstat.size !== expectedStat.size || fstat.size > maxBytes) {
+      return { kind: "special", detail: "file size changed during capture", identity: fIdentity };
+    }
+
+    const expectedSize = fstat.size;
+    // Allocate a single buffer of expectedSize + 1 so we detect concurrent growth without extra copies.
+    const buf = Buffer.allocUnsafe(expectedSize + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const { bytesRead } = await fh.read(buf, total, buf.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > expectedSize) {
+      if (total > maxFileBytes) {
+        return { kind: "too_large", size: total, identity: { dev: fstat.dev, ino: fstat.ino, size: total } };
+      }
+      return { kind: "special", detail: "file grew during capture", identity: { dev: fstat.dev, ino: fstat.ino, size: total } };
+    }
+    if (total < expectedSize) {
+      return { kind: "special", detail: "file shrank during capture", identity: { dev: fstat.dev, ino: fstat.ino, size: total } };
+    }
+    const content = expectedSize === 0 ? Buffer.alloc(0) : buf.subarray(0, expectedSize);
+    return { kind: "ok", content, identity: { dev: fstat.dev, ino: fstat.ino, size: expectedSize } };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "read failed";
+    return {
+      kind: "special",
+      detail: code === "ELOOP" ? "symlink substituted during capture" : code,
+      identity: baseIdentity,
+    };
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+async function walkNonGitFilesAsync(
   rootDir: string,
   maxFiles: number,
-): { readonly ok: true; readonly files: Array<string> } | { readonly ok: false; readonly reason: string } {
+): Promise<{ readonly ok: true; readonly files: Array<string> } | { readonly ok: false; readonly reason: string }> {
   const files: Array<string> = [];
   const stack: Array<string> = [rootDir];
+  let dirsVisited = 0;
   while (stack.length > 0) {
     const dir = stack.pop()!;
     let dirents: Array<NodeFS.Dirent>;
     try {
-      dirents = NodeFS.readdirSync(dir, { withFileTypes: true });
+      dirents = await NodeFS.promises.readdir(dir, { withFileTypes: true });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code ?? "error";
       return { ok: false, reason: `Could not read workspace directory ${dir} (${code}).` };
@@ -683,8 +986,177 @@ function walkNonGitFiles(
         }
       }
     }
+    dirsVisited += 1;
+    if (dirsVisited % NON_GIT_WALK_YIELD_INTERVAL === 0 && stack.length > 0) {
+      await yieldToEventLoop();
+    }
   }
   return { ok: true, files };
+}
+
+type AsyncCapturePrep =
+  | { readonly kind: "done"; readonly entry: CapturedEntry; readonly warning?: string }
+  | { readonly kind: "read_small"; readonly absPath: string; readonly stat: NodeFS.Stats }
+  | { readonly kind: "read_large"; readonly absPath: string; readonly stat: NodeFS.Stats };
+
+/**
+ * Captures a list of workspace files in bounded async batches with cooperative event-loop yields
+ * so large captures do not stall unrelated sessions sharing the daemon.
+ */
+async function capturePathsBatched(input: {
+  readonly rootDir: string;
+  readonly items: ReadonlyArray<{ readonly relPath: string; readonly absPath: string }>;
+  readonly blobs: BlobStore;
+  readonly limits: ResolvedLimits;
+  readonly budget: { turnBytesUsed: number };
+  readonly entries: Map<string, CapturedEntry>;
+  readonly captureWarnings: Array<string>;
+  readonly stopOnBudgetExceeded: boolean;
+}): Promise<{ readonly budgetExceeded: boolean }> {
+  const { rootDir, items, blobs, limits, budget, entries, captureWarnings, stopOnBudgetExceeded } = input;
+  const verifiedDirs = new Set<string>();
+
+  for (let start = 0; start < items.length; start += CAPTURE_BATCH_SIZE) {
+    const batch = items.slice(start, start + CAPTURE_BATCH_SIZE);
+
+    // Step 1: verify ancestors and lstat each path in this bounded batch.
+    const preps: Array<AsyncCapturePrep> = await Promise.all(
+      batch.map(async ({ relPath, absPath }): Promise<AsyncCapturePrep> => {
+        const ancestorErr = await verifyNoSymlinkAncestorsBelowAsync(absPath, rootDir, verifiedDirs);
+        if (ancestorErr) {
+          return {
+            kind: "done",
+            entry: { kind: "skipped_special", detail: ancestorErr },
+            warning: `${relPath} (${ancestorErr})`,
+          };
+        }
+        let stat: NodeFS.Stats;
+        try {
+          stat = await NodeFS.promises.lstat(absPath);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "ENOENT" || code === "ENOTDIR") return { kind: "done", entry: { kind: "absent" } };
+          return { kind: "done", entry: { kind: "skipped_special", detail: code ?? "stat failed" } };
+        }
+        const classified = classifyStatForCapture(stat, limits);
+        if (classified.kind === "entry") {
+          return {
+            kind: "done",
+            entry: classified.entry,
+            ...(classified.warningDetail ? { warning: `${relPath} (${classified.warningDetail})` } : {}),
+          };
+        }
+        if (classified.kind === "symlink") {
+          try {
+            return { kind: "done", entry: { kind: "symlink", target: await NodeFS.promises.readlink(absPath) } };
+          } catch {
+            return {
+              kind: "done",
+              entry: { kind: "skipped_special", detail: "unreadable symlink", identity: classified.identity },
+            };
+          }
+        }
+        if (stat.size <= CAPTURE_CONCURRENT_READ_MAX_BYTES) {
+          return { kind: "read_small", absPath, stat };
+        }
+        return { kind: "read_large", absPath, stat };
+      }),
+    );
+
+    // Step 2: read small files concurrently only while within the remaining turn byte budget
+    // (bounded: <= 32 * 256 KiB, O_NOFOLLOW + fstat identity verified + bounded read).
+    const smallReads = new Map<number, BoundedReadResult>();
+    const smallIndices: Array<number> = [];
+    let projectedTurnBytes = budget.turnBytesUsed;
+    for (let i = 0; i < preps.length; i += 1) {
+      const prep = preps[i]!;
+      if (prep.kind !== "read_small") continue;
+      if (projectedTurnBytes + prep.stat.size > limits.maxTurnBytes) {
+        if (stopOnBudgetExceeded) return { budgetExceeded: true };
+        continue;
+      }
+      projectedTurnBytes += prep.stat.size;
+      smallIndices.push(i);
+    }
+    if (smallIndices.length > 0) {
+      const smallMaxBytes = Math.min(limits.maxFileBytes, CAPTURE_CONCURRENT_READ_MAX_BYTES);
+      await Promise.all(
+        smallIndices.map(async (idx) => {
+          const prep = preps[idx] as Extract<AsyncCapturePrep, { readonly kind: "read_small" }>;
+          smallReads.set(
+            idx,
+            await readRegularFileNoFollowBounded(prep.absPath, prep.stat, smallMaxBytes, limits.maxFileBytes),
+          );
+        }),
+      );
+    }
+
+    // Step 3: commit batch in deterministic order, reading large files sequentially with budget checks.
+    for (let i = 0; i < batch.length; i += 1) {
+      const { relPath } = batch[i]!;
+      const prep = preps[i]!;
+      if (prep.kind === "done") {
+        entries.set(relPath, prep.entry);
+        if (prep.warning) captureWarnings.push(prep.warning);
+        continue;
+      }
+
+      const { stat } = prep;
+      const baseIdentity: SkippedFileIdentity = { dev: stat.dev, ino: stat.ino, size: stat.size };
+      if (budget.turnBytesUsed + stat.size > limits.maxTurnBytes) {
+        if (stopOnBudgetExceeded) return { budgetExceeded: true };
+        entries.set(relPath, { kind: "skipped_budget", size: stat.size, identity: baseIdentity });
+        captureWarnings.push(`${relPath} (snapshot memory budget exceeded)`);
+        continue;
+      }
+
+      const readRes: BoundedReadResult =
+        prep.kind === "read_small"
+          ? (smallReads.get(i) ??
+            (await readRegularFileNoFollowBounded(
+              prep.absPath,
+              stat,
+              Math.min(limits.maxFileBytes, CAPTURE_CONCURRENT_READ_MAX_BYTES),
+              limits.maxFileBytes,
+            )))
+          : await readRegularFileNoFollowBounded(prep.absPath, stat, limits.maxFileBytes, limits.maxFileBytes);
+
+      if (readRes.kind === "special") {
+        entries.set(relPath, { kind: "skipped_special", detail: readRes.detail, identity: readRes.identity });
+        continue;
+      }
+      if (readRes.kind === "too_large") {
+        entries.set(relPath, { kind: "skipped_too_large", size: readRes.size, identity: readRes.identity });
+        captureWarnings.push(`${relPath} (exceeds size limit)`);
+        continue;
+      }
+
+      const { content, identity: actualIdentity } = readRes;
+      if (budget.turnBytesUsed + content.length > limits.maxTurnBytes) {
+        if (stopOnBudgetExceeded) return { budgetExceeded: true };
+        entries.set(relPath, { kind: "skipped_budget", size: content.length, identity: actualIdentity });
+        captureWarnings.push(`${relPath} (snapshot memory budget exceeded)`);
+        continue;
+      }
+      const hash = blobs.put(content);
+      if (hash === null) {
+        if (stopOnBudgetExceeded) return { budgetExceeded: true };
+        entries.set(relPath, { kind: "skipped_budget", size: content.length, identity: actualIdentity });
+        captureWarnings.push(`${relPath} (snapshot memory budget exceeded)`);
+        continue;
+      }
+      budget.turnBytesUsed += content.length;
+      entries.set(relPath, { kind: "file", blobHash: hash, mode: stat.mode & 0o777, size: content.length });
+    }
+
+    if (start + CAPTURE_BATCH_SIZE < items.length) {
+      await yieldToEventLoop();
+      // Revalidate parent directories after yielding in case a directory was swapped for a symlink.
+      verifiedDirs.clear();
+    }
+  }
+
+  return { budgetExceeded: false };
 }
 
 function normalizeUserPath(rawPath: string, cwd: string): string | null {
@@ -935,10 +1407,24 @@ export class SessionFileRollbackStore {
     return [...this.#snapshots.keys()].sort((a, b) => a - b);
   }
 
+  get retainedEntryCount(): number {
+    let total = 0;
+    for (const snap of this.#snapshots.values()) {
+      total += snapshotEntryCount(snap);
+    }
+    return total;
+  }
+
   /** Captures the pre-turn state of the workspace before `uiTurn` starts. */
-  async captureBeforeTurn(uiTurn: number): Promise<TurnSnapshot> {
-    for (const key of [...this.#snapshots.keys()]) {
-      if (key >= uiTurn) this.#snapshots.delete(key);
+  async captureBeforeTurn(
+    uiTurn: number,
+    options: { readonly deferCommit?: boolean } = {},
+  ): Promise<TurnSnapshot> {
+    const deferCommit = options.deferCommit === true;
+    if (!deferCommit) {
+      for (const key of [...this.#snapshots.keys()]) {
+        if (key >= uiTurn) this.#snapshots.delete(key);
+      }
     }
 
     const entries = new Map<string, CapturedEntry>();
@@ -952,6 +1438,7 @@ export class SessionFileRollbackStore {
       rootDir,
       rootIdentity: getRootIdentity(rootDir),
       headCommit: null,
+      externalIgnoreFingerprint: null,
       entries: new Map(),
       unavailableReason: reason,
       captureWarnings: [],
@@ -961,6 +1448,7 @@ export class SessionFileRollbackStore {
       stagedPreSnapshots: new Map(),
       preCapturedPaths: new Set(),
       observedItemIds: new Set(),
+      outsideMetadataOverflow: false,
     });
 
     const detected = await detectGitRoot(this.#cwd);
@@ -971,9 +1459,10 @@ export class SessionFileRollbackStore {
     } else if (detected.kind === "git") {
       const gitRoot = detected.rootDir;
       const rootIdentity = getRootIdentity(gitRoot);
-      const [headRes, statusRes] = await Promise.all([
+      const [headRes, statusRes, externalIgnoreFingerprint] = await Promise.all([
         getGitHead(gitRoot),
         listGitStatusPaths(gitRoot),
+        fingerprintExternalIgnoreRules(gitRoot),
       ]);
       if (!rootIdentity) {
         snapshot = makeUnavailable(gitRoot, `Workspace root is not accessible: ${gitRoot}`);
@@ -982,39 +1471,52 @@ export class SessionFileRollbackStore {
       } else if (!statusRes.ok) {
         snapshot = makeUnavailable(gitRoot, statusRes.detail);
       } else {
+        const effectiveEntryCap = Math.min(this.#limits.maxTurnEntries, this.#limits.maxSessionEntries);
+        const safeItems: Array<{ readonly relPath: string; readonly absPath: string }> = [];
+        let exceededEntryCap = false;
         for (const relPath of statusRes.paths) {
           if (!isSafeRepoRelativePath(relPath)) continue;
-          const absPath = NodePath.join(gitRoot, ...relPath.split("/"));
-          const ancestorErr = verifyNoSymlinkAncestorsBelow(absPath, gitRoot);
-          if (ancestorErr) {
-            entries.set(relPath, { kind: "skipped_special", detail: ancestorErr });
-            captureWarnings.push(`${relPath} (${ancestorErr})`);
-            continue;
+          if (safeItems.length >= effectiveEntryCap) {
+            exceededEntryCap = true;
+            break;
           }
-          const entry = capturePathEntry(absPath, this.#blobs, this.#limits, budget);
-          entries.set(relPath, entry);
-          if (entry.kind === "skipped_too_large") {
-            captureWarnings.push(`${relPath} (exceeds size limit)`);
-          } else if (entry.kind === "skipped_budget") {
-            captureWarnings.push(`${relPath} (snapshot memory budget exceeded)`);
-          }
+          safeItems.push({ relPath, absPath: NodePath.join(gitRoot, ...relPath.split("/")) });
         }
-        snapshot = {
-          uiTurn,
-          capturedAtMs: Date.now(),
-          mode: "git",
-          rootDir: gitRoot,
-          rootIdentity,
-          headCommit: headRes.kind === "commit" ? headRes.sha : null,
-          entries,
-          captureWarnings,
-          turnBytesUsed: budget.turnBytesUsed,
-          outsideEdits: [],
-          ignoredInsideEdits: [],
-          stagedPreSnapshots: new Map(),
-          preCapturedPaths: new Set(),
-          observedItemIds: new Set(),
-        };
+        if (exceededEntryCap) {
+          snapshot = makeUnavailable(
+            gitRoot,
+            `Git workspace has more than ${effectiveEntryCap} modified/untracked files, exceeding the safe per-turn snapshot limit (${effectiveEntryCap}).`,
+          );
+        } else {
+          await capturePathsBatched({
+            rootDir: gitRoot,
+            items: safeItems,
+            blobs: this.#blobs,
+            limits: this.#limits,
+            budget,
+            entries,
+            captureWarnings,
+            stopOnBudgetExceeded: false,
+          });
+          snapshot = {
+            uiTurn,
+            capturedAtMs: Date.now(),
+            mode: "git",
+            rootDir: gitRoot,
+            rootIdentity,
+            headCommit: headRes.kind === "commit" ? headRes.sha : null,
+            externalIgnoreFingerprint,
+            entries,
+            captureWarnings,
+            turnBytesUsed: budget.turnBytesUsed,
+            outsideEdits: [],
+            ignoredInsideEdits: [],
+            stagedPreSnapshots: new Map(),
+            preCapturedPaths: new Set(),
+            observedItemIds: new Set(),
+            outsideMetadataOverflow: false,
+          };
+        }
       }
     } else {
       const unsafeReason = isUnsafeNonGitRoot(this.#cwd);
@@ -1025,30 +1527,31 @@ export class SessionFileRollbackStore {
       } else if (!rootIdentity) {
         snapshot = makeUnavailable(resolvedCwd, `Workspace directory is not accessible: ${resolvedCwd}`);
       } else {
-        const walk = walkNonGitFiles(resolvedCwd, this.#limits.maxNonGitFiles);
+        const effectiveNonGitMaxFiles = Math.min(
+          this.#limits.maxNonGitFiles,
+          this.#limits.maxTurnEntries,
+          this.#limits.maxSessionEntries,
+        );
+        const walk = await walkNonGitFilesAsync(resolvedCwd, effectiveNonGitMaxFiles);
         if (!walk.ok) {
           snapshot = makeUnavailable(resolvedCwd, walk.reason);
         } else {
-          let budgetExceeded = false;
+          const safeItems: Array<{ readonly relPath: string; readonly absPath: string }> = [];
           for (const absPath of walk.files) {
             const relPath = toPosixRelative(resolvedCwd, absPath);
             if (!isSafeRepoRelativePath(relPath)) continue;
-            const ancestorErr = verifyNoSymlinkAncestorsBelow(absPath, resolvedCwd);
-            if (ancestorErr) {
-              entries.set(relPath, { kind: "skipped_special", detail: ancestorErr });
-              captureWarnings.push(`${relPath} (${ancestorErr})`);
-              continue;
-            }
-            const entry = capturePathEntry(absPath, this.#blobs, this.#limits, budget);
-            if (entry.kind === "skipped_budget") {
-              budgetExceeded = true;
-              break;
-            }
-            entries.set(relPath, entry);
-            if (entry.kind === "skipped_too_large") {
-              captureWarnings.push(`${relPath} (exceeds size limit)`);
-            }
+            safeItems.push({ relPath, absPath });
           }
+          const { budgetExceeded } = await capturePathsBatched({
+            rootDir: resolvedCwd,
+            items: safeItems,
+            blobs: this.#blobs,
+            limits: this.#limits,
+            budget,
+            entries,
+            captureWarnings,
+            stopOnBudgetExceeded: true,
+          });
           snapshot = budgetExceeded
             ? makeUnavailable(resolvedCwd, "Non-git workspace exceeds safe snapshot byte budget.")
             : {
@@ -1058,6 +1561,7 @@ export class SessionFileRollbackStore {
                 rootDir: resolvedCwd,
                 rootIdentity,
                 headCommit: null,
+                externalIgnoreFingerprint: null,
                 entries,
                 captureWarnings,
                 turnBytesUsed: budget.turnBytesUsed,
@@ -1066,15 +1570,53 @@ export class SessionFileRollbackStore {
                 stagedPreSnapshots: new Map(),
                 preCapturedPaths: new Set(),
                 observedItemIds: new Set(),
+                outsideMetadataOverflow: false,
               };
         }
       }
     }
 
-    this.#snapshots.set(uiTurn, snapshot);
+    if (!deferCommit) {
+      this.commitCapturedTurn(snapshot);
+    }
+    return snapshot;
+  }
+
+  /** Commits a prepared snapshot returned by `captureBeforeTurn(uiTurn, { deferCommit: true })`. */
+  commitCapturedTurn(snapshot: TurnSnapshot): void {
+    for (const key of [...this.#snapshots.keys()]) {
+      if (key >= snapshot.uiTurn) this.#snapshots.delete(key);
+    }
+    this.#snapshots.set(snapshot.uiTurn, snapshot);
     this.#evictOldTurns();
     this.#gcBlobs();
-    return snapshot;
+  }
+
+  /**
+   * Discards a prepared (or committed) snapshot by identity so a stale/rejected capture
+   * cannot overwrite or evict a newer turn's snapshot.
+   */
+  discardPreparedTurn(snapshot?: TurnSnapshot): void {
+    if (snapshot && this.#snapshots.get(snapshot.uiTurn) === snapshot) {
+      this.#snapshots.delete(snapshot.uiTurn);
+    }
+    this.#gcBlobs();
+  }
+
+  #tryReserveTurnMetadata(snap: TurnSnapshot, slots: number, isOutside: boolean): boolean {
+    const effectiveTurnCap = Math.min(this.#limits.maxTurnEntries, this.#limits.maxSessionEntries);
+    if (snapshotEntryCount(snap) + slots > effectiveTurnCap) {
+      if (isOutside) snap.outsideMetadataOverflow = true;
+      return false;
+    }
+    return true;
+  }
+
+  #enforceSessionMetadataCap(): void {
+    if (this.retainedEntryCount > this.#limits.maxSessionEntries) {
+      this.#evictOldTurns();
+      this.#gcBlobs();
+    }
   }
 
   /**
@@ -1085,12 +1627,14 @@ export class SessionFileRollbackStore {
   stagePreEditPaths(uiTurn: number, rawPaths: ReadonlyArray<string>): void {
     const snap = this.#snapshots.get(uiTurn);
     if (!snap) return;
+    let added = false;
     for (const raw of rawPaths) {
       const absPath = normalizeUserPath(raw, this.#cwd);
       if (!absPath || hasGitSegment(absPath)) continue;
       if (snap.preCapturedPaths.has(absPath) || snap.stagedPreSnapshots.has(absPath)) continue;
       const inside = isInside(absPath, snap.rootDir);
       if (inside && snap.mode === "nongit") continue;
+      if (!this.#tryReserveTurnMetadata(snap, 1, !inside)) continue;
       if (inside && snap.mode === "git") {
         const rel = toPosixRelative(snap.rootDir, absPath);
         if (snap.entries.has(rel)) continue;
@@ -1099,13 +1643,16 @@ export class SessionFileRollbackStore {
         if (!canonicalParent) continue;
         const entry = capturePathEntry(absPath, this.#blobs, this.#limits, snap);
         snap.stagedPreSnapshots.set(absPath, { absPath, canonicalParent, inside: true, entry });
+        added = true;
         continue;
       }
       const canonicalParent = resolveCanonicalParent(absPath);
       if (!canonicalParent) continue;
       const entry = capturePathEntry(absPath, this.#blobs, this.#limits, snap);
       snap.stagedPreSnapshots.set(absPath, { absPath, canonicalParent, inside: false, entry });
+      added = true;
     }
+    if (added) this.#enforceSessionMetadataCap();
   }
 
   /** Commits staged pre-edit snapshots once the edit tool is actually allowed to execute. */
@@ -1157,7 +1704,6 @@ export class SessionFileRollbackStore {
     const snap = this.#snapshots.get(uiTurn);
     if (!snap) return;
     if (snap.observedItemIds.has(item.id)) return;
-    snap.observedItemIds.add(item.id);
 
     const targets: Array<{ readonly rawPath: string; readonly operation?: string | undefined }> = [];
     if (item.changes && item.changes.length > 0) {
@@ -1169,18 +1715,38 @@ export class SessionFileRollbackStore {
       targets.push({ rawPath: item.fileName, operation: item.operation });
     }
 
+    const touchesOutside = targets.some((t) => {
+      const abs = normalizeUserPath(t.rawPath, this.#cwd);
+      return abs !== null && !hasGitSegment(abs) && !isInside(abs, snap.rootDir);
+    });
+    if (!this.#tryReserveTurnMetadata(snap, 1, touchesOutside)) return;
+    snap.observedItemIds.add(item.id);
+
     for (const target of targets) {
       const absPath = normalizeUserPath(target.rawPath, this.#cwd);
       if (!absPath || hasGitSegment(absPath)) continue;
 
-      // If a pre-edit hook staged this path (e.g. Antigravity `ask` that the user approved), promote it now.
+      // If a pre-edit hook staged this path (e.g. Antigravity `ask` that the user approved), promote it now
+      // and fall through so outside-repo pre-snapshots record their expected post-edit fingerprint.
       if (snap.stagedPreSnapshots.has(absPath)) {
         this.commitStagedPreEditPaths(uiTurn, [absPath]);
-        continue;
       }
 
       if (isInside(absPath, snap.rootDir)) continue;
-      if (snap.preCapturedPaths.has(absPath)) continue;
+      if (snap.preCapturedPaths.has(absPath)) {
+        // Record the expected post-edit state so rollback can verify no later independent edit occurred.
+        const post = capturePostEditFingerprint(absPath, this.#limits.maxFileBytes);
+        for (let idx = snap.outsideEdits.length - 1; idx >= 0; idx -= 1) {
+          const existing = snap.outsideEdits[idx]!;
+          if (existing.kind === "pre_snapshot" && existing.absPath === absPath) {
+            existing.expectedPost = post;
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (!this.#tryReserveTurnMetadata(snap, 1, true)) continue;
 
       const canonicalParent = resolveCanonicalParent(absPath);
       if (!canonicalParent) {
@@ -1194,7 +1760,8 @@ export class SessionFileRollbackStore {
 
       const op = (target.operation ?? item.operation ?? "").toLowerCase();
       if (op === "create" || op === "add" || op === "created") {
-        snap.outsideEdits.push({ kind: "inverse_created", absPath, canonicalParent });
+        const expectedPost = capturePostEditFingerprint(absPath, this.#limits.maxFileBytes);
+        snap.outsideEdits.push({ kind: "inverse_created", absPath, canonicalParent, expectedPost });
         continue;
       }
       if (
@@ -1250,6 +1817,7 @@ export class SessionFileRollbackStore {
           : "edit outside the repository has no pre-edit snapshot or invertible diff",
       });
     }
+    this.#enforceSessionMetadataCap();
   }
 
   /** Discards the snapshot for a turn whose start failed before the provider ran. */
@@ -1271,8 +1839,91 @@ export class SessionFileRollbackStore {
     if (changed) this.#gcBlobs();
   }
 
-  /** Checks whether file rollback to the state before `targetUiTurn` can run safely. */
-  async preflightRollback(targetUiTurn: number): Promise<FileRollbackPreflight> {
+  #findMissingOrReplacedSkippedPaths(snap: TurnSnapshot): Array<string> {
+    const missingOrReplaced: Array<string> = [];
+    for (const [relPath, entry] of snap.entries) {
+      if (entry.kind === "file") {
+        if (!this.#blobs.get(entry.blobHash)) missingOrReplaced.push(relPath);
+        continue;
+      }
+      if (
+        entry.kind !== "skipped_too_large" &&
+        entry.kind !== "skipped_budget" &&
+        entry.kind !== "skipped_special"
+      ) {
+        continue;
+      }
+      const absPath = NodePath.join(snap.rootDir, ...relPath.split("/"));
+      let stat: NodeFS.Stats;
+      try {
+        stat = NodeFS.lstatSync(absPath);
+      } catch {
+        missingOrReplaced.push(relPath);
+        continue;
+      }
+      if (entry.kind === "skipped_too_large" || entry.kind === "skipped_budget") {
+        if (
+          !stat.isFile() ||
+          (entry.identity &&
+            (stat.dev !== entry.identity.dev ||
+              stat.ino !== entry.identity.ino ||
+              stat.size !== entry.identity.size))
+        ) {
+          missingOrReplaced.push(relPath);
+        }
+      } else if (
+        entry.identity &&
+        (stat.dev !== entry.identity.dev || stat.ino !== entry.identity.ino)
+      ) {
+        missingOrReplaced.push(relPath);
+      }
+    }
+    return missingOrReplaced;
+  }
+
+  async #discoverGitCandidates(
+    snap: TurnSnapshot,
+    currentHead: string | null,
+    statusPaths: ReadonlySet<string>,
+  ): Promise<
+    | { readonly ok: true; readonly headMoved: boolean; readonly safeCandidates: Array<string> }
+    | { readonly ok: false; readonly detail: string }
+  > {
+    const headMoved = snap.headCommit !== currentHead;
+    const candidates = new Set<string>(snap.entries.keys());
+    for (const p of statusPaths) candidates.add(p);
+
+    if (snap.headCommit !== null && headMoved) {
+      const diffRes = await listGitDiffFromCommit(snap.rootDir, snap.headCommit);
+      if (!diffRes.ok) return { ok: false, detail: diffRes.detail };
+      for (const p of diffRes.paths) candidates.add(p);
+    } else if (snap.headCommit === null && currentHead !== null) {
+      const trackedRes = await listGitTrackedFiles(snap.rootDir);
+      if (!trackedRes.ok) return { ok: false, detail: trackedRes.detail };
+      for (const p of trackedRes.paths) candidates.add(p);
+    }
+    return {
+      ok: true,
+      headMoved,
+      safeCandidates: [...candidates].filter(isSafeRepoRelativePath),
+    };
+  }
+
+  async #preflightWorkspace(targetUiTurn: number): Promise<
+    | { readonly ok: false; readonly message: string }
+    | {
+        readonly ok: true;
+        readonly snap: TurnSnapshot;
+        readonly gitState?: {
+          readonly currentHead: string | null;
+          readonly statusPaths: Set<string>;
+          readonly externalIgnoreUncertain: boolean;
+          readonly headMoved?: boolean;
+          readonly safeCandidates?: Array<string>;
+          readonly treeEntries?: Map<string, GitTreeEntry>;
+        };
+      }
+  > {
     const snap = this.#snapshots.get(targetUiTurn);
     if (!snap) {
       return {
@@ -1290,6 +1941,18 @@ export class SessionFileRollbackStore {
     if (rootErr) {
       return { ok: false, message: `File rollback unavailable: ${rootErr}` };
     }
+
+    // Fast conservative guard: if any pre-turn skipped file is now missing or replaced,
+    // it may have been renamed onto a new path OR onto an existing tracked/dirty/non-git file,
+    // so refuse rollback before conversation mutation or any file write/deletion.
+    const missingOrReplacedSkipped = this.#findMissingOrReplacedSkippedPaths(snap);
+    if (missingOrReplacedSkipped.length > 0) {
+      return {
+        ok: false,
+        message: formatSkippedSourceMissingRefusal(missingOrReplacedSkipped),
+      };
+    }
+
     if (snap.mode === "git") {
       const detected = await detectGitRoot(snap.rootDir);
       if (detected.kind !== "git" || detected.rootDir !== snap.rootDir) {
@@ -1299,9 +1962,10 @@ export class SessionFileRollbackStore {
           message: `File rollback unavailable: git repository root changed (expected ${snap.rootDir}, found ${found}).`,
         };
       }
-      const [headRes, statusRes] = await Promise.all([
+      const [headRes, statusRes, currentIgnoreFp] = await Promise.all([
         getGitHead(snap.rootDir),
         listGitStatusPaths(snap.rootDir),
+        fingerprintExternalIgnoreRules(snap.rootDir),
       ]);
       if (headRes.kind === "error") {
         return { ok: false, message: `File rollback unavailable: ${headRes.detail}` };
@@ -1309,8 +1973,78 @@ export class SessionFileRollbackStore {
       if (!statusRes.ok) {
         return { ok: false, message: `File rollback unavailable: ${statusRes.detail}` };
       }
+
+      const currentHead = headRes.kind === "commit" ? headRes.sha : null;
+      const externalIgnoreUncertain = externalIgnoreRulesChanged(snap.externalIgnoreFingerprint, currentIgnoreFp);
+
+      // Fast path: when external ignore rules are unchanged (and no skipped source is missing/replaced),
+      // skip extra diff/ls-tree candidate discovery in preflight.
+      if (!externalIgnoreUncertain) {
+        return {
+          ok: true,
+          snap,
+          gitState: {
+            currentHead,
+            statusPaths: statusRes.paths,
+            externalIgnoreUncertain: false,
+          },
+        };
+      }
+
+      // Slow path: external ignore rules changed; inspect candidate implicit deletions before allowing rollback.
+      const discovered = await this.#discoverGitCandidates(snap, currentHead, statusRes.paths);
+      if (!discovered.ok) {
+        return { ok: false, message: `File rollback unavailable: ${discovered.detail}` };
+      }
+      const lookupInHead = discovered.safeCandidates.filter((p) => !snap.entries.has(p));
+      let treeEntries = new Map<string, GitTreeEntry>();
+      if (snap.headCommit !== null && lookupInHead.length > 0) {
+        const lsRes = await batchGetGitTreeEntries(snap.rootDir, snap.headCommit, lookupInHead);
+        if (!lsRes.ok) {
+          return { ok: false, message: `File rollback unavailable: ${lsRes.detail}` };
+        }
+        treeEntries = lsRes.entries;
+      }
+
+      const implicitDeletions: Array<string> = [];
+      for (const relPath of discovered.safeCandidates) {
+        if (snap.entries.has(relPath) || treeEntries.has(relPath)) continue;
+        const absPath = NodePath.join(snap.rootDir, ...relPath.split("/"));
+        try {
+          NodeFS.lstatSync(absPath);
+          implicitDeletions.push(relPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") implicitDeletions.push(relPath);
+        }
+      }
+      if (implicitDeletions.length > 0) {
+        return {
+          ok: false,
+          message: formatExternalIgnoreRefusal(implicitDeletions),
+        };
+      }
+
+      return {
+        ok: true,
+        snap,
+        gitState: {
+          currentHead,
+          statusPaths: statusRes.paths,
+          externalIgnoreUncertain: true,
+          headMoved: discovered.headMoved,
+          safeCandidates: discovered.safeCandidates,
+          treeEntries,
+        },
+      };
     }
-    return { ok: true };
+
+    return { ok: true, snap };
+  }
+
+  /** Checks whether file rollback to the state before `targetUiTurn` can run safely. */
+  async preflightRollback(targetUiTurn: number): Promise<FileRollbackPreflight> {
+    const pre = await this.#preflightWorkspace(targetUiTurn);
+    return pre.ok ? { ok: true } : { ok: false, message: pre.message };
   }
 
   /** Restores workspace files (and optionally tracked outside-repo files) to the state before `targetUiTurn`. */
@@ -1318,7 +2052,7 @@ export class SessionFileRollbackStore {
     targetUiTurn: number,
     options: { readonly includeOutsideRepo?: boolean } = {},
   ): Promise<FileRollbackResult> {
-    const preflight = await this.preflightRollback(targetUiTurn);
+    const preflight = await this.#preflightWorkspace(targetUiTurn);
     if (!preflight.ok) {
       return {
         ok: false,
@@ -1328,13 +2062,13 @@ export class SessionFileRollbackStore {
         outsideRestored: 0,
         outsideRemoved: 0,
         skipped: [],
-        errors: [preflight.message ?? "File rollback unavailable."],
+        errors: [preflight.message],
         headMoved: false,
-        message: preflight.message ?? "File rollback unavailable.",
+        message: preflight.message,
       };
     }
 
-    const snap = this.#snapshots.get(targetUiTurn)!;
+    const snap = preflight.snap;
     const includeOutside = options.includeOutsideRepo === true;
     const rolledBackSnapshots = [...this.#snapshots.values()]
       .filter((s) => s.uiTurn >= targetUiTurn)
@@ -1424,74 +2158,63 @@ export class SessionFileRollbackStore {
     };
 
     // 1. Restore workspace files inside `snap.rootDir`.
-    if (snap.mode === "git") {
-      const headRes = await getGitHead(snap.rootDir);
-      const statusRes = await listGitStatusPaths(snap.rootDir);
-      if (headRes.kind === "error") {
-        errors.push(headRes.detail);
-      } else if (!statusRes.ok) {
-        errors.push(statusRes.detail);
+    if (snap.mode === "git" && preflight.gitState) {
+      const { currentHead, statusPaths, externalIgnoreUncertain } = preflight.gitState;
+      let safeCandidates = preflight.gitState.safeCandidates;
+      let gitQueryFailed = false;
+      if (safeCandidates !== undefined && preflight.gitState.headMoved !== undefined) {
+        headMoved = preflight.gitState.headMoved;
       } else {
-        const currentHead = headRes.kind === "commit" ? headRes.sha : null;
-        headMoved = snap.headCommit !== currentHead;
-        const candidates = new Set<string>(snap.entries.keys());
-        for (const p of statusRes.paths) candidates.add(p);
+        const discovered = await this.#discoverGitCandidates(snap, currentHead, statusPaths);
+        if (!discovered.ok) {
+          errors.push(discovered.detail);
+          gitQueryFailed = true;
+        } else {
+          headMoved = discovered.headMoved;
+          safeCandidates = discovered.safeCandidates;
+        }
+      }
 
-        let gitQueryFailed = false;
-        if (snap.headCommit !== null && headMoved) {
-          const diffRes = await listGitDiffFromCommit(snap.rootDir, snap.headCommit);
-          if (!diffRes.ok) {
-            errors.push(diffRes.detail);
-            gitQueryFailed = true;
-          } else {
-            for (const p of diffRes.paths) candidates.add(p);
+      if (!gitQueryFailed && safeCandidates !== undefined) {
+        // Collect hook-captured inside-repo paths up front so they are included in the batched
+        // target-HEAD lookup even when final `git status` is clean.
+        const ignoredByPath = new Map<string, Extract<OutsideEditRecord, { readonly kind: "pre_snapshot" }>>();
+        for (const s of rolledBackSnapshots) {
+          for (const rec of s.ignoredInsideEdits) {
+            if (rec.kind === "pre_snapshot" && !ignoredByPath.has(rec.absPath)) {
+              ignoredByPath.set(rec.absPath, rec);
+            }
           }
-        } else if (snap.headCommit === null && currentHead !== null) {
-          const trackedRes = await listGitTrackedFiles(snap.rootDir);
-          if (!trackedRes.ok) {
-            errors.push(trackedRes.detail);
-            gitQueryFailed = true;
+        }
+        const hookInsideRelPaths = new Set<string>();
+        for (const absPath of ignoredByPath.keys()) {
+          const rel = toPosixRelative(snap.rootDir, absPath);
+          if (isSafeRepoRelativePath(rel)) hookInsideRelPaths.add(rel);
+        }
+
+        // Reuse preflight tree entries if already fetched, only querying any additional hook paths.
+        const treeEntries = new Map<string, GitTreeEntry>(preflight.gitState.treeEntries ?? []);
+        const lookupInHead = [
+          ...new Set(
+            [...safeCandidates, ...hookInsideRelPaths].filter(
+              (p) => !snap.entries.has(p) && !treeEntries.has(p),
+            ),
+          ),
+        ];
+
+        // Batched git ls-tree lookup (fail closed on error!).
+        let treeFailed = false;
+        if (snap.headCommit !== null && lookupInHead.length > 0) {
+          const lsRes = await batchGetGitTreeEntries(snap.rootDir, snap.headCommit, lookupInHead);
+          if (!lsRes.ok) {
+            errors.push(lsRes.detail);
+            treeFailed = true;
           } else {
-            for (const p of trackedRes.paths) candidates.add(p);
+            for (const [k, v] of lsRes.entries) treeEntries.set(k, v);
           }
         }
 
-        if (!gitQueryFailed) {
-          // Collect hook-captured inside-repo paths up front so they are included in the batched
-          // target-HEAD lookup even when final `git status` is clean.
-          const ignoredByPath = new Map<string, Extract<OutsideEditRecord, { readonly kind: "pre_snapshot" }>>();
-          for (const s of rolledBackSnapshots) {
-            for (const rec of s.ignoredInsideEdits) {
-              if (rec.kind === "pre_snapshot" && !ignoredByPath.has(rec.absPath)) {
-                ignoredByPath.set(rec.absPath, rec);
-              }
-            }
-          }
-          const hookInsideRelPaths = new Set<string>();
-          for (const absPath of ignoredByPath.keys()) {
-            const rel = toPosixRelative(snap.rootDir, absPath);
-            if (isSafeRepoRelativePath(rel)) hookInsideRelPaths.add(rel);
-          }
-
-          const safeCandidates = [...candidates].filter(isSafeRepoRelativePath);
-          const lookupInHead = [
-            ...new Set([...safeCandidates, ...hookInsideRelPaths].filter((p) => !snap.entries.has(p))),
-          ];
-
-          // Batched git ls-tree lookup (fail closed on error!).
-          let treeEntries = new Map<string, GitTreeEntry>();
-          let treeFailed = false;
-          if (snap.headCommit !== null && lookupInHead.length > 0) {
-            const lsRes = await batchGetGitTreeEntries(snap.rootDir, snap.headCommit, lookupInHead);
-            if (!lsRes.ok) {
-              errors.push(lsRes.detail);
-              treeFailed = true;
-            } else {
-              treeEntries = lsRes.entries;
-            }
-          }
-
-          if (!treeFailed) {
+        if (!treeFailed) {
             // Batched git cat-file --batch for all blobs needed from pre-turn HEAD.
             const neededOids: Array<string> = [];
             for (const rel of safeCandidates) {
@@ -1573,6 +2296,7 @@ export class SessionFileRollbackStore {
               // because `.gitignore` was modified or because a preexisting ignored file was force-added.
               // Also verify which hook-captured paths (absent from target HEAD and snap.entries) are
               // genuinely ignored under the restored target rules for Phase C.
+              const effectiveIgnoreUncertain = ignoreRuleRestoreUncertain || externalIgnoreUncertain;
               const implicitDeletions = pendingDeletions
                 .filter((d) => !d.explicitPreAbsent && !isInsideConflictingDir(d.relPath))
                 .map((d) => d.relPath);
@@ -1583,7 +2307,7 @@ export class SessionFileRollbackStore {
 
               let ignoredAfterRestore = new Set<string>();
               let checkIgnoreFailed = false;
-              if (pathsToCheckIgnore.length > 0 && ignoreRuleRestoreUncertain) {
+              if (pathsToCheckIgnore.length > 0 && effectiveIgnoreUncertain) {
                 for (const relPath of implicitDeletions) {
                   skipped.push(`${relPath} (skipped deletion because ignore rules could not be fully restored)`);
                 }
@@ -1600,7 +2324,7 @@ export class SessionFileRollbackStore {
               if (!checkIgnoreFailed) {
                 for (const { relPath, explicitPreAbsent } of pendingDeletions) {
                   if (isInsideConflictingDir(relPath)) continue;
-                  if (!explicitPreAbsent && ignoreRuleRestoreUncertain) continue;
+                  if (!explicitPreAbsent && effectiveIgnoreUncertain) continue;
                   if (!explicitPreAbsent && ignoredAfterRestore.has(relPath)) {
                     // Previously ignored file (e.g. exposed by `.gitignore` edit or force-added): preserve it!
                     continue;
@@ -1614,7 +2338,7 @@ export class SessionFileRollbackStore {
               // the restored target rules AND absent from both target HEAD and pre-turn snap.entries.
               // Ordinary tracked files and newly created non-ignored files are never overwritten by
               // mid-turn hook captures.
-              if (!checkIgnoreFailed && !ignoreRuleRestoreUncertain) {
+              if (!checkIgnoreFailed && !effectiveIgnoreUncertain) {
                 for (const [absPath, rec] of ignoredByPath) {
                   const rel = toPosixRelative(snap.rootDir, absPath);
                   if (!isSafeRepoRelativePath(rel)) continue;
@@ -1626,9 +2350,8 @@ export class SessionFileRollbackStore {
             }
           }
         }
-      }
     } else if (snap.mode === "nongit") {
-      const walk = walkNonGitFiles(snap.rootDir, this.#limits.maxNonGitFiles * 2);
+      const walk = await walkNonGitFilesAsync(snap.rootDir, this.#limits.maxNonGitFiles * 2);
       if (!walk.ok) {
         errors.push(`Workspace scan during rollback failed: ${walk.reason}`);
       } else {
@@ -1666,18 +2389,19 @@ export class SessionFileRollbackStore {
       }
     }
 
+    const anyOutsideOverflow = rolledBackSnapshots.some((s) => s.outsideMetadataOverflow);
+
     let untouchedOutsideCount = 0;
     if (!includeOutside) {
       untouchedOutsideCount = outsideRecordsByPath.size;
+    } else if (anyOutsideOverflow) {
+      skipped.push(
+        "outside-repo files (observed edit metadata exceeded per-turn limit; refusing partial external inverse rollback)",
+      );
     } else {
       for (const [absPath, records] of outsideRecordsByPath) {
-        const first = records[0]!;
-        if (first.kind === "pre_snapshot") {
-          applyCapturedEntry(absPath, absPath, first.entry, null, true, first.canonicalParent);
-          continue;
-        }
-
-        // Pre-validate the ENTIRE inverse chain in memory before writing or removing anything!
+        // Pre-validate the ENTIRE outside-repo chain (including pre_snapshot and inverse_created
+        // post-edit verification) in memory before writing or removing anything!
         const plan = this.#planOutsideInverse(absPath, records);
         if (plan.kind === "skip") {
           skipped.push(`${absPath} (${plan.reason})`);
@@ -1773,6 +2497,71 @@ export class SessionFileRollbackStore {
       }
     };
 
+    const fingerprintOfState = (
+      cur: typeof state,
+    ): PostEditFingerprint => {
+      if (cur.kind === "disk") {
+        return capturePostEditFingerprint(absPath, this.#limits.maxFileBytes);
+      }
+      if (cur.kind === "absent") return { kind: "absent" };
+      if (cur.kind === "symlink") return { kind: "symlink", target: cur.target };
+      const buf = cur.kind === "text" ? Buffer.from(cur.text, "utf8") : cur.content;
+      const sha256 = NodeCrypto.createHash("sha256").update(buf).digest("hex");
+      return { kind: "file", sha256, size: buf.length };
+    };
+
+    const verifyExpectedPost = (
+      cur: typeof state,
+      expectedPost: PostEditFingerprint | undefined,
+      actionLabel: string,
+    ): string | null => {
+      if (!expectedPost) {
+        return `outside-repo post-edit state was not observed; refusing to ${actionLabel} possible independent edits`;
+      }
+      if (expectedPost.kind === "unverified") {
+        return `${expectedPost.reason}; refusing to ${actionLabel}`;
+      }
+      const actual = fingerprintOfState(cur);
+      if (actual.kind === "unverified") {
+        return `${actual.reason}; refusing to ${actionLabel}`;
+      }
+      if (actual.kind !== expectedPost.kind) {
+        return `outside-repo file changed after agent edit; refusing to ${actionLabel}`;
+      }
+      if (actual.kind === "absent") return null;
+      if (actual.kind === "symlink" && expectedPost.kind === "symlink") {
+        return actual.target === expectedPost.target
+          ? null
+          : `outside-repo symlink changed after agent edit; refusing to ${actionLabel}`;
+      }
+      if (actual.kind === "file" && expectedPost.kind === "file") {
+        return actual.sha256 === expectedPost.sha256 && actual.size === expectedPost.size
+          ? null
+          : `outside-repo file changed after agent edit; refusing to ${actionLabel}`;
+      }
+      return `outside-repo file state could not be verified; refusing to ${actionLabel}`;
+    };
+
+    const stateAlreadyMatchesEntry = (
+      cur: typeof state,
+      entry: Extract<CapturedEntry, { readonly kind: "absent" | "symlink" | "file" }>,
+    ): boolean => {
+      const actual = fingerprintOfState(cur);
+      if (entry.kind === "absent") return actual.kind === "absent";
+      if (entry.kind === "symlink") return actual.kind === "symlink" && actual.target === entry.target;
+      if (actual.kind !== "file") return false;
+      if (actual.sha256 !== entry.blobHash || actual.size !== entry.size) return false;
+      if (cur.kind === "disk") {
+        try {
+          const st = NodeFS.lstatSync(absPath);
+          return st.isFile() && (st.mode & 0o111) === (entry.mode & 0o111);
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+
     for (let idx = records.length - 1; idx >= 0; idx -= 1) {
       const rec = records[idx]!;
       if (rec.kind === "unrecoverable") {
@@ -1783,24 +2572,39 @@ export class SessionFileRollbackStore {
         if (e.kind === "skipped_too_large") return { kind: "skip", reason: "exceeded pre-turn snapshot size limit" };
         if (e.kind === "skipped_budget") return { kind: "skip", reason: "exceeded pre-turn snapshot memory budget" };
         if (e.kind === "skipped_special") return { kind: "skip", reason: e.detail };
+        if (e.kind === "file" && !this.#blobs.get(e.blobHash)) {
+          return { kind: "skip", reason: "snapshot blob unavailable" };
+        }
+        if (!stateAlreadyMatchesEntry(state, e)) {
+          const actionLabel = e.kind === "absent" ? "delete" : "overwrite";
+          const mismatch = verifyExpectedPost(state, rec.expectedPost, actionLabel);
+          if (mismatch !== null) {
+            return { kind: "skip", reason: mismatch };
+          }
+        }
         if (e.kind === "absent") {
           state = { kind: "absent", canonicalParent: rec.canonicalParent };
         } else if (e.kind === "symlink") {
           state = { kind: "symlink", target: e.target, canonicalParent: rec.canonicalParent };
         } else {
-          const buf = this.#blobs.get(e.blobHash);
-          if (!buf) return { kind: "skip", reason: "snapshot blob unavailable" };
+          const buf = this.#blobs.get(e.blobHash)!;
           state = { kind: "buffer", content: buf, mode: e.mode, canonicalParent: rec.canonicalParent };
         }
         continue;
       }
       if (rec.kind === "inverse_created") {
         // Reliable evidence of creation ONLY when it is the earliest operation for this file.
-        if (idx === 0) {
-          state = { kind: "absent", canonicalParent: rec.canonicalParent };
-        } else {
+        if (idx !== 0) {
           return { kind: "skip", reason: "cannot verify creation order for outside-repo file" };
         }
+        const alreadyAbsent = state.kind === "disk" && fingerprintOfState(state).kind === "absent";
+        if (!alreadyAbsent) {
+          const mismatch = verifyExpectedPost(state, rec.expectedPost, "delete");
+          if (mismatch !== null) {
+            return { kind: "skip", reason: mismatch };
+          }
+        }
+        state = { kind: "absent", canonicalParent: rec.canonicalParent };
         continue;
       }
       // `inverse_replace` or `inverse_diff`:
@@ -1856,6 +2660,14 @@ export class SessionFileRollbackStore {
     while (keys.length > this.#limits.maxTurnsRetained) {
       const oldest = keys.shift()!;
       this.#snapshots.delete(oldest);
+    }
+    // Enforce session-wide metadata entry budget, always keeping at least the newest turn.
+    let totalEntries = this.retainedEntryCount;
+    while (keys.length > 1 && totalEntries > this.#limits.maxSessionEntries) {
+      const oldest = keys.shift()!;
+      const removed = this.#snapshots.get(oldest);
+      this.#snapshots.delete(oldest);
+      if (removed) totalEntries -= snapshotEntryCount(removed);
     }
   }
 
