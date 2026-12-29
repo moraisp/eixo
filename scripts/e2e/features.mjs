@@ -20,7 +20,7 @@ export const LANES = [
   },
   {
     name: "conversation",
-    turns: 6,
+    turns: 8,
     checks: {
       basic_stream: "a prompt, and the answer as it comes",
       team_view: "--view: a second client reads along (session.attach)",

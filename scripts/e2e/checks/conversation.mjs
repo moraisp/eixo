@@ -1,4 +1,4 @@
-/** One conversation from its first message to a native resume: what most of eixo is about, in six turns. */
+/** One conversation from its first message to a native resume: what most of eixo is about, in eight turns. */
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 

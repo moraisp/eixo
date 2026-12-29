@@ -21,15 +21,53 @@ export const once = (fn) => {
 };
 
 export function expectReply(reply, pattern, what) {
-  if (!pattern.test(reply)) throw new Error(`${what}: ${JSON.stringify(reply.slice(0, 200))}`);
+  if (!pattern.test(reply)) {
+    const err = new Error(`${what}: ${JSON.stringify(reply.slice(0, 200))}`);
+    err.rateLimited = false;
+    throw err;
+  }
 }
 
 export const kindsOf = (asked) => asked.map((r) => r.kind).join(",") || "nothing";
 /** The requests that are about `name`, e.g. a file. */
 export const askedAbout = (asked, name) => asked.filter((r) => r.kind !== "user_input" && JSON.stringify(r).includes(name));
 
-const RATE_LIMITED = /rate[_ ]?limit|too many requests|\b429\b|resource[_ ]?exhausted/i;
-const MINUTE = 60_000;
+export const MINUTE = 60_000;
+export const RATE_LIMIT_CODE = /^(?:429|rate[_ -]?limit(?:_exceeded)?|too[_ -]?many[_ -]?requests|resource[_ -]?exhausted)$/i;
+export const RATE_LIMIT_MESSAGE =
+  /(?:\bhttp(?:\/\d(?:\.\d)?)?\s+429\b|\bstatus(?:\s+code)?[:=\s]+429\b|\berror\s+429\b|\btoo many requests\b|\bresource[_ ]?exhausted\b|\brate[_ -]?limit(?:ed|ing|_exceeded)?\b)/i;
+
+export function isRateLimitCode(code) {
+  if (code === 429) return true;
+  return typeof code === "string" && RATE_LIMIT_CODE.test(code.trim());
+}
+
+/**
+ * Inspects a structured provider/transport failure payload (e.g. `turn.completed` `payload.failure`,
+ * `turn.start` RPC error, or CLI `stderr`). Does not scan arbitrary model stdout or assertion text.
+ */
+export function isRateLimitFailure(failure) {
+  if (!failure) return false;
+  if (typeof failure === "string") return RATE_LIMIT_MESSAGE.test(failure);
+  if (typeof failure !== "object") return false;
+  if ([failure.status, failure.statusCode, failure.httpStatus].includes(429)) return true;
+  if ([failure.code, failure.type, failure.reason].some(isRateLimitCode)) return true;
+  if (typeof failure.message === "string" && RATE_LIMIT_MESSAGE.test(failure.message)) return true;
+  if (failure.error && isRateLimitFailure(failure.error)) return true;
+  return false;
+}
+
+/**
+ * Returns true only for errors explicitly tagged at the provider/transport boundary (`rateLimited: true`)
+ * or carrying structured HTTP 429 / provider throttle status/code fields.
+ */
+export function isRateLimitError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (typeof err.rateLimited === "boolean") return err.rateLimited;
+  if ([err.status, err.statusCode, err.httpStatus].includes(429)) return true;
+  if ([err.code, err.type].some(isRateLimitCode)) return true;
+  return false;
+}
 
 /** Keeps a harness under its limit of requests per minute. A prompt waits before it is sent, so no timeout runs. */
 class Pacer {
@@ -66,8 +104,16 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
   const pacer = new Pacer(meter, perMinute);
   const wants = (name) => !opts.only || opts.only.has(name);
 
-  const record = (name, status, ms, detail = "") => {
-    results.set(name, { status, ms, detail });
+  const record = (name, status, ms, detail = "", { rateLimited = false } = {}) => {
+    const isRateLimited = status === "FAIL" && Boolean(rateLimited);
+    results.set(name, {
+      status,
+      ms,
+      detail,
+      rateLimited: isRateLimited,
+      retries: 0,
+      attempts: [{ attempt: 1, status, ms, detail, rateLimited: isRateLimited }],
+    });
     const [icon, color] = { PASS: ["✔", 32], SKIP: ["○", 33], FAIL: ["✖", 31] }[status];
     const info = detail ? ` — ${detail}` : "";
     console.log(`  \x1b[${color}m${icon}\x1b[0m [${harness}] ${name.padEnd(23)} ${String(ms).padStart(6)}ms${info}`);
@@ -81,7 +127,10 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
       const detail = await fn();
       record(name, "PASS", Date.now() - t0, detail ?? "");
     } catch (err) {
-      record(name, err instanceof Skip ? "SKIP" : "FAIL", Date.now() - t0, err?.message ?? String(err));
+      const skipped = err instanceof Skip;
+      record(name, skipped ? "SKIP" : "FAIL", Date.now() - t0, err?.message ?? String(err), {
+        rateLimited: !skipped && isRateLimitError(err),
+      });
     }
   };
 
@@ -96,10 +145,12 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
       NodeFS.mkdirSync(dir, { recursive: true });
       const t0 = Date.now();
       let error = "its lane never got to it";
+      let rateLimited = false;
       await run(dir).catch((err) => {
         error = `setup: ${err?.message ?? err}`;
+        rateLimited = isRateLimitError(err);
       });
-      for (const name of wanted) if (!results.has(name)) record(name, "FAIL", Date.now() - t0, error);
+      for (const name of wanted) if (!results.has(name)) record(name, "FAIL", Date.now() - t0, error, { rateLimited });
     });
   };
 
@@ -129,7 +180,7 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
     const events = rpc.since(sessionId, mark);
     if (payload.status !== wanted) {
       const err = new Error(`The turn ended as ${payload.status}: ${JSON.stringify(payload.failure)}`);
-      err.rateLimited = RATE_LIMITED.test(JSON.stringify(payload.failure));
+      err.rateLimited = isRateLimitFailure(payload.failure);
       throw err;
     }
     return { events, reply: textOf(events), nativeThreadId: payload.nativeThreadId, mark };
@@ -138,45 +189,46 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
   /**
    * Sends one prompt and returns what came back. `decide` answers what the harness asks, and `asked`
    * has all of that. With `followUp`, it also waits until the turns that the harness adds by itself have
-   * brought what that looks for. `cost` is how many requests to the model it may take, for the pace. Only a rate
-   * limit is a reason to try again.
+   * brought what that looks for. `cost` is how many requests to the model it may take, for the pace.
+   * Rate-limit retries are owned by the runner according to `--retries`.
    */
   const ask = async (sessionId, text, { rpc = client, decide, followUp, extra = {}, timeoutMs, cost = 1 } = {}) => {
-    for (let attempt = 1; ; attempt += 1) {
-      const done = await pacer.take(cost);
-      const mark = rpc.mark(sessionId);
-      const asked = [];
-      const seen = new Set();
-      const answerNew = () => {
-        for (const { event, payload } of decide ? rpc.since(sessionId, mark) : []) {
-          const request = event === "runtime_request.updated" ? payload?.request : null;
-          if (request?.status !== "pending" || seen.has(request.id)) continue;
-          seen.add(request.id);
-          asked.push(request);
-          rpc
-            .call("request.respond", { sessionId, requestId: request.id, ...decide(request) })
-            .catch((err) => asked.push({ kind: "error", prompt: String(err) }));
-        }
-      };
-      const timer = setInterval(answerNew, 50);
-      try {
-        // When the conversation has to be compacted first, that is a part of this call.
-        await rpc.call("turn.start", { sessionId, text, ...extra }, timeoutMs ?? opts.timeoutMs);
-        const turn = await turnEnd(sessionId, mark, { rpc, timeoutMs });
-        if (!followUp) return { ...turn, asked };
-        const events = () => rpc.since(sessionId, mark);
-        const count = (name) => events().filter((e) => e.event === name).length;
-        const isOver = () => followUp(events()) && count("turn.completed") >= count("turn.started");
-        await until(isOver, 60_000, "a follow-up").catch(() => {});
-        return { ...turn, events: events(), reply: textOf(events()), asked };
-      } catch (err) {
-        if (!err.rateLimited || attempt === 3) throw err;
-        console.log(`  … [${harness}] rate limit, trying again in a minute`);
-        await sleep(MINUTE);
-      } finally {
-        clearInterval(timer);
-        done();
+    const done = await pacer.take(cost);
+    const mark = rpc.mark(sessionId);
+    const asked = [];
+    const seen = new Set();
+    const answerNew = () => {
+      for (const { event, payload } of decide ? rpc.since(sessionId, mark) : []) {
+        const request = event === "runtime_request.updated" ? payload?.request : null;
+        if (request?.status !== "pending" || seen.has(request.id)) continue;
+        seen.add(request.id);
+        asked.push(request);
+        rpc
+          .call("request.respond", { sessionId, requestId: request.id, ...decide(request) })
+          .catch((err) => asked.push({ kind: "error", prompt: String(err) }));
       }
+    };
+    const timer = setInterval(answerNew, 50);
+    try {
+      // When the conversation has to be compacted first, that is a part of this call.
+      try {
+        await rpc.call("turn.start", { sessionId, text, ...extra }, timeoutMs ?? opts.timeoutMs);
+      } catch (err) {
+        if (err && typeof err === "object" && typeof err.rateLimited !== "boolean") {
+          err.rateLimited = isRateLimitError(err) || isRateLimitFailure(err.message);
+        }
+        throw err;
+      }
+      const turn = await turnEnd(sessionId, mark, { rpc, timeoutMs });
+      if (!followUp) return { ...turn, asked };
+      const events = () => rpc.since(sessionId, mark);
+      const count = (name) => events().filter((e) => e.event === name).length;
+      const isOver = () => followUp(events()) && count("turn.completed") >= count("turn.started");
+      await until(isOver, 60_000, "a follow-up").catch(() => {});
+      return { ...turn, events: events(), reply: textOf(events()), asked };
+    } finally {
+      clearInterval(timer);
+      done();
     }
   };
 
@@ -200,6 +252,11 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
       const all = [cfg.cliFlag, "--model", cfg.model, `--${cfg.effort}`, "--socket", socket, ...args];
       const { stdout } = await execFileAsync(TUI_BIN, all, { cwd, timeout: timeoutMs, env });
       return stdout.trim();
+    } catch (err) {
+      if (err && typeof err === "object" && typeof err.rateLimited !== "boolean") {
+        err.rateLimited = isRateLimitError(err) || isRateLimitFailure(err.stderr);
+      }
+      throw err;
     } finally {
       done();
     }
@@ -214,7 +271,7 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
   };
 
   return {
-    ...{ harness, cfg, client, socketPath, root, meter, meterOf, pacer, opts, results, caps: {}, altModel: cfg.model },
+    ...{ harness, cfg, daemon, client, socketPath, root, meter, meterOf, perMinute, pacer, opts, results, caps: {}, altModel: cfg.model },
     ...{ wants, check, lane, openSession, closeSession, withSession, turnEnd, ask, startSlowCommand, runCli, runLanes, until },
   };
 }

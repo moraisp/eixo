@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Setup pinned upstream (--dev)
+        run: scripts/upstream.sh setup --dev
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (locked)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Rust offline tests (locked)
+        run: cargo test --locked
+
+      - name: Bridge typecheck and offline tests
+        working-directory: bridge
+        run: |
+          npm run typecheck
+          node --test test/*.test.ts
+
+      - name: E2E runner offline tests
+        run: node --test scripts/e2e/test/*.test.mjs
+
+      - name: Build release binary (locked)
+        run: cargo build --release --locked
+
+      - name: Smoke clean install and upgrade (isolated HOME)
+        env:
+          EIXO_SMOKE_IN_PLACE: "1"
+        run: scripts/ci-install-smoke.sh
+
+      - name: Verify upstream pin untouched
+        run: git diff --exit-code vendor/UPSTREAM
