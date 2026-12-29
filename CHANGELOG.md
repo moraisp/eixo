@@ -2,38 +2,45 @@
 
 ## Unreleased
 
-### File rollback
+### Work across agents
 
-- Added `/rollback [n]` and Message Actions → **Rollback files & conversation** (`B`) to restore a pre-turn workspace snapshot alongside rolling back conversation turns, while `/rewind` (`/undo`) and **Return** remain context-only.
-- Rollback uses a two-step confirmation modal with Cancel as the safe default and an optional per-operation toggle for recoverable outside-repo files (off by default). Older daemons that do not support `session.rollback` fail closed without falling back.
-- In git repositories, pre-turn dirty, staged, untracked, and deleted files are snapshotted (bounded at 10 MiB/file, 50 MiB/turn, 150 MiB/session, 64 turns) and clean tracked files are restored via read-only git commands without running `git reset`, `git clean`, or `git checkout`. Non-git folders use bounded snapshots (up to 2,000 files, skipping `/` and `$HOME`).
-- Added a concurrency guard during rewinds/rollbacks and per-open run nonces so reopened sessions never collide on attempt IDs.
+- **See who needs you.** The [Agents panel](assets/screenshots/agents.png) puts active tasks first and counts running, blocked and idle agents. Scroll through a long team or click the header to collapse it to one line.
+- **Get fewer false finishes.** The terminal waits to report “Done” while the lead agent is waiting for executor reports. It returns to idle when the last task stops. Executors get a reminder to wait for a teammate instead of repeatedly checking progress.
+- **Pick up your setup.** Run `eixo` to start fresh with your last harness, model, effort, speed and team configuration. Run `eixo -c` to resume the conversation. Viewer and executor sessions leave your launch preferences alone.
+- **Change the team in place.** In team mode, **Alt+M** and the model chip open the Team tab directly. Applying a single model switches back to solo work. The bar and pickers show resolved model names in place of “default”.
 
-### Startup, model & team pickers
+### Find a mistake and undo it
 
-- Bare interactive `eixo` remembers and restores the last-used harness, model, effort, speed, orchestrator configuration, and team mode (`last_config.json` in the data directory), falling back to the first installed harness if unavailable.
-- Removed placeholder `"default"` model labels from the bottom bar, viewer header, status, context, cards, and pickers in favor of resolved concrete models.
-- Opening `/model` (`Alt+M`) or clicking the model chip opens the Team tab directly when team mode is on. Choosing a model in the Model tab leaves team mode cleanly, and applying the Team tab enables team mode.
+- **Ctrl+F** [highlights matches](assets/screenshots/handoff.png) in the conversation, marks them on the scrollbar and opens matching folded prompts, reports and tool output. Search also highlights matches in filtered lists, including models, settings and saved sessions.
+- **`/rollback 1`** restores the workspace and conversation to before the last turn. Click a message and press **B** to choose an earlier turn. **`/rewind 1`** and **Return** still keep file edits.
+- [Rollback asks twice](assets/screenshots/rollback.png) and defaults to **Cancel**. It can overwrite later edits, including yours, and remove new files. Git commits and the index stay intact. Outside files are opt-in, and eixo skips edits it can’t verify.
+- Rollback checks the snapshot before changing history. It refuses unsafe restores when skipped files have moved or changed identity, or when changed Git ignore rules make deletions uncertain. Missing snapshots and unsupported daemons leave the conversation intact.
+- Snapshot capture now yields between batches so other sessions stay responsive. Large workspaces can take longer to capture. [Benchmarks](docs/performance.md#file-rollback-capture-and-metadata-retention) cover the trade-off and [the quick reference](docs/guide.md#rollback-limits) explains how long snapshots last.
 
-### Search & modal highlighting
+### Permissions and recovery
 
-- Timeline Find (`Ctrl+F`) now highlights all matching occurrences inline across styled spans and Unicode text, distinguishes the active match from other matches, marks match positions on the scrollbar minimap, auto-scrolls to the active match, and expands matching collapsed prompts, team reports, or tool outputs.
-- Added live query-match highlighting across filterable modals (Harness, Model, Team, Help, MCP, Resume, Rules, Settings, Skills, and Turn Jump).
+- The daemon checks the requested mode again after taking a snapshot. An interrupted or rejected capture leaves earlier snapshots and pending instructions intact.
+- While a rewind is in progress, the daemon blocks new turns, resumes and further rewinds. Replaying a turn now gets a unique execution ID, even after repeated rollbacks.
+- Antigravity’s standalone network error message now triggers recovery. Quoting the same text in a reply leaves the turn complete.
+- `auto_resume_max_retries` accepts 0–120 and still defaults to 3. Lowering the limit cancels pending retries over budget. Use `/settings auto_resume_max_retries off` to stop transient retries. Waiting for a known usage reset has a separate setting.
 
-### Pi, OpenCode 2 & local models
+### Pi, OpenCode and local models
 
-- **Pi:** added built-in `ask_user` support, supervised Plan mode enforcement (refusing file edits and prompting on commands), and explicit lower compaction-threshold handling between turns.
-- **OpenCode 2:** mirrored `~/.config/opencode` into `OPENCODE_CONFIG_DIR` via symlinks while merging `customize-eixo` into `skills/`, added explicit compaction-threshold triggers between turns and RPC compact completion handling, and recorded team delegation steps under OpenCode's `execute` tool.
-- **Local & multi-provider models:** automatic title-model selection stays within the active model's `provider/` prefix so local sessions (such as `omarchy-local/*` or `ollama/*`) never send prompts to remote providers.
-- Added `--retries <n>` with escalating effort (`low → medium → high`) and Pi/OpenCode 2 coverage to the live E2E suite.
+- Automatic titles in Pi and OpenCode stay with the active model’s provider, even if the model list is empty or stale. A local session won’t switch to a cloud provider just to name the conversation.
+- Pi can ask questions and enforce Plan mode. Pi and OpenCode 2 honor lower compaction thresholds between turns.
+- OpenCode 2 keeps your native configuration and skills alongside `customize-eixo`, reports when compaction finishes and shows delegation steps under `execute`. See [harness support](docs/architecture.md#harness-parity-and-local-models).
 
-### Herdr integration
+### Panes and previews
 
-- `eixo --setup=herdr` now adds an `eixo` launcher entry to Herdr's `programs.json` dropdown while preserving existing entries.
-- Clicking a subagent in Herdr toggles its side pane between open and parked (`terminal.keep` / `terminal.park`), recovers live child terminals if needed, and reports `open`/`closed` on stdout so eixo highlights subagents with an open side pane in the bar.
-- Fixed `eixo_viewer` live request updates during render and stale already-acked snapshots flashing old images on reopen, and recognized `herdr` in Kitty graphics terminal detection.
+- `eixo --setup=herdr` adds a launcher entry alongside your existing programs. Click an agent to open or park its side pane. `/team view` and `/team ask` respect open panes.
+- Herdr can open media on the connected machine viewing the terminal. The viewer refreshes without flashing old images, reports native open failures and gives downloads a fresh timestamp.
+- Failed pane launches and session resets clear stale hooks. A failed attempt to reopen an existing pane preserves the original.
+- The panel sizes itself. You can remove `max_visible_bg_tasks` from older settings files. `eixo customize check` prints a note and leaves the file alone.
 
-See [architecture](docs/architecture.md#harness-parity-and-local-models), [permissions](docs/permissions.md), and [customization](docs/customization.md) for details.
+### Testing and installation
+
+- CI builds and tests the app on Linux and macOS. It checks clean installs and verifies that upgrades preserve settings, custom themes and unrelated binaries. CI calls no models.
+- The live test runner supports Pi and OpenCode with `--model`. It retries only rate limits, keeps the requested model and effort, and records each attempt. `--retries 0` disables retries.
 
 ## 0.1.1 (2026-12-27)
 
