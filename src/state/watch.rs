@@ -357,11 +357,10 @@ mod watcher {
 
 pub use watcher::ConfigWatcher;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::*;
+    use super::ConfigWatcher;
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_watcher_fires_once_without_in_ignored_spin() {
         let dir = std::env::temp_dir().join(format!("eixo_theme_watch_{}", std::process::id()));

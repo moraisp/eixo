@@ -509,16 +509,13 @@ pub async fn run_tui(
     }
 
     let saved_team = crate::team::saved::load(&app.session_id);
-    let team_on = saved_team.as_ref().map_or_else(
-        || {
-            if let Some(lc) = active_last_config {
-                lc.team_on
-            } else {
-                app.settings.team_default_on && app.turns.is_empty()
-            }
-        },
-        |team| team.on,
-    );
+    let team_on = if let Some(team) = &saved_team {
+        team.on
+    } else if let Some(config) = active_last_config {
+        config.team_on
+    } else {
+        app.settings.team_default_on && app.turns.is_empty()
+    };
     set_team_on(&mut app, team_on || opts.team);
     let mut proto = TerminalProto::new(osc7577_token, true);
     if let Some(ref session_id) = opts.view {
