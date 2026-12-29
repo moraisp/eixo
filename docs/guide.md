@@ -123,7 +123,10 @@ Try asking your agent to “add a clock to my bar and use a light theme.” The 
 ## Development
 
 The Rust TUI talks to a Node.js daemon over a Unix socket. The daemon uses the unmodified T3 Code provider layer
-pinned in [vendor/UPSTREAM](../vendor/UPSTREAM). Run these checks from the repository root.
+pinned in [vendor/UPSTREAM](../vendor/UPSTREAM).
+
+The full test suite uses Python 3 for Herdr and either FFmpeg (`ffmpeg`) or ImageMagick 7 (`magick`) for
+high-resolution previews. Run these checks from the repository root.
 
 ```sh
 scripts/upstream.sh setup --dev

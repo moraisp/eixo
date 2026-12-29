@@ -24,7 +24,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -37,14 +37,26 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "26"
+          package-manager-cache: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.x"
+
+      - name: Install a palette encoder for high-resolution preview tests
+        run: |
+          if ! command -v magick && ! command -v ffmpeg; then
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              brew install imagemagick
+            else
+              sudo apt-get update
+              sudo apt-get install --no-install-recommends -y ffmpeg
+            fi
+          fi
 
       - name: Setup pinned upstream (--dev)
         run: scripts/upstream.sh setup --dev
