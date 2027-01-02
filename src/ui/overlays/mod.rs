@@ -17,11 +17,14 @@ use crate::ui::attachments::{format_bytes, is_effective_remote_session};
 use crate::ui::keybindings::{
     is_shortcut_customized, lookup_builtin_shortcut, resolve_shortcut_for_target, BUILTIN_SHORTCUTS,
 };
-use crate::ui::kitty_media::{fit_modal_media_cells, DirectMediaStatus, KittyMediaManager};
-use crate::ui::markdown::{
-    highlight_code_lines_with_theme, prefix_rich_line, render_diff_line_with_theme,
-    render_markdown_with_theme_rich, wrap_rich_line, RichLine,
+use crate::ui::kitty_media::{
+    fit_modal_media_cells, DirectMediaStatus, KittyMediaManager, MermaidRenderStatus,
 };
+use crate::ui::markdown::{
+    highlight_code_lines_with_theme, parse_mermaid_marker, prefix_rich_line,
+    render_diff_line_with_theme, render_markdown_for_timeline_rich, wrap_rich_line, RichLine,
+};
+use crate::ui::mermaid::style_mermaid_lines;
 use crate::ui::modal::{
     centered_fixed_rect, checkbox, compact_modal_height, compact_modal_width, format_relative_age,
     harness_accent_color, harness_icon_slot_width, harness_short_label, highlight_modal_spans,
@@ -103,7 +106,6 @@ pub enum UiHit {
     OverlayItem(usize),
     OverlayToggleHandoff,
     OverlayCycleEffort,
-    OverlayCycleRoleModel,
     OverlayCycleSpeed,
     OverlayApplyModel,
     OverlaySetDefaultModel,
@@ -140,6 +142,7 @@ pub enum UiHit {
     OverlayClose,
     OverlayOpenDocExternal,
     OverlayCopyDocScp,
+    OverlayShareMedia,
     OverlayToggleHtmlSource,
     OverlayOpenDocLink(String),
     OverlayDocScroll(i16),

@@ -743,6 +743,7 @@ mod tests {
         env: &[(&str, &str)],
     ) -> Option<std::process::Output> {
         let mut command = Command::new(find_executable("python3")?);
+        command.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
         command.arg(script).args(args).envs(env.iter().copied());
         let path = std::env::var("PATH").unwrap_or_default();
         command.env("PATH", format!("{}:{path}", root.display()));
@@ -1676,6 +1677,622 @@ if os.environ.get("MOCK_OPENER_FAIL") == "1":
         assert!(
             fs::metadata(&dest).unwrap().modified().unwrap() > long_ago,
             "downloaded file should have a fresh mtime"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_hook_accepts_audio_and_play_streams_to_focused_remote_peer() {
+        let Some(python_bin) = find_executable("python3") else {
+            return;
+        };
+        let root = fresh_temp_dir("remote-audio");
+        let hook = root.join(HOOK_FILENAME);
+        install_file(&hook, HERDR_HOOK_PY.as_bytes(), 0o755).unwrap();
+
+        let sample_mp3 = root.join("clip.mp3");
+        fs::write(&sample_mp3, b"fake-mp3-bytes").unwrap();
+
+        let state_path = root.join("state.json");
+        let call_log = root.join("calls.log");
+        let remote_bin_dir = root.join("remote-bin");
+        fs::create_dir_all(&remote_bin_dir).unwrap();
+
+        let fake_local_app = format!(
+            r#"#!{py}
+import json, os, sys
+with open(os.environ["MOCK_STATE"], "r", encoding="utf-8") as f:
+    st = json.load(f)
+if sys.argv[1:2] == ["status"]:
+    print(json.dumps({{"agent": st.get("local_agent", "t-other"), "overlays": []}}))
+else:
+    print(json.dumps({{"ok": True}}))
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join("herdr-app"), fake_local_app.as_bytes(), 0o755).unwrap();
+
+        let fake_pactl = format!(
+            r#"#!{py}
+import json, os
+with open(os.environ["MOCK_STATE"], "r", encoding="utf-8") as f:
+    st = json.load(f)
+print("Default Sink: " + st.get("local_sink", "auto_null"))
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join("pactl"), fake_pactl.as_bytes(), 0o755).unwrap();
+
+        let fake_ffplay = format!(
+            r#"#!{py}
+import os, sys
+with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as f:
+    f.write("local-ffplay " + " ".join(sys.argv[1:]) + "\n")
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join("ffplay"), fake_ffplay.as_bytes(), 0o755).unwrap();
+
+        let fake_remote_app = format!(
+            r#"#!{py}
+import json, os, sys
+st_path = os.environ["MOCK_STATE"]
+log_path = os.environ["MOCK_LOG"]
+with open(st_path, "r", encoding="utf-8") as f:
+    st = json.load(f)
+args = sys.argv[1:]
+if args[:1] == ["status"]:
+    print(json.dumps({{"agent": st.get("remote_agent", ""), "overlays": st.get("remote_overlays", [])}}))
+elif args[:3] == ["do", "mod.open", "--name"]:
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write("remote-mod-open " + args[3] + "\n")
+    if st.get("ack_on_open", True) and st.get("open_seq"):
+        st["ack_seq"] = st["open_seq"]
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+    print(json.dumps({{"ok": True}}))
+else:
+    sys.exit(1)
+"#,
+            py = python_bin.display()
+        );
+        install_file(
+            &remote_bin_dir.join("herdr-app"),
+            fake_remote_app.as_bytes(),
+            0o755,
+        )
+        .unwrap();
+
+        let fake_remote_hyprctl = format!(
+            r#"#!{py}
+import json, os
+with open(os.environ["MOCK_STATE"], "r", encoding="utf-8") as f:
+    st = json.load(f)
+dpms = st.get("remote_dpms", True)
+print(json.dumps([{{"name": "eDP-1", "dpmsStatus": dpms, "disabled": False}}]))
+"#,
+            py = python_bin.display()
+        );
+        install_file(
+            &remote_bin_dir.join("hyprctl"),
+            fake_remote_hyprctl.as_bytes(),
+            0o755,
+        )
+        .unwrap();
+
+        let fake_remote_hc = format!(
+            r#"#!{py}
+import json, sys
+if sys.argv[1:4] == ["machine", "ls", "--json"]:
+    print(json.dumps({{"machines": [{{"id": "core-desktop", "name": "desktop", "state": "connected"}}]}}))
+else:
+    sys.exit(1)
+"#,
+            py = python_bin.display()
+        );
+        install_file(&remote_bin_dir.join("hc"), fake_remote_hc.as_bytes(), 0o755).unwrap();
+
+        let fake_remote_ffplay = format!(
+            r#"#!{py}
+import os, sys
+args = sys.argv[1:]
+uri = args[-1] if args else ""
+path = uri[5:] if uri.startswith("file:") else uri
+data = open(path, "rb").read() if path and os.path.isfile(path) else b""
+with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as f:
+    f.write(f"remote-ffplay args={{' '.join(args)}} bytes={{len(data)}} payload={{data.decode('ascii', 'replace')}}\n")
+"#,
+            py = python_bin.display()
+        );
+        install_file(
+            &remote_bin_dir.join("ffplay"),
+            fake_remote_ffplay.as_bytes(),
+            0o755,
+        )
+        .unwrap();
+
+        let fake_local_hc = format!(
+            r#"#!{py}
+import json, os, subprocess, sys
+st_path = os.environ["MOCK_STATE"]
+log_path = os.environ["MOCK_LOG"]
+remote_bin = os.environ["MOCK_REMOTE_BIN"]
+with open(st_path, "r", encoding="utf-8") as f:
+    st = json.load(f)
+args = sys.argv[1:]
+if args[:3] == ["machine", "ls", "--json"]:
+    print(json.dumps({{"machines": [{{"id": "core-mac", "name": "macbook", "state": "connected", "temporary": False}}]}}))
+elif args[:3] == ["server", "status", "--json"]:
+    print(json.dumps({{"core": {{"id": "core-desktop", "name": "desktop"}}}}))
+elif args[:1] == ["label"]:
+    k, _, v = args[2].partition("=")
+    if k == "eixo.open":
+        if v:
+            parsed = json.loads(v)
+            st["open_seq"] = str(parsed["seq"])
+            st["open_kind"] = parsed.get("kind", "")
+        else:
+            st["open_cleared"] = True
+        with open(st_path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+elif args[:2] == ["get", "--json"]:
+    labels = {{"eixo.ack": st["ack_seq"]}} if st.get("ack_seq") else {{}}
+    print(json.dumps({{"address": args[2], "state": "live", "labels": labels}}))
+elif args[:1] == ["exec"]:
+    sep = args.index("--")
+    cmd = args[sep + 1:]
+    env = os.environ.copy()
+    env["PATH"] = remote_bin + ":" + env.get("PATH", "")
+    if st.get("remote_hypr"):
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = "mock-hypr"
+    proc = subprocess.run(cmd, env=env)
+    sys.exit(proc.returncode)
+else:
+    sys.exit(1)
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join("hc"), fake_local_hc.as_bytes(), 0o755).unwrap();
+
+        let mp3_str = sample_mp3.to_string_lossy().into_owned();
+        let st_str = state_path.to_string_lossy().into_owned();
+        let log_str = call_log.to_string_lossy().into_owned();
+        let rbin_str = remote_bin_dir.to_string_lossy().into_owned();
+
+        // 1. `open` accepts kind=audio and opens eixo_viewer on awake focused remote peer.
+        fs::write(
+            &state_path,
+            r#"{"local_agent":"t-other","remote_agent":"desktop/t362","local_sink":"auto_null","remote_hypr":true,"remote_dpms":true}"#,
+        )
+        .unwrap();
+        let out_open = python(
+            &root,
+            &hook,
+            &["open"],
+            &[
+                ("HC_TERMINAL_ID", "t362"),
+                ("EIXO_OPEN_KIND", "audio"),
+                ("EIXO_OPEN_PATH", mp3_str.as_str()),
+                ("MOCK_STATE", st_str.as_str()),
+                ("MOCK_LOG", log_str.as_str()),
+                ("MOCK_REMOTE_BIN", rbin_str.as_str()),
+            ],
+        )
+        .unwrap();
+        assert!(
+            out_open.status.success(),
+            "audio open should succeed: stderr={}",
+            String::from_utf8_lossy(&out_open.stderr)
+        );
+        let st: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(st["open_kind"], "audio");
+        let log = fs::read_to_string(&call_log).unwrap();
+        assert!(log.contains("remote-mod-open eixo_viewer"));
+
+        // 1b. `open` falls back to TUI modal (exit 1) when remote peer's display is asleep (dpmsStatus=false).
+        fs::write(
+            &state_path,
+            r#"{"local_agent":"t-other","remote_agent":"desktop/t362","remote_overlays":["eixo_viewer"],"remote_hypr":true,"remote_dpms":false}"#,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&call_log);
+        let out_asleep = python(
+            &root,
+            &hook,
+            &["open"],
+            &[
+                ("HC_TERMINAL_ID", "t362"),
+                ("EIXO_OPEN_KIND", "audio"),
+                ("EIXO_OPEN_PATH", mp3_str.as_str()),
+                ("MOCK_STATE", st_str.as_str()),
+                ("MOCK_LOG", log_str.as_str()),
+                ("MOCK_REMOTE_BIN", rbin_str.as_str()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out_asleep.status.code(),
+            Some(1),
+            "sleeping remote peer must fall back to TUI modal"
+        );
+        let st_asleep: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(st_asleep["open_cleared"], true);
+
+        // 1c. `open` falls back to TUI modal when remote already_open overlay never ACKs.
+        fs::write(
+            &state_path,
+            r#"{"local_agent":"t-other","remote_agent":"desktop/t362","remote_overlays":["eixo_viewer"],"ack_on_open":false}"#,
+        )
+        .unwrap();
+        let out_noack = python(
+            &root,
+            &hook,
+            &["open"],
+            &[
+                ("HC_TERMINAL_ID", "t362"),
+                ("EIXO_OPEN_KIND", "audio"),
+                ("EIXO_OPEN_PATH", mp3_str.as_str()),
+                ("MOCK_STATE", st_str.as_str()),
+                ("MOCK_LOG", log_str.as_str()),
+                ("MOCK_REMOTE_BIN", rbin_str.as_str()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out_noack.status.code(),
+            Some(1),
+            "unacked remote overlay must not swallow open before TUI modal fallback"
+        );
+
+        // 2. `play` caches compressed audio on focused awake remote peer and plays it via ffplay.
+        fs::write(
+            &state_path,
+            r#"{"local_agent":"t-other","remote_agent":"desktop/t362","local_sink":"auto_null","remote_hypr":true,"remote_dpms":true}"#,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&call_log);
+        let cache_dir = root.join("cache");
+        let cache_str = cache_dir.to_string_lossy().to_string();
+        let out_play = python(
+            &root,
+            &hook,
+            &["play", mp3_str.as_str(), "2.5"],
+            &[
+                ("HC_TERMINAL_ID", "t362"),
+                ("XDG_CACHE_HOME", cache_str.as_str()),
+                ("MOCK_STATE", st_str.as_str()),
+                ("MOCK_LOG", log_str.as_str()),
+                ("MOCK_REMOTE_BIN", rbin_str.as_str()),
+            ],
+        )
+        .unwrap();
+        assert!(out_play.status.success());
+        let play_log = fs::read_to_string(&call_log).unwrap();
+        assert!(
+            play_log.contains("remote-ffplay args=")
+                && play_log.contains("-ss 2.50")
+                && play_log.contains("bytes=14 payload=fake-mp3-bytes"),
+            "play_log={play_log}"
+        );
+
+        // 3. `play` plays locally when local herdr-app is focused with a real audio sink.
+        fs::write(
+            &state_path,
+            r#"{"local_agent":"t362","remote_agent":"desktop/t362","local_sink":"alsa_output.usb-DAC"}"#,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&call_log);
+        let out_local = python(
+            &root,
+            &hook,
+            &["play", mp3_str.as_str(), "0"],
+            &[
+                ("HC_TERMINAL_ID", "t362"),
+                ("MOCK_STATE", st_str.as_str()),
+                ("MOCK_LOG", log_str.as_str()),
+                ("MOCK_REMOTE_BIN", rbin_str.as_str()),
+            ],
+        )
+        .unwrap();
+        assert!(out_local.status.success());
+        let local_log = fs::read_to_string(&call_log).unwrap();
+        assert!(local_log.contains("local-ffplay"), "local_log={local_log}");
+        assert!(
+            !local_log.contains("remote-ffplay"),
+            "local focused playback must not stream remotely: {local_log}"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn viewer_fetch_audio_prepare_play_status_and_stop() {
+        let Some(python_bin) = find_executable("python3") else {
+            return;
+        };
+        let root = fresh_temp_dir("fetch-audio");
+        let paths = HerdrPaths {
+            config_dir: root.join("eixo"),
+            herdr_app_home: root.join("herdr-app"),
+        };
+        setup_herdr(&paths, false).unwrap();
+
+        let sample = root.join("song.mp3");
+        fs::write(&sample, b"fake-audio-data").unwrap();
+        let fetch = paths.viewer_mod_dir().join("fetch.py");
+        let sample_str = sample.to_string_lossy().into_owned();
+
+        // Fake ffplay that sleeps until terminated so we can verify PID tracking & stop.
+        let fake_ffplay = format!(
+            r#"#!{py}
+import signal, sys, time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+time.sleep(30)
+"#,
+            py = python_bin.display()
+        );
+        install_file(&root.join("ffplay"), fake_ffplay.as_bytes(), 0o755).unwrap();
+
+        // 1. prepare detects audio kind and returns audio_local.
+        let out_prep = python(
+            &root,
+            &fetch,
+            &["prepare", "--kind", "audio", "--path", sample_str.as_str()],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            out_prep.status.success(),
+            "prepare failed: {}",
+            String::from_utf8_lossy(&out_prep.stderr)
+        );
+        let prep: serde_json::Value = serde_json::from_slice(&out_prep.stdout).unwrap();
+        assert_eq!(prep["ok"], true);
+        assert_eq!(prep["doc_kind"], "audio");
+        let audio_local = prep["audio_local"].as_str().unwrap().to_string();
+        assert!(Path::new(&audio_local).is_file());
+
+        // 2. audio-play starts detached player; audio-status sees it alive.
+        let out_play = python(
+            &root,
+            &fetch,
+            &[
+                "audio-play",
+                &format!("--src={audio_local}"),
+                "--start=1.25",
+                "--speed=1.50",
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(out_play.status.success());
+        let played: serde_json::Value = serde_json::from_slice(&out_play.stdout).unwrap();
+        assert_eq!(played["ok"], true);
+        let pid = played["pid"].as_i64().unwrap();
+        assert!(pid > 0);
+        let pid_str = pid.to_string();
+
+        let out_st = python(
+            &root,
+            &fetch,
+            &["audio-status", &format!("--pid={pid_str}")],
+            &[],
+        )
+        .unwrap();
+        let st: serde_json::Value = serde_json::from_slice(&out_st.stdout).unwrap();
+        assert_eq!(st["alive"], true);
+
+        // 3. audio-stop with a different PID must NOT kill the current player.
+        let out_wrong = python(
+            &root,
+            &fetch,
+            &["audio-stop", &format!("--pid={}", pid + 99999)],
+            &[],
+        )
+        .unwrap();
+        let wrong: serde_json::Value = serde_json::from_slice(&out_wrong.stdout).unwrap();
+        assert_eq!(wrong["stopped"], false);
+
+        // 4. audio-stop with the active PID stops it cleanly.
+        let out_stop = python(
+            &root,
+            &fetch,
+            &["audio-stop", &format!("--pid={pid_str}")],
+            &[],
+        )
+        .unwrap();
+        let stopped: serde_json::Value = serde_json::from_slice(&out_stop.stdout).unwrap();
+        assert_eq!(stopped["ok"], true);
+        assert_eq!(stopped["stopped"], true);
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let out_st2 = python(
+            &root,
+            &fetch,
+            &["audio-status", &format!("--pid={pid_str}")],
+            &[],
+        )
+        .unwrap();
+        let st2: serde_json::Value = serde_json::from_slice(&out_st2.stdout).unwrap();
+        assert_eq!(st2["alive"], false);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn viewer_audio_autoplays_pauses_and_stops_on_close() {
+        let Some(node) = find_executable("node") else {
+            return;
+        };
+        let root = fresh_temp_dir("viewer-audio-js");
+        let paths = HerdrPaths {
+            config_dir: root.join("eixo"),
+            herdr_app_home: root.join("herdr-app"),
+        };
+        setup_herdr(&paths, false).unwrap();
+
+        let main_src = fs::read_to_string(paths.viewer_mod_dir().join("main.js")).unwrap();
+        let rewritten = main_src
+            .replace("\"gpui-kit\"", "\"./stubs.mjs\"")
+            .replace("\"gpui-base\"", "\"./stubs.mjs\"")
+            .replace("\"herdr\"", "\"./stubs.mjs\"");
+        fs::write(root.join("viewer.mjs"), rewritten).unwrap();
+
+        let stubs = r#"
+const proxyEl = () => new Proxy({}, {
+  get(_t, prop) {
+    if (prop === "then") return undefined;
+    return () => proxyEl();
+  },
+});
+export class View {}
+export const div = () => proxyEl();
+export const image = () => proxyEl();
+export const svg = () => proxyEl();
+export const h_flex = () => proxyEl();
+export const v_flex = () => proxyEl();
+export const Editor = { new: () => proxyEl() };
+export const EditorState = { new: () => ({ release() {}, set_selected_range() {}, set_soft_wrap() {} }) };
+export const TextView = { markdown: () => proxyEl() };
+
+export const state = {
+  terminals: [],
+  focused: { terminal: "desktop/t362" },
+  execCalls: [],
+  nextPid: 5000,
+};
+
+export const appHome = () => "/tmp/herdr";
+export const checking = () => false;
+export const closeOverlay = () => {};
+export const focused = () => state.focused;
+export const notify = () => {};
+export const props = () => ({});
+export const settings = () => ({ zoom: 1, font_size: 13, ui_font_size: 13 });
+export const terminals = () => state.terminals;
+export const theme = () => ({});
+export const window = () => ({ visible: true });
+
+export async function exec(cmd, args) {
+  state.execCalls.push({ cmd, args });
+  await Promise.resolve();
+  const sub = args[1];
+  if (sub === "prepare") {
+    return {
+      stdout: JSON.stringify({
+        ok: true,
+        doc_kind: "audio",
+        name: "clip.mp3",
+        rel: "data/eixo_viewer/aud-1.png",
+        abs: "/tmp/herdr/data/eixo_viewer/aud-1.png",
+        orig_abs: "/tmp/herdr/data/eixo_viewer/rem-1.mp3",
+        audio_local: "/tmp/herdr/data/eixo_viewer/rem-1.mp3",
+        width: 1200,
+        height: 260,
+        duration: 30.8,
+        codec: "mp3",
+        sample_rate: 48000,
+        channels: 2,
+        bit_rate: 192000,
+        size: 750000,
+      }),
+      stderr: "",
+    };
+  }
+  if (sub === "audio-play") {
+    const pid = ++state.nextPid;
+    return { stdout: JSON.stringify({ ok: true, pid, player: "ffplay" }), stderr: "" };
+  }
+  if (sub === "audio-stop") {
+    return { stdout: JSON.stringify({ ok: true, stopped: true }), stderr: "" };
+  }
+  if (sub === "audio-status") {
+    return { stdout: JSON.stringify({ ok: true, alive: true }), stderr: "" };
+  }
+  return { stdout: JSON.stringify({ ok: true }), stderr: "" };
+}
+
+export async function hc() {
+  return { stdout: "", stderr: "" };
+}
+"#;
+        fs::write(root.join("stubs.mjs"), stubs).unwrap();
+
+        let harness = r#"
+import assert from "node:assert/strict";
+import EixoViewer from "./viewer.mjs";
+import { state } from "./stubs.mjs";
+
+const pending = [];
+const makeCx = () => ({
+  phase: () => "task",
+  focus_handle: () => ({ focus() {} }),
+  notify() {},
+  spawn(body) {
+    const p = Promise.resolve(body(makeCx()));
+    pending.push(p);
+    return p;
+  },
+  timer: { every: () => ({ cancel() {} }) },
+  stop_propagation() {},
+});
+const drain = async () => {
+  for (let i = 0; i < 10; i++) {
+    await Promise.all(pending.splice(0));
+    await new Promise((r) => setTimeout(r, 0));
+  }
+};
+
+state.terminals = [{
+  address: "desktop/t362",
+  labels: { "eixo.open": JSON.stringify({ seq: 42, kind: "audio", path: "/tmp/clip.mp3", title: "Clip" }) },
+}];
+
+const v = new EixoViewer();
+v.init({}, makeCx());
+await drain();
+
+assert.equal(v.loading, false);
+assert.equal(v.isAudio(), true);
+assert.equal(v.audioPlaying, true);
+assert.equal(v.audioPid, 5001);
+assert.ok(state.execCalls.some((c) => c.args[1] === "audio-play"));
+
+// Render must not throw.
+v.render(makeCx());
+
+// Pause stops the active player.
+v.toggleAudioPlay(makeCx());
+await drain();
+assert.equal(v.audioPlaying, false);
+assert.equal(v.audioPid, null);
+assert.ok(state.execCalls.some((c) => c.args[1] === "audio-stop" && c.args.includes("5001")));
+
+// Resume starts a new player, then close() stops it.
+v.toggleAudioPlay(makeCx());
+await drain();
+assert.equal(v.audioPlaying, true);
+assert.equal(v.audioPid, 5002);
+
+v.close();
+await drain();
+assert.equal(v.audioPlaying, false);
+assert.ok(state.execCalls.some((c) => c.args[1] === "audio-stop" && c.args.includes("5002")));
+"#;
+        fs::write(root.join("run.mjs"), harness).unwrap();
+
+        let out = Command::new(node)
+            .arg(root.join("run.mjs"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "viewer audio JS test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
 
         fs::remove_dir_all(&root).unwrap();

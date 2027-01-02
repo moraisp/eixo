@@ -2,8 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { ProviderInstanceId, type ServerProviderModel } from "@t3tools/contracts";
-import { parseOrchestratorRoleLabel, type OrchestratorConfig } from "./modelResolver.ts";
+import { ProviderInstanceId } from "@t3tools/contracts";
 import { providerCredentialSecretFilename } from "./tuiProviderHost.ts";
 
 /** Takes over the sign-in of the Antigravity CLI, unless ours is newer. */
@@ -82,36 +81,4 @@ export function seedCursorCredentialsIfNeeded(runtimeDir: string, instanceId: Pr
     } catch {}
   }
   return false;
-}
-
-export function readOrchestratorFromSettingsFile(
-  filePath: string,
-  models: ReadonlyArray<ServerProviderModel> = [],
-): { config: OrchestratorConfig; labels: { planner?: string; executor?: string } } | null {
-  try {
-    if (!NodeFS.existsSync(filePath)) return null;
-    const raw = JSON.parse(NodeFS.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    const orch = raw?.orchestrator;
-    if (!orch || typeof orch !== "object" || Array.isArray(orch)) return null;
-    const rec = orch as Record<string, unknown>;
-    const plannerRaw = typeof rec.planner === "string" ? rec.planner.trim() : "";
-    const executorRaw = typeof rec.executor === "string" ? rec.executor.trim() : "";
-    if (!plannerRaw && !executorRaw) return null;
-    const parsedPlanner = parseOrchestratorRoleLabel(plannerRaw, models);
-    const parsedExecutor = parseOrchestratorRoleLabel(executorRaw, models);
-    return {
-      config: {
-        plannerModel: parsedPlanner.model,
-        plannerEffort: parsedPlanner.effort,
-        executorModel: parsedExecutor.model,
-        executorEffort: parsedExecutor.effort,
-      },
-      labels: {
-        ...(plannerRaw ? { planner: plannerRaw } : {}),
-        ...(executorRaw ? { executor: executorRaw } : {}),
-      },
-    };
-  } catch {
-    return null;
-  }
 }

@@ -19,7 +19,6 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import { make as makeMcpToolExposure } from "../../vendor/t3code/apps/server/src/mcp/McpToolExposure.ts";
-import { type OrchestratorConfig } from "./modelResolver.ts";
 import { type HarnessCommand } from "./slashRouter.ts";
 import { type SearchableTool } from "./skillsMcpBridge.ts";
 import { type BackgroundTaskSnapshot, type DetachedCommand } from "./backgroundTasks.ts";
@@ -148,7 +147,6 @@ export interface TuiSession {
   cachedUsageLimits: ServerProviderUsageLimits | null;
   preferredEffort: string | null;
   preferredSpeed: string | null;
-  orchestratorConfig: OrchestratorConfig | null;
   title: string;
   titleSource: SessionTitleSource;
   titleGenerated: boolean;

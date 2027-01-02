@@ -734,6 +734,7 @@ pub(super) fn trigger_continue_turn(
     }
     app.pending_recovery = None;
     app.pending_quick_return = None;
+    app.quick_return_turn = None;
     if let Some(turn) = app.turns.last_mut() {
         turn.completed = false;
         turn.status = "running".into();
@@ -947,6 +948,7 @@ pub(super) fn fail_active_turn(app: &mut AppState, error: &str) {
     if let Some(started) = app.turn_started_at.take() {
         app.last_turn_duration = Some(started.elapsed());
     }
+    app.quick_return_turn = None;
     app.activity = ActivityState::Error;
     app.activity_detail = None;
     if let Some(turn) = app.turns.last_mut().filter(|t| !t.completed) {
@@ -1038,6 +1040,7 @@ pub(super) fn handle_turn_error(
         app.pending_background_tasks = 0;
         app.active_turn_status_msg = None;
         app.turn_started_at = None;
+        app.quick_return_turn = None;
         app.pending_quick_return = None;
         app.activity = ActivityState::Idle;
         app.activity_detail = None;
@@ -1149,7 +1152,7 @@ pub(super) fn start_turn(
         app.close_bg_terminal();
     }
     let turn_id = format!("t-{}", app.turns.len() + app.hidden_earlier_turns + 1);
-    let mut turn = TurnState::new(turn_id, trimmed.clone());
+    let mut turn = TurnState::new(turn_id.clone(), trimmed.clone());
     turn.harness = Some(app.osc_app.clone());
     turn.attachments = attachments.clone();
     let sent_text = with_reports(&team_reports, &trimmed);
@@ -1166,7 +1169,10 @@ pub(super) fn start_turn(
     app.conn_status = "Running".into();
     app.activity = ActivityState::Thinking;
     app.activity_detail = None;
-    app.turn_started_at = Some(std::time::Instant::now());
+    let now = std::time::Instant::now();
+    app.turn_started_at = Some(now);
+    app.quick_return_turn =
+        (!trimmed.is_empty() || !attachments.is_empty()).then_some((turn_id, now));
     proto.report_status(
         OscState::Working,
         &app.osc_app,

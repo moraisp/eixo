@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::client::default_data_dir;
-use crate::bridge::protocol::OrchestratorConfig;
 use crate::state::app::{
     AppState, Attachment, BackgroundTaskItem, PastedBlock, QueuedPrompt, StashedDraft,
     SubagentState, TodoItem, TurnState,
@@ -116,8 +115,6 @@ pub struct HotReloadSnapshot {
     pub effort: Option<String>,
     #[serde(default)]
     pub speed: Option<String>,
-    #[serde(default)]
-    pub orchestrator: OrchestratorConfig,
     #[serde(default)]
     pub interaction_mode: String,
     #[serde(default)]
@@ -232,7 +229,6 @@ impl HotReloadSnapshot {
             model_name: app.model_name.clone(),
             effort: app.effort.clone(),
             speed: app.speed.clone(),
-            orchestrator: app.orchestrator.clone(),
             interaction_mode: app.interaction_mode.clone(),
             runtime_mode: app.runtime_mode.clone(),
             bypass_all: app.bypass_all,
@@ -298,7 +294,6 @@ impl HotReloadSnapshot {
         app.model_name = self.model_name.clone();
         app.effort = self.effort.clone();
         app.speed = self.speed.clone();
-        app.orchestrator = self.orchestrator.clone();
         if !self.interaction_mode.is_empty() {
             app.interaction_mode = self.interaction_mode.clone();
         }

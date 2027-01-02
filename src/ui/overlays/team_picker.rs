@@ -107,9 +107,7 @@ pub fn team_effort(app: &AppState, role: TeamRole) -> Option<String> {
 pub fn team_model_is_current(app: &AppState, role: TeamRole, slug: Option<&str>) -> bool {
     let current = resolved_team_model(app, role);
     match (current.as_deref(), slug) {
-        (Some(a), Some(b)) => {
-            a.eq_ignore_ascii_case(b) || (is_orchestrator_slug(a) && is_orchestrator_slug(b))
-        }
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         (a, b) => a == b,
     }
 }
@@ -117,32 +115,24 @@ pub fn team_model_is_current(app: &AppState, role: TeamRole, slug: Option<&str>)
 /// Models to choose from (only concrete models from the harness catalog).
 pub fn team_model_choices(app: &AppState, role: TeamRole, query: &str) -> Vec<TeamModelChoice> {
     let query = query.trim().to_lowercase();
-    let mut choices = Vec::new();
     let driver = team_driver(app, role);
     let Some(catalog) = app.catalog_for(&driver) else {
-        return choices;
+        return Vec::new();
     };
     // Antigravity's own Orchestrator is a team by itself, so it cannot be an executor.
-    if role == TeamRole::Orchestrator && catalog.has_orchestrator_models() {
-        let roles = app.picker_model().orchestrator.unwrap_or_default();
-        let (planner, ..) = catalog.resolved_orchestrator_config(&roles);
-        let slug = catalog.resolve_orchestrator_slug(&planner);
-        let name = team_model_name(app, &driver, &slug);
-        if name.to_lowercase().contains(&query) {
-            choices.push(TeamModelChoice {
-                slug: Some(slug),
-                name,
-            });
-        }
-    }
-    let models = catalog.models.iter().filter(|m| {
-        !is_placeholder_model(&m.slug) && !is_orchestrator_slug(&m.slug) && model_matches(m, &query)
-    });
-    choices.extend(models.map(|m| TeamModelChoice {
-        slug: Some(m.slug.clone()),
-        name: model_label(m).to_string(),
-    }));
-    choices
+    catalog
+        .models
+        .iter()
+        .filter(|m| {
+            !is_placeholder_model(&m.slug)
+                && (role == TeamRole::Orchestrator || !is_orchestrator_slug(&m.slug))
+                && model_matches(m, &query)
+        })
+        .map(|m| TeamModelChoice {
+            slug: Some(m.slug.clone()),
+            name: model_label(m).to_string(),
+        })
+        .collect()
 }
 
 pub fn team_picker_rows(app: &AppState) -> Vec<TeamPickerRow> {
@@ -167,20 +157,7 @@ pub fn team_model_name(app: &AppState, driver: &str, slug: &str) -> String {
     let Some(catalog) = app.catalog_for(driver) else {
         return slug.to_string();
     };
-    if is_orchestrator_slug(slug) {
-        let roles = app.picker_model().orchestrator.unwrap_or_default();
-        let (planner, _, executor, _) = catalog.resolved_orchestrator_config(&roles);
-        return format!(
-            "Orchestrator ({}/{})",
-            catalog.short_role_model_name(&planner),
-            catalog.short_role_model_name(&executor)
-        );
-    }
-    let mut models = catalog.models.iter();
-    models
-        .find(|m| m.slug.eq_ignore_ascii_case(slug))
-        .map_or(slug, model_label)
-        .to_string()
+    catalog.model_display_name(slug)
 }
 
 pub fn harness_name(driver: &str) -> &str {

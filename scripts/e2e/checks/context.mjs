@@ -4,10 +4,41 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import {
+  cursorSdkIndexDbPath,
+  inspectCursorCompactionRun,
+} from "../../../bridge/src/cursorCompaction.ts";
 import { contextOf, showsCompaction, startDaemon } from "../rpc.mjs";
 import { expectReply, kindsOf, once, skip } from "../suite.mjs";
 
 const ASK_LABEL = "What is the label of this project? Reply with only the label.";
+
+function lastNativeThreadId(events) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const id = events[i]?.payload?.nativeThreadId;
+    if (typeof id === "string" && id.length > 0) return id;
+  }
+  return null;
+}
+
+function assertCursorStoreCompaction(workspaceRef, agentId) {
+  if (!agentId) throw new Error("Cursor session did not report nativeThreadId before compaction");
+  const candidates = [workspaceRef];
+  try {
+    const real = NodeFS.realpathSync(workspaceRef);
+    if (real !== workspaceRef) candidates.push(real);
+  } catch {}
+  for (const ref of candidates) {
+    const dbPath = cursorSdkIndexDbPath(ref);
+    if (!dbPath) continue;
+    const outcome = inspectCursorCompactionRun({ workspaceRef: ref, agentId });
+    if (!outcome) {
+      throw new Error(`Cursor index.db (${dbPath}) did not contain a finished summarize run for ${agentId}`);
+    }
+    return outcome;
+  }
+  throw new Error(`Could not locate Cursor sdk-agent-store index.db for ${workspaceRef} (${agentId})`);
+}
 
 /**
  * A conversation as the client hands it over, of at least `bytes`. The first turn has the label
@@ -74,16 +105,30 @@ export function contextChecks(s) {
             return `Codex compacted by itself at ${limit} tokens`;
           }
           if (!(full >= limit)) throw new Error(`The files did not fill the context: ${filled} -> ${full}, limit ${limit}`);
+          const beforeAgentId = harness === "cursor" ? lastNativeThreadId(client.since(sessionId, 0)) : null;
           await s.until(() => showsCompaction(since()), 90_000, `a compaction at ${full} of ${limit} tokens`);
           const stateOf = () => since().findLast((e) => e.event === "session.compaction_state")?.payload.state;
           await s.until(() => stateOf() === "idle", 30_000, "the compaction to end");
+          const cursorOutcome = harness === "cursor" ? assertCursorStoreCompaction(dir, beforeAgentId) : null;
+          if (cursorOutcome?.kind === "uncommitted") {
+            const cleared = since().some(
+              (e) => e.event === "provider_thread.updated" && e.payload?.nativeThreadId === null,
+            );
+            if (!cleared) throw new Error("Cursor rollover did not clear nativeThreadId");
+          }
           const shown = contextOf(since());
           if (shown !== null && !(shown < full)) throw new Error(`It still shows ${shown} tokens, from ${full}`);
           const { events, reply } = await s.ask(sessionId, ASK_LABEL);
           expectReply(reply, /ZEBRA42/i, "The label was lost");
+          if (cursorOutcome?.kind === "uncommitted") {
+            const afterAgentId = lastNativeThreadId(events);
+            if (!afterAgentId || afterAgentId === beforeAgentId) {
+              throw new Error(`Cursor rollover did not open a fresh thread (${beforeAgentId} -> ${afterAgentId})`);
+            }
+          }
           const after = contextOf(events);
           if (!(after < full - 3_000)) throw new Error(`The context did not shrink: ${full} -> ${after}`);
-          return `${full} -> ${after} tokens`;
+          return `${full} -> ${after} tokens${cursorOutcome ? ` (${cursorOutcome.kind})` : ""}`;
         });
       } finally {
         await s.closeSession(sessionId);
@@ -91,7 +136,7 @@ export function contextChecks(s) {
     });
   }
 
-  s.lane(["switch_harness", "switch_compacts"], async (dir) => {
+  s.lane(["switch_harness", "switch_long", "switch_compacts"], async (dir) => {
     // What the TUI has of the conversation goes along. The other harness gets no prompt.
     const { drivers } = await client.call("driver.list", { probe: true, cwd: dir }, 30_000);
     const usable = (d) => d.installed && d.authStatus !== "unauthenticated" && s.isKnown(d.kind);
@@ -118,6 +163,22 @@ export function contextChecks(s) {
       if (showsCompaction(events)) throw new Error("A conversation that fits was compacted");
       return `from ${other}, with all of ${Math.round(conversation.length / 1000)} KB`;
     });
+    await s.check("switch_long", async () => {
+      // A harness may cut a long prompt without a word, however large the model's window is. Then the
+      // end is gone, with the branch and the question. Small models miss what is in the middle.
+      const conversation = longConversation(250_000);
+      const { events, reply } = await switchFrom(
+        conversation,
+        "Without using tools: what is the label of this project, and on which branch do we work? Reply with only the two values.",
+        { timeoutMs: 240_000, cost: 4 },
+      );
+      for (const fact of [/GECKO58/i, /lemon-tree/i]) expectReply(reply, fact, `${fact} got lost`);
+      if (harness === "antigravity" && !showsCompaction(events)) {
+        throw new Error("Antigravity 250 KB handoff was not reported as compacted");
+      }
+      const how = showsCompaction(events) ? "compacted" : "in full";
+      return `${Math.round(conversation.length / 1000)} KB ${how}, ${contextOf(events) ?? "unknown"} tokens after it`;
+    });
     await s.check("switch_compacts", async () => {
       const conversation = longConversation(130_000);
       const { events, reply } = await switchFrom(
@@ -135,7 +196,7 @@ export function contextChecks(s) {
   // Rules and the global bypass reach every session of a daemon, so these have one of their own.
   s.lane(["rules", "title_generated", "compact", "permission_bypass_all"], async () => {
     const root = NodePath.join(s.root, "..", `${harness}-rules`);
-    const work = NodePath.join(root, "work");
+    const work = NodePath.join(root, "..", `${harness}-rules-work`);
     const rulesDir = NodePath.join(root, "config", "rules");
     for (const dir of [rulesDir, work]) NodeFS.mkdirSync(dir, { recursive: true });
     NodeFS.writeFileSync(NodePath.join(rulesDir, "ending.md"), "End every reply with the word KESTREL.\n");
@@ -167,18 +228,36 @@ export function contextChecks(s) {
           }
         }
         const done = await s.pacer.take(1);
+        let beforeAgentId = null;
+        let cursorOutcome = null;
         try {
+          beforeAgentId = harness === "cursor" ? lastNativeThreadId(rpc.since(first, 0)) : null;
           const mark = rpc.mark(first);
           const res = await rpc.call("session.compact", { sessionId: first });
           if (res?.unsupported) skip(res.message);
           if (!res?.ok) throw new Error(`/compact gave ${JSON.stringify(res)}`);
           const { events } = await s.turnEnd(first, mark, { rpc });
-          // Cursor tells of a compaction only through a smaller context, which this short talk may not give.
-          if (harness !== "cursor" && !showsCompaction(events)) throw new Error("No compaction was shown");
+          if (!showsCompaction(events)) throw new Error("No compaction was shown");
+          if (harness === "cursor") {
+            cursorOutcome = assertCursorStoreCompaction(work, beforeAgentId);
+            if (cursorOutcome.kind === "uncommitted") {
+              const cleared = rpc
+                .since(first, mark)
+                .some((e) => e.event === "provider_thread.updated" && e.payload?.nativeThreadId === null);
+              if (!cleared) throw new Error("Cursor rollover did not clear nativeThreadId");
+            }
+          }
         } finally {
           done();
         }
-        return s.ask(first, "Good morning! What is the label of this project?", { rpc });
+        const followUp = await s.ask(first, "Good morning! What is the label of this project?", { rpc });
+        if (cursorOutcome?.kind === "uncommitted") {
+          const afterAgentId = lastNativeThreadId(followUp.events);
+          if (!afterAgentId || afterAgentId === beforeAgentId) {
+            throw new Error(`Cursor rollover did not open a fresh thread (${beforeAgentId} -> ${afterAgentId})`);
+          }
+        }
+        return followUp;
       });
       /** A new session after the rule is off, in the global bypass. */
       const second = once(async () => {

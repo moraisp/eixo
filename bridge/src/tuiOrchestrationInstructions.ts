@@ -53,13 +53,13 @@ export function t3AcpPromptWithInstructions(input: {
     input.state.interactionMode === "plan"
       ? EIXO_PLAN_MODE_INSTRUCTIONS
       : EIXO_DEFAULT_MODE_INSTRUCTIONS;
-  return `<t3_code_instructions>\n${modeInstructions}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+  return `<eixo_instructions>\n${modeInstructions}\n</eixo_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const T3_PROMPT_START = /^<t3_code(?:_orchestration)?_instructions>/;
+const T3_PROMPT_START = /^<(?:eixo|t3_code)(?:_orchestration)?_instructions>/;
 const EIXO_TEAM_ROLE_RE = /^<eixo_team_role>[\s\S]*?<\/eixo_team_role>\s*/;
 const T3_PROMPT_INSTRUCTIONS_ENVELOPE =
-  /^<t3_code(?:_orchestration)?_instructions>[\s\S]*?<\/t3_code(?:_orchestration)?_instructions>\s*<user_request>(?:\r?\n([\s\S]*)\r?\n|([\s\S]*))<\/user_request>(?=\s*$|\s*<runtime_info>)/;
+  /^<(?:eixo|t3_code)(?:_orchestration)?_instructions>[\s\S]*?<\/(?:eixo|t3_code)(?:_orchestration)?_instructions>\s*<user_request>(?:\r?\n([\s\S]*)\r?\n|([\s\S]*))<\/user_request>(?=\s*$|\s*<runtime_info>)/;
 const T3_RUNTIME_STARTS = [
   "<runtime_info>In case you're asked: you are running in eixo",
   "<runtime_info>In case you're asked: you are running in T3 Code",
@@ -135,7 +135,7 @@ export function stripT3PromptInstructions(text: string): string {
 }
 
 function prependT3OrchestrationInstructions(prompt: string, instructions: string): string {
-  return `<t3_code_orchestration_instructions>${instructions.trim()}</t3_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
+  return `<eixo_orchestration_instructions>${instructions.trim()}</eixo_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
 }
 
 const UNIMPLEMENTED_T3_PROVIDER_INSTRUCTION_RE =

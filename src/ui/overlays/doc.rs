@@ -30,6 +30,12 @@ pub(super) fn render_doc_diff(
     let has_open_hook = !app.settings.open_hook.trim().is_empty();
     let show_open_btn = has_open_target && (!is_remote || has_open_hook);
     let is_html_mode = matches!(&app.doc_mode, DocViewerMode::Media { kind, .. } if kind == "html");
+    let media_stream_kind = match &app.doc_mode {
+        DocViewerMode::Media { kind, .. } if kind == "audio" || kind == "video" => {
+            Some(kind.as_str())
+        }
+        _ => None,
+    };
     let show_scp_btn = has_file
         && matches!(
             app.doc_mode,
@@ -119,30 +125,49 @@ pub(super) fn render_doc_diff(
             } else {
                 2
             };
+            let has_mermaid_fence = !app.doc_is_diff
+                && matches!(app.doc_mode, DocViewerMode::Markdown | DocViewerMode::Auto)
+                && app.doc_content.to_ascii_lowercase().contains("```mermaid");
             let content_w = (app.doc_title.width() + 12)
                 .max(min_footer_w)
-                .max(raw_max_w.saturating_add(line_num_pad + 2));
+                .max(raw_max_w.saturating_add(line_num_pad + 2))
+                .max(if has_mermaid_fence { max_w as usize } else { 0 });
             let bw = compact_modal_width(full, content_w, 42, max_w);
             let inner_width = bw.saturating_sub(2).max(1) as usize;
 
-            let mut hasher = DefaultHasher::new();
-            std::mem::discriminant(&app.doc_mode).hash(&mut hasher);
-            app.doc_path.hash(&mut hasher);
-            app.doc_is_diff.hash(&mut hasher);
-            app.doc_target_line.hash(&mut hasher);
-            app.doc_show_html_source.hash(&mut hasher);
-            app.doc_content.hash(&mut hasher);
-            inner_width.hash(&mut hasher);
-            t.cache_key().hash(&mut hasher);
-            let key = hasher.finish();
+            let doc_cache_key = |mermaid_hash: Option<u64>| {
+                let mut hasher = DefaultHasher::new();
+                std::mem::discriminant(&app.doc_mode).hash(&mut hasher);
+                app.doc_path.hash(&mut hasher);
+                app.doc_is_diff.hash(&mut hasher);
+                app.doc_target_line.hash(&mut hasher);
+                app.doc_show_html_source.hash(&mut hasher);
+                app.doc_content.hash(&mut hasher);
+                inner_width.hash(&mut hasher);
+                t.cache_key().hash(&mut hasher);
+                if let Some(h) = mermaid_hash {
+                    h.hash(&mut hasher);
+                }
+                hasher.finish()
+            };
+            let key = doc_cache_key(kitty.as_deref().map(KittyMediaManager::mermaid_state_hash));
 
             let built_lines = {
                 let mut guard = DOC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.as_ref().filter(|(cached, _)| *cached == key) {
                     Some((_, lines)) => Arc::clone(lines),
                     None => {
-                        let built = Arc::new(build_doc_rich_lines(app, inner_width));
-                        *guard = Some((key, Arc::clone(&built)));
+                        let built = Arc::new(build_doc_rich_lines_with_media(
+                            app,
+                            inner_width,
+                            kitty.as_deref_mut(),
+                        ));
+                        // Recompute key after building so newly spawned Mermaid jobs hit the cache
+                        // on the next frame instead of forcing an immediate duplicate rebuild.
+                        let post_key = doc_cache_key(
+                            kitty.as_deref().map(KittyMediaManager::mermaid_state_hash),
+                        );
+                        *guard = Some((post_key, Arc::clone(&built)));
                         built
                     }
                 }
@@ -394,7 +419,11 @@ pub(super) fn render_doc_diff(
                             Style::default().fg(t.green).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            "Remote session — copied URL to clipboard (OSC 52)",
+                            if url.starts_with("http://127.0.0.1:") {
+                                "Local stream — copied URL to clipboard (OSC 52)"
+                            } else {
+                                "Remote session — copied URL to clipboard (OSC 52)"
+                            },
                             Style::default().fg(t.fg_soft),
                         ),
                     ])),
@@ -407,30 +436,46 @@ pub(super) fn render_doc_diff(
                 );
                 y = y.saturating_add(2);
             }
-            let url_wrapped = wrap_rich_line(
-                RichLine::plain(Line::from(Span::styled(
-                    url.clone(),
-                    Style::default()
-                        .fg(t.accent)
-                        .add_modifier(Modifier::UNDERLINED),
-                ))),
-                body.width.saturating_sub(4).max(1) as usize,
-            );
-            for rl in url_wrapped {
-                if y >= end_y {
-                    break;
+            let url_style = Style::default()
+                .fg(t.accent)
+                .add_modifier(Modifier::UNDERLINED);
+            if url.width() + 2 <= body.width as usize {
+                if y < end_y {
+                    frame.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::raw(" "),
+                            Span::styled(url.clone(), url_style),
+                        ])),
+                        Rect {
+                            x: body.x,
+                            y,
+                            width: body.width,
+                            height: 1,
+                        },
+                    );
+                    y = y.saturating_add(1);
                 }
-                let padded = prefix_rich_line(vec![Span::raw("  ")], rl);
-                frame.render_widget(
-                    Paragraph::new(padded.line),
-                    Rect {
-                        x: body.x,
-                        y,
-                        width: body.width,
-                        height: 1,
-                    },
+            } else {
+                let url_wrapped = wrap_rich_line(
+                    RichLine::plain(Line::from(Span::styled(url.clone(), url_style))),
+                    body.width.saturating_sub(2).max(1) as usize,
                 );
-                y = y.saturating_add(1);
+                for rl in url_wrapped {
+                    if y >= end_y {
+                        break;
+                    }
+                    let padded = prefix_rich_line(vec![Span::raw(" ")], rl);
+                    frame.render_widget(
+                        Paragraph::new(padded.line),
+                        Rect {
+                            x: body.x,
+                            y,
+                            width: body.width,
+                            height: 1,
+                        },
+                    );
+                    y = y.saturating_add(1);
+                }
             }
             y = y.saturating_add(1);
             let qr_w = qr_lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
@@ -621,6 +666,11 @@ pub(super) fn render_doc_diff(
             } else {
                 0
             }
+            + if media_stream_kind.is_some() {
+                "[w Listen] ".len() as u16
+            } else {
+                0
+            }
             + if show_scp_btn {
                 "[s SCP] ".len() as u16
             } else {
@@ -674,6 +724,16 @@ pub(super) fn render_doc_diff(
                 "[o Hook]"
             };
             push_btn(lbl, t.accent, UiHit::OverlayOpenDocExternal);
+        }
+        if let Some(mk) = media_stream_kind {
+            let lbl = if narrow {
+                "[w]"
+            } else if mk == "video" {
+                "[w Watch]"
+            } else {
+                "[w Listen]"
+            };
+            push_btn(lbl, t.green, UiHit::OverlayShareMedia);
         }
         if show_scp_btn && !narrow {
             push_btn("[s SCP]", t.yellow, UiHit::OverlayCopyDocScp);
@@ -932,7 +992,16 @@ pub(super) fn render_doc_media_controls(
     frame.render_widget(Paragraph::new(Line::from(spans)), rect);
 }
 
+#[cfg(test)]
 pub(super) fn build_doc_rich_lines(app: &AppState, max_width: usize) -> Vec<RichLine> {
+    build_doc_rich_lines_with_media(app, max_width, None)
+}
+
+pub(super) fn build_doc_rich_lines_with_media(
+    app: &AppState,
+    max_width: usize,
+    mut kitty: Option<&mut KittyMediaManager>,
+) -> Vec<RichLine> {
     let t = &app.theme;
     let is_diff = app.doc_is_diff || matches!(app.doc_mode, DocViewerMode::Diff);
     let is_md = !is_diff
@@ -953,7 +1022,68 @@ pub(super) fn build_doc_rich_lines(app: &AppState, max_width: usize) -> Vec<Rich
         }
     } else if is_md {
         let md_w = wrap_w.saturating_sub(2).max(1);
-        for rl in render_markdown_with_theme_rich(&app.doc_content, Some(md_w), t) {
+        for rl in render_markdown_for_timeline_rich(&app.doc_content, Some(md_w), t) {
+            let plain: String = rl.line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if let Some(mermaid_src) = parse_mermaid_marker(&plain) {
+                let status = kitty
+                    .as_deref_mut()
+                    .map(|km| km.render_mermaid_lines(&mermaid_src))
+                    .unwrap_or(MermaidRenderStatus::Unsupported);
+                match status {
+                    MermaidRenderStatus::Ready(diagram) => {
+                        out.extend(wrap_rich_line(
+                            RichLine::plain(Line::from(Span::styled(
+                                "  ┌─ mermaid ",
+                                Style::default().fg(t.muted),
+                            ))),
+                            wrap_w,
+                        ));
+                        for styled_row in style_mermaid_lines(&diagram, t) {
+                            let mut row_spans = Vec::with_capacity(styled_row.len() + 1);
+                            row_spans.push(Span::styled("  │ ", Style::default().fg(t.border)));
+                            row_spans.extend(styled_row);
+                            out.extend(wrap_rich_line(
+                                RichLine::plain(Line::from(row_spans)),
+                                wrap_w,
+                            ));
+                        }
+                        out.extend(wrap_rich_line(
+                            RichLine::plain(Line::from(Span::styled(
+                                "  └─",
+                                Style::default().fg(t.muted),
+                            ))),
+                            wrap_w,
+                        ));
+                    }
+                    MermaidRenderStatus::Loading | MermaidRenderStatus::Unsupported => {
+                        let hdr = if matches!(status, MermaidRenderStatus::Loading) {
+                            "  ┌─ mermaid (rendering…) "
+                        } else {
+                            "  ┌─ mermaid "
+                        };
+                        out.extend(wrap_rich_line(
+                            RichLine::plain(Line::from(Span::styled(
+                                hdr,
+                                Style::default().fg(t.muted),
+                            ))),
+                            wrap_w,
+                        ));
+                        for cl in highlight_code_lines_with_theme(&mermaid_src, "mermaid", t) {
+                            let mut spans = vec![Span::raw("  ")];
+                            spans.extend(cl.spans);
+                            out.extend(wrap_rich_line(RichLine::plain(Line::from(spans)), wrap_w));
+                        }
+                        out.extend(wrap_rich_line(
+                            RichLine::plain(Line::from(Span::styled(
+                                "  └─",
+                                Style::default().fg(t.muted),
+                            ))),
+                            wrap_w,
+                        ));
+                    }
+                }
+                continue;
+            }
             let padded = prefix_rich_line(vec![Span::raw(" ")], rl);
             out.extend(wrap_rich_line(padded, wrap_w));
         }

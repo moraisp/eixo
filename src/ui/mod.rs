@@ -8,6 +8,7 @@ pub mod keybindings;
 pub mod kitty_media;
 pub mod layout;
 pub mod markdown;
+pub mod mermaid;
 pub mod modal;
 pub mod overlays;
 pub mod request_card;

@@ -1,6 +1,6 @@
 use crate::bridge::client::{default_data_dir, BridgeClient};
 use crate::bridge::protocol::{
-    BridgeEvent, ModelInfo, OrchestratorConfig, SessionCreateParams, SessionInfo, SlashCommandInfo,
+    BridgeEvent, ModelInfo, SessionCreateParams, SessionInfo, SlashCommandInfo,
 };
 use crate::hot_reload::{self, BinaryWatcher, HotReloadSnapshot};
 use crate::plugins::PluginHost;
@@ -87,6 +87,7 @@ mod hooks;
 mod input;
 mod internal;
 mod keys;
+mod media_share;
 mod model;
 mod mouse;
 mod open;
@@ -587,6 +588,12 @@ pub async fn run_tui(
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut guard = TerminalGuard::new(false, kitty.enabled);
     guard.restore_before_panic();
+    if should_probe_terminal_colors(&app.settings.theme) {
+        if let Some(tc) = probe_terminal_colors(Duration::from_millis(80), false) {
+            crate::ui::theme::set_detected_terminal_colors(Some(tc));
+            app.reload_theme();
+        }
+    }
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -730,6 +737,15 @@ pub async fn run_tui(
                         match ev {
                             Event::FocusGained => {
                                 ui.proto.set_focused(true);
+                                if should_probe_terminal_colors(&ui.app.settings.theme) {
+                                    drop(term_events.take());
+                                    if let Some(tc) =
+                                        probe_terminal_colors(Duration::from_millis(60), true)
+                                    {
+                                        crate::ui::theme::set_detected_terminal_colors(Some(tc));
+                                    }
+                                    term_events = Some(EventStream::new());
+                                }
                                 ui.reload_theme();
                                 ui.refresh_git();
                                 ui.kitty.files_may_have_changed();
@@ -903,20 +919,16 @@ pub(super) fn first_session_params(
     last_config: Option<&LastConfig>,
 ) -> SessionCreateParams {
     let mut params = session_params(app);
-    let (model, effort, speed, orchestrator) = resolve_startup_model_selection_with_last(
+    let (model, effort, speed) = resolve_startup_model_selection_with_last(
         opts,
         resumed,
         &app.settings,
         driver,
         last_config,
     );
-    if let Some(orchestrator) = &orchestrator {
-        app.orchestrator = orchestrator.clone();
-    }
     params.model = model;
     params.effort = effort;
     params.speed = speed;
-    params.orchestrator = orchestrator;
     params
 }
 

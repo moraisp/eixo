@@ -122,7 +122,7 @@ export async function checkInteractiveContext(s, sessionId, nativeThreadId, text
     const found = countOccurrences(all, tag);
     if (found !== times) throw new Error(`${tag} is in the native transcript ${found} times, not ${times}`);
   }
-  for (const tag of ["<t3_code_instructions>", "<runtime_info>"]) {
+  for (const tag of ["<eixo_instructions>", "<t3_code_instructions>", "<runtime_info>"]) {
     const found = countOccurrences(all, tag);
     if (found > 1) throw new Error(`${tag} is in the native transcript ${found} times`);
   }

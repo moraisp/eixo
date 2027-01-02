@@ -369,9 +369,10 @@ pub(super) fn apply_bridge_event(
             }
         }
         "provider_thread.updated" => {
-            if let Some(nt) = p.get("nativeThreadId").and_then(|v| v.as_str()) {
-                let changed = app.native_thread_id.as_deref() != Some(nt);
-                app.native_thread_id = Some(nt.to_string());
+            if let Some(nt) = p.get("nativeThreadId") {
+                let next = nt.as_str().map(String::from);
+                let changed = app.native_thread_id != next;
+                app.native_thread_id = next;
                 if changed && !app.turns.is_empty() {
                     persist_session(app);
                     sync_herdr_resume(app, proto);
@@ -391,7 +392,6 @@ pub(super) fn apply_bridge_event(
             let prev_model = app.model.clone();
             let prev_effort = app.effort.clone();
             let prev_speed = app.speed.clone();
-            let prev_orch = app.orchestrator.clone();
             let prev_im = app.interaction_mode.clone();
             let prev_rm = app.runtime_mode.clone();
             if let Some(bg) = p.get("pendingBackgroundTasks").and_then(|v| v.as_u64()) {
@@ -428,13 +428,6 @@ pub(super) fn apply_bridge_event(
             if let Some(spd) = p.get("speed") {
                 app.speed = spd.as_str().map(String::from);
             }
-            if let Some(orch) = p.get("orchestrator") {
-                if !orch.is_null() {
-                    if let Ok(parsed) = serde_json::from_value::<OrchestratorConfig>(orch.clone()) {
-                        app.orchestrator = parsed;
-                    }
-                }
-            }
             take_mode(app, p);
             if let Some(desc) = p.get("optionDescriptors") {
                 if let Ok(parsed) = serde_json::from_value(desc.clone()) {
@@ -450,11 +443,7 @@ pub(super) fn apply_bridge_event(
             if app.native_thread_id != prev_native_id && !app.turns.is_empty() {
                 persist_session(app);
             }
-            if app.model != prev_model
-                || app.effort != prev_effort
-                || app.speed != prev_speed
-                || app.orchestrator != prev_orch
-            {
+            if app.model != prev_model || app.effort != prev_effort || app.speed != prev_speed {
                 persist_last_config(app);
             }
             if !has_persisted_turns(app)
@@ -808,7 +797,10 @@ pub(super) fn apply_bridge_event(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
-                app.turn_started_at = Some(std::time::Instant::now());
+                app.turn_started_at
+                    .get_or_insert_with(std::time::Instant::now);
+                app.quick_return_turn = None;
+                app.pending_quick_return = None;
                 proto.report_status(
                     OscState::Working,
                     &app.osc_app,
@@ -1179,6 +1171,7 @@ pub(super) fn apply_bridge_event(
             if let Some(started) = app.turn_started_at.take() {
                 app.last_turn_duration = Some(started.elapsed());
             }
+            app.quick_return_turn = None;
             let status = p
                 .get("status")
                 .and_then(|v| v.as_str())

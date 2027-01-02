@@ -656,7 +656,7 @@ fn settings_command_opens_modal_and_lists_compact_thoughts() {
 }
 
 #[test]
-fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
+fn orchestrator_presets_select_directly_with_fixed_effort() {
     use crate::bridge::protocol::{ModelInfo, ModelOptionChoice, OptionDescriptor};
 
     let client = BridgeClient::new(PathBuf::from("/tmp/nonexistent-eixo-orch-test.sock"));
@@ -754,7 +754,7 @@ fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
         },
     ];
 
-    // Orchestrator itself reports no standalone effort levels.
+    // Orchestrator presets report no standalone effort levels.
     assert!(app
         .effort_levels_for_model(Some("gemini-pro-orchestrator-neon"))
         .is_empty());
@@ -770,7 +770,7 @@ fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
     open_model_picker(&mut app);
     assert_eq!(app.overlay_selected, 0);
 
-    // Move down to Orchestrator row (idx 4).
+    // Move down to Orchestrator (Neon) preset row (idx 4).
     for _ in 0..4 {
         handle_overlay_key(
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
@@ -781,40 +781,13 @@ fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
             &None,
         );
     }
-    assert!(matches!(
-        selected_picker_row(&app),
-        Some(ModelPickerRow::Orchestrator { .. })
-    ));
+    assert_eq!(
+        selected_picker_model_slug(&app).as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+    assert_eq!(app.picker_effort, None);
 
-    // Alt+E cycles planner effort (Neon: high -> xhigh); Right cycles planner model (Neon -> Carbon, clamping xhigh -> high).
-    assert!(run_picker_shortcut(
-        &mut app,
-        Some(Action::CycleEffort),
-        &client,
-        &tx
-    ));
-    assert_eq!(
-        app.picker_orchestrator.planner_effort.as_deref(),
-        Some("xhigh")
-    );
-    handle_overlay_key(
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-        &mut app,
-        &client,
-        &tx,
-        &proto,
-        &None,
-    );
-    assert_eq!(
-        app.picker_orchestrator.planner_model.as_deref(),
-        Some("gemini-4-carbon")
-    );
-    assert_eq!(
-        app.picker_orchestrator.planner_effort.as_deref(),
-        Some("high")
-    );
-
-    // Move down to indented Executor sub-row (idx 5).
+    // Move down to Orchestrator (Carbon) preset row (idx 5).
     handle_overlay_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
         &mut app,
@@ -823,12 +796,12 @@ fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
         &proto,
         &None,
     );
-    assert!(matches!(
-        selected_picker_row(&app),
-        Some(ModelPickerRow::OrchestratorExecutor { .. })
-    ));
+    assert_eq!(
+        selected_picker_model_slug(&app).as_deref(),
+        Some("gemini-pro-orchestrator")
+    );
 
-    // Right cycles executor model (Helium -> Hydrogen); Alt+E cycles executor effort (high -> xhigh).
+    // Right / Alt+E on a preset leaves effort unset (fixed effort).
     handle_overlay_key(
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
         &mut app,
@@ -837,32 +810,19 @@ fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
         &proto,
         &None,
     );
-    assert_eq!(
-        app.picker_orchestrator.executor_model.as_deref(),
-        Some("gemini-4-hydrogen")
-    );
     assert!(run_picker_shortcut(
         &mut app,
         Some(Action::CycleEffort),
         &client,
         &tx
     ));
-    assert_eq!(
-        app.picker_orchestrator.executor_effort.as_deref(),
-        Some("xhigh")
-    );
+    assert_eq!(app.picker_effort, None);
 
-    // Resolving target while focused on Executor MUST resolve to Orchestrator, NEVER standalone executor!
     let target = resolve_picker_target(&app).expect("a model");
     assert_eq!(target.model, "gemini-pro-orchestrator");
     assert_eq!(target.effort, None);
-    let orch = target.orchestrator.expect("orchestrator config");
-    assert_eq!(orch.planner_model.as_deref(), Some("gemini-4-carbon"));
-    assert_eq!(orch.planner_effort.as_deref(), Some("high"));
-    assert_eq!(orch.executor_model.as_deref(), Some("gemini-4-hydrogen"));
-    assert_eq!(orch.executor_effort.as_deref(), Some("xhigh"));
 
-    // Pressing Enter on Executor commits Orchestrator and closes picker.
+    // Pressing Enter commits Orchestrator (Carbon) and closes picker.
     handle_overlay_key(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut app,
@@ -872,9 +832,8 @@ fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
         &None,
     );
     assert_eq!(app.overlay, Overlay::None);
-    assert_eq!(app.orchestrator, orch);
 
-    // Simulate applied Orchestrator in footer: shows Orchestrator (Carbon/Hydrogen) with no standalone effort pill.
+    // Simulate applied Orchestrator (Carbon) in footer: shows Orchestrator (Carbon) with no standalone effort pill.
     app.model = "gemini-pro-orchestrator".into();
     let bar = crate::ui::bar::bar_layout(&app, 100, false);
     let hits = bar.hits;
@@ -884,18 +843,40 @@ fn orchestrator_picker_edits_roles_and_never_selects_executor_alone() {
         .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
         .collect();
     assert!(
-        text.contains("Orchestrator (Carbon/Hydrogen)"),
+        text.contains("Orchestrator (Carbon)"),
         "footer text was: {text}"
     );
     assert!(!hits.iter().any(|(_, _, _, h)| *h == UiHit::CycleEffort));
 
-    // Re-opening ModelPicker while on Orchestrator focuses the parent Orchestrator row (never Executor) with no pending changes.
+    // Cycling effort outside picker explains fixed effort and points to /team.
+    cycle_effort(&mut app, &client, &tx);
+    let toast = app.active_toast().unwrap_or("");
+    assert!(
+        toast.contains("fixed effort") && toast.contains("/team"),
+        "unexpected effort toast: {toast}"
+    );
+
+    // Re-opening ModelPicker while on Orchestrator (Carbon) focuses idx 5 with no pending changes.
     open_model_picker(&mut app);
-    assert!(matches!(
-        selected_picker_row(&app),
-        Some(ModelPickerRow::Orchestrator { .. })
-    ));
+    assert_eq!(app.overlay_selected, 5);
+    assert_eq!(
+        selected_picker_model_slug(&app).as_deref(),
+        Some("gemini-pro-orchestrator")
+    );
     assert!(!model_picker_has_changes(&app));
+
+    // Team picker still allows Orchestrator presets for Orchestrator role, never for Executor role.
+    let orch_choices = team_model_choices(&app, TeamRole::Orchestrator, "");
+    assert!(orch_choices
+        .iter()
+        .any(|c| c.slug.as_deref() == Some("gemini-pro-orchestrator-neon")));
+    assert!(orch_choices
+        .iter()
+        .any(|c| c.slug.as_deref() == Some("gemini-pro-orchestrator")));
+    let exec_choices = team_model_choices(&app, TeamRole::Executor, "");
+    assert!(exec_choices
+        .iter()
+        .all(|c| !is_orchestrator_slug(c.slug.as_deref().unwrap_or(""))));
 }
 
 #[test]
@@ -998,20 +979,18 @@ fn model_picker_default_button_and_startup_precedence() {
 
     // Fresh startup uses saved default model & reasoning.
     let empty_opts = CliOptions::default();
-    let (m, e, s, o) =
+    let (m, e, s) =
         resolve_startup_model_selection(&empty_opts, None, &app.settings, "antigravity");
     assert_eq!(m.as_deref(), Some("gemini-4-carbon"));
     assert_eq!(e.as_deref(), Some("high"));
     assert_eq!(s, None);
-    assert_eq!(o, None);
 
     // CLI effort flag overrides saved effort while keeping saved default model.
     let eff_opts = CliOptions {
         effort: Some("low".into()),
         ..CliOptions::default()
     };
-    let (m, e, _, _) =
-        resolve_startup_model_selection(&eff_opts, None, &app.settings, "antigravity");
+    let (m, e, _) = resolve_startup_model_selection(&eff_opts, None, &app.settings, "antigravity");
     assert_eq!(m.as_deref(), Some("gemini-4-carbon"));
     assert_eq!(e.as_deref(), Some("low"));
 
@@ -1020,7 +999,7 @@ fn model_picker_default_button_and_startup_precedence() {
         model: Some("helium".into()),
         ..CliOptions::default()
     };
-    let (m, e, _, _) =
+    let (m, e, _) =
         resolve_startup_model_selection(&model_opts, None, &app.settings, "antigravity");
     assert_eq!(m.as_deref(), Some("helium"));
     assert_eq!(e, None);
@@ -1037,13 +1016,13 @@ fn model_picker_default_button_and_startup_precedence() {
         turn_count: 1,
         ..Default::default()
     };
-    let (m, e, _, _) =
+    let (m, e, _) =
         resolve_startup_model_selection(&empty_opts, Some(&resumed), &app.settings, "antigravity");
     assert_eq!(m.as_deref(), Some("gemini-4-neon"));
     assert_eq!(e.as_deref(), Some("xhigh"));
 
     // Different harness without a saved default falls back to None (provider default).
-    let (m, e, _, _) = resolve_startup_model_selection(&empty_opts, None, &app.settings, "codex");
+    let (m, e, _) = resolve_startup_model_selection(&empty_opts, None, &app.settings, "codex");
     assert_eq!(m, None);
     assert_eq!(e, None);
 
@@ -1304,10 +1283,10 @@ async fn single_esc_within_15s_arms_quick_return_and_restores_message_with_attac
     app.is_running = true;
 
     // Elapsed >= 15s: normal interrupt only, does NOT arm quick-return.
-    app.turn_started_at = Some(
-        std::time::Instant::now()
-            - std::time::Duration::from_secs(crate::state::app::QUICK_RETURN_WINDOW_SECS + 1),
-    );
+    let stale = std::time::Instant::now()
+        - std::time::Duration::from_secs(crate::state::app::QUICK_RETURN_WINDOW_SECS + 1);
+    app.turn_started_at = Some(stale);
+    app.quick_return_turn = Some(("t-2".into(), stale));
     assert!(!app.can_quick_return_active_turn());
     let client = BridgeClient::new("/tmp/eixo_nonexistent_test.sock".into());
     arm_or_interrupt_active_turn(&mut app, &client);
@@ -1318,7 +1297,9 @@ async fn single_esc_within_15s_arms_quick_return_and_restores_message_with_attac
         .contains("Interrupting turn"));
 
     // Elapsed < 15s: single Esc arms quick-return for the active turn.
-    app.turn_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(4));
+    let recent = std::time::Instant::now() - std::time::Duration::from_secs(4);
+    app.turn_started_at = Some(recent);
+    app.quick_return_turn = Some(("t-2".into(), recent));
     assert!(app.can_quick_return_active_turn());
     arm_or_interrupt_active_turn(&mut app, &client);
     assert_eq!(
@@ -1371,6 +1352,56 @@ async fn single_esc_within_15s_arms_quick_return_and_restores_message_with_attac
         .active_toast()
         .unwrap_or("")
         .contains("message & attachments restored to composer"));
+}
+
+#[tokio::test]
+async fn continuation_continue_and_reconnect_never_arm_quick_return() {
+    let mut app = AppState::new("/tmp".into(), "antigravity".into(), "antigravity".into());
+    app.session_id = "s-long".into();
+    app.session_state = SessionState::Live;
+    let mut t1 = TurnState::new("t-1".into(), "Long running task".into());
+    t1.completed = true;
+    app.turns.push(t1);
+
+    let client = BridgeClient::new("/tmp/eixo_nonexistent_test.sock".into());
+    let mut proto = TerminalProto::new(None, false);
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // 1. Continuation (e.g. background task wake or auto-resume) must NOT arm quick-return.
+    apply_bridge_event(
+        BridgeEvent {
+            event: "turn.started".into(),
+            session_id: Some("s-long".into()),
+            payload: json!({ "isContinuation": true, "summary": "Continuing..." }),
+        },
+        &mut app,
+        &mut proto,
+        &client,
+        &tx,
+    );
+    assert!(app.is_running);
+    assert!(app.turn_started_at.is_some());
+    assert!(!app.can_quick_return_active_turn());
+    arm_or_interrupt_active_turn(&mut app, &client);
+    assert_eq!(app.pending_quick_return, None);
+
+    // 2. Manual /continue on an existing turn must NOT arm quick-return.
+    app.is_running = false;
+    app.turn_started_at = None;
+    trigger_continue_turn(&mut app, &mut proto, &client, &tx);
+    assert!(app.is_running);
+    assert!(app.turn_started_at.is_some());
+    assert!(!app.can_quick_return_active_turn());
+    arm_or_interrupt_active_turn(&mut app, &client);
+    assert_eq!(app.pending_quick_return, None);
+
+    // 3. Reconnecting / hot-reloading mid-turn (only turn_started_at set, no quick_return_turn)
+    // must NOT arm quick-return.
+    app.quick_return_turn = None;
+    app.turn_started_at = Some(std::time::Instant::now());
+    assert!(!app.can_quick_return_active_turn());
+    arm_or_interrupt_active_turn(&mut app, &client);
+    assert_eq!(app.pending_quick_return, None);
 }
 
 #[test]
@@ -2952,7 +2983,6 @@ fn model_picker_hides_default_and_highlights_actual_model() {
             model: "gpt-6-sol".into(),
             effort: None,
             speed: None,
-            orchestrator: None,
         },
     );
     open_model_picker(&mut app);
@@ -2990,7 +3020,6 @@ fn last_config_restore_overrides_fallback_and_explicit_harness() {
         model: Some("gpt-6-luna".into()),
         effort: Some("high".into()),
         speed: Some("fast".into()),
-        orchestrator: None,
         team_on: true,
     };
     let settings = Settings::default();
@@ -3009,7 +3038,7 @@ fn last_config_restore_overrides_fallback_and_explicit_harness() {
     assert_eq!(driver, "codex");
     assert_eq!(acp, None);
     assert_eq!(active_last, Some(&saved));
-    let (m, e, s, o) = resolve_startup_model_selection_with_last(
+    let (m, e, s) = resolve_startup_model_selection_with_last(
         &empty_opts,
         None,
         &settings,
@@ -3019,7 +3048,6 @@ fn last_config_restore_overrides_fallback_and_explicit_harness() {
     assert_eq!(m.as_deref(), Some("gpt-6-luna"));
     assert_eq!(e.as_deref(), Some("high"));
     assert_eq!(s.as_deref(), Some("fast"));
-    assert_eq!(o, None);
 
     // CLI --effort / --speed override only those traits while preserving last model.
     let trait_opts = CliOptions {
@@ -3027,7 +3055,7 @@ fn last_config_restore_overrides_fallback_and_explicit_harness() {
         speed: Some("ultrafast".into()),
         ..CliOptions::default()
     };
-    let (m, e, s, _) = resolve_startup_model_selection_with_last(
+    let (m, e, s) = resolve_startup_model_selection_with_last(
         &trait_opts,
         None,
         &settings,
@@ -3043,7 +3071,7 @@ fn last_config_restore_overrides_fallback_and_explicit_harness() {
         model: Some("gpt-6-sol".into()),
         ..CliOptions::default()
     };
-    let (m, e, s, _) = resolve_startup_model_selection_with_last(
+    let (m, e, s) = resolve_startup_model_selection_with_last(
         &model_opts,
         None,
         &settings,

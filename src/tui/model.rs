@@ -79,9 +79,7 @@ pub(super) fn send_model_select(
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
-    send_model_select_full(
-        sid, model, effort, speed, None, show_toast, None, client, tx,
-    );
+    send_model_select_full(sid, model, effort, speed, show_toast, None, client, tx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,7 +88,6 @@ pub(super) fn send_model_select_full(
     model: Option<String>,
     effort: Option<String>,
     speed: Option<String>,
-    orchestrator: Option<OrchestratorConfig>,
     show_toast: bool,
     toast_override: Option<String>,
     client: &BridgeClient,
@@ -111,11 +108,6 @@ pub(super) fn send_model_select_full(
         }
         if let Some(s) = speed {
             params["speed"] = Value::String(s);
-        }
-        if let Some(orch) = orchestrator {
-            if let Ok(v) = serde_json::to_value(orch) {
-                params["orchestrator"] = v;
-            }
         }
         match c.call("model.select", Some(params)).await {
             Ok(v) => {
@@ -139,7 +131,7 @@ pub(super) fn cycle_effort(
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
     if app.is_orchestrator() {
-        app.set_toast("Orchestrator effort is configured per role in Model Picker (Alt+M)");
+        app.set_toast("Orchestrator presets have fixed effort (use /team for custom roles)");
         return;
     }
     let levels = app.effort_levels_for_model(Some(&app.model));
@@ -220,39 +212,11 @@ pub(super) fn selected_picker_row(app: &AppState) -> Option<ModelPickerRow> {
     model_picker_rows(app).get(app.overlay_selected).cloned()
 }
 
-pub(super) fn normalized_orchestrator_config(
-    app: &AppState,
-    cfg: &OrchestratorConfig,
-) -> OrchestratorConfig {
-    let (p_slug, p_eff, e_slug, e_eff) = app.picker_catalog().resolved_orchestrator_config(cfg);
-    OrchestratorConfig {
-        planner_model: Some(p_slug),
-        planner_effort: p_eff,
-        executor_model: Some(e_slug),
-        executor_effort: e_eff,
-    }
-}
-
 pub(super) fn selected_picker_model_slug(app: &AppState) -> Option<String> {
     Some(selected_picker_row(app)?.slug().to_string())
 }
 
 pub(super) fn sync_picker_effort_for_selected(app: &mut AppState) {
-    match selected_picker_row(app) {
-        Some(ModelPickerRow::Orchestrator { .. }) => {
-            let norm = normalized_orchestrator_config(app, &app.picker_orchestrator);
-            app.picker_effort = norm.planner_effort.clone();
-            app.picker_orchestrator = norm;
-            return;
-        }
-        Some(ModelPickerRow::OrchestratorExecutor { .. }) => {
-            let norm = normalized_orchestrator_config(app, &app.picker_orchestrator);
-            app.picker_effort = norm.executor_effort.clone();
-            app.picker_orchestrator = norm;
-            return;
-        }
-        _ => {}
-    }
     let slug = selected_picker_model_slug(app);
     let levels = app.picker_catalog().effort_levels_for(slug.as_deref());
     if levels.is_empty() {
@@ -282,66 +246,14 @@ pub(super) fn open_model_picker(app: &mut AppState) {
     app.overlay_query.clear();
     app.overlay_data = Value::Null;
     let current = app.picker_model();
-    let roles = current.orchestrator.unwrap_or_default();
-    app.picker_orchestrator = normalized_orchestrator_config(app, &roles);
     let rows = model_picker_rows(app);
-    app.overlay_selected = if is_orchestrator_slug(&current.model) {
-        rows.iter()
-            .position(|r| matches!(r, ModelPickerRow::Orchestrator { .. }))
-            .unwrap_or(0)
-    } else {
-        rows.iter()
-            .position(|r| matches!(r, ModelPickerRow::Model { slug, .. } if slug.eq_ignore_ascii_case(&current.model)))
-            .unwrap_or(0)
-    };
+    app.overlay_selected = rows
+        .iter()
+        .position(|r| r.slug.eq_ignore_ascii_case(&current.model))
+        .unwrap_or(0);
     app.picker_effort = current.effort;
     app.picker_speed = current.speed;
     sync_picker_effort_for_selected(app);
-}
-
-pub(super) fn cycle_picker_orchestrator_model(app: &mut AppState, is_planner: bool, forward: bool) {
-    let candidates = if is_planner {
-        app.picker_catalog().orchestrator_planner_candidates()
-    } else {
-        app.picker_catalog().orchestrator_executor_candidates()
-    };
-    if candidates.is_empty() {
-        return;
-    }
-    let (cur_p, cur_p_eff, cur_e, cur_e_eff) = app
-        .picker_catalog()
-        .resolved_orchestrator_config(&app.picker_orchestrator);
-    let cur_slug = if is_planner { &cur_p } else { &cur_e };
-    let next_idx = candidates
-        .iter()
-        .position(|(s, _)| s.eq_ignore_ascii_case(cur_slug))
-        .map(|i| {
-            if forward {
-                (i + 1) % candidates.len()
-            } else {
-                (i + candidates.len() - 1) % candidates.len()
-            }
-        })
-        .unwrap_or(0);
-    let next_slug = candidates[next_idx].0.clone();
-    let levels = app.picker_catalog().effort_levels_for(Some(&next_slug));
-    let cur_eff = if is_planner { cur_p_eff } else { cur_e_eff };
-    let next_eff = if levels.is_empty() {
-        None
-    } else {
-        cur_eff
-            .as_deref()
-            .and_then(|e| levels.iter().find(|l| l.eq_ignore_ascii_case(e)).cloned())
-            .or_else(|| app.picker_catalog().default_effort_for(Some(&next_slug)))
-    };
-    if is_planner {
-        app.picker_orchestrator.planner_model = Some(next_slug);
-        app.picker_orchestrator.planner_effort = next_eff.clone();
-    } else {
-        app.picker_orchestrator.executor_model = Some(next_slug);
-        app.picker_orchestrator.executor_effort = next_eff.clone();
-    }
-    app.picker_effort = next_eff;
 }
 
 /// The next of `levels` after `current`, or the first.
@@ -356,47 +268,6 @@ pub(super) fn cycle_picker_effort(app: &mut AppState, forward: bool) {
     match app.overlay {
         Overlay::Picker(PickerTab::Harness) => return,
         Overlay::Picker(PickerTab::Team) => return cycle_team_effort(app, forward),
-        _ => {}
-    }
-    match selected_picker_row(app) {
-        Some(ModelPickerRow::Orchestrator { .. }) => {
-            let (p_slug, p_eff, _, _) = app
-                .picker_catalog()
-                .resolved_orchestrator_config(&app.picker_orchestrator);
-            let levels = app.picker_catalog().effort_levels_for(Some(&p_slug));
-            if levels.is_empty() {
-                app.picker_orchestrator.planner_effort = None;
-                app.picker_effort = None;
-                return;
-            }
-            let cur = p_eff.unwrap_or_default();
-            let Some(val) = next_effort(&levels, &cur, forward) else {
-                return;
-            };
-            app.picker_orchestrator.planner_model = Some(p_slug);
-            app.picker_orchestrator.planner_effort = Some(val.clone());
-            app.picker_effort = Some(val);
-            return;
-        }
-        Some(ModelPickerRow::OrchestratorExecutor { .. }) => {
-            let (_, _, e_slug, e_eff) = app
-                .picker_catalog()
-                .resolved_orchestrator_config(&app.picker_orchestrator);
-            let levels = app.picker_catalog().effort_levels_for(Some(&e_slug));
-            if levels.is_empty() {
-                app.picker_orchestrator.executor_effort = None;
-                app.picker_effort = None;
-                return;
-            }
-            let cur = e_eff.unwrap_or_default();
-            let Some(val) = next_effort(&levels, &cur, forward) else {
-                return;
-            };
-            app.picker_orchestrator.executor_model = Some(e_slug);
-            app.picker_orchestrator.executor_effort = Some(val.clone());
-            app.picker_effort = Some(val);
-            return;
-        }
         _ => {}
     }
     let slug = selected_picker_model_slug(app);
@@ -448,26 +319,11 @@ pub(super) fn resolve_picker_target(app: &AppState) -> Option<HarnessDefaultMode
             Some("off".into())
         }
     });
-    if matches!(
-        selected,
-        Some(ModelPickerRow::Orchestrator { .. } | ModelPickerRow::OrchestratorExecutor { .. })
-    ) {
-        return Some(HarnessDefaultModel {
-            model,
-            effort: None,
-            speed,
-            orchestrator: Some(normalized_orchestrator_config(
-                app,
-                &app.picker_orchestrator,
-            )),
-        });
-    }
     let effort = app.picker_effort.as_deref();
     Some(HarnessDefaultModel {
         effort: effort_of_model(&app.picker_catalog(), &model, effort),
         model,
         speed,
-        orchestrator: None,
     })
 }
 
@@ -500,16 +356,8 @@ pub(super) fn same_model_choice(
 ) -> bool {
     let speed =
         |c: &HarnessDefaultModel| normalize_speed_label(c.speed.as_deref()).to_ascii_lowercase();
-    let roles = |c: &HarnessDefaultModel| {
-        catalog.resolved_orchestrator_config(&c.orchestrator.clone().unwrap_or_default())
-    };
     let effort = |c: &HarnessDefaultModel| effort_of_model(catalog, &c.model, c.effort.as_deref());
-    let same = if is_orchestrator_slug(&a.model) && is_orchestrator_slug(&b.model) {
-        roles(a) == roles(b)
-    } else {
-        a.model.eq_ignore_ascii_case(&b.model) && effort(a) == effort(b)
-    };
-    same && speed(a) == speed(b)
+    a.model.eq_ignore_ascii_case(&b.model) && effort(a) == effort(b) && speed(a) == speed(b)
 }
 
 /// Whether the highlighted model differs from the one the session would have. A typed name counts
@@ -549,8 +397,7 @@ pub(super) fn select_model(
     client: &BridgeClient,
     tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
-    if let Some(ref cfg) = chosen.orchestrator {
-        app.orchestrator = cfg.clone();
+    if app.driver == "antigravity" && is_orchestrator_slug(&chosen.model) {
         app.effort = None;
     }
     send_model_select_full(
@@ -558,7 +405,6 @@ pub(super) fn select_model(
         Some(chosen.model),
         chosen.effort,
         chosen.speed,
-        chosen.orchestrator,
         true,
         toast,
         client,
@@ -575,21 +421,7 @@ pub(super) fn format_harness_default_toast(app: &AppState, cfg: &HarnessDefaultM
     } else {
         app.driver.as_str()
     };
-    let mut model_desc = if app.picker_driver() == "antigravity" && is_orchestrator_slug(&cfg.model)
-    {
-        if let Some(ref orch) = cfg.orchestrator {
-            let (p, _, e, _) = app.picker_catalog().resolved_orchestrator_config(orch);
-            format!(
-                "Orchestrator ({}/{})",
-                app.picker_catalog().short_role_model_name(&p),
-                app.picker_catalog().short_role_model_name(&e)
-            )
-        } else {
-            "Orchestrator".to_string()
-        }
-    } else {
-        app.picker_catalog().model_display_name(&cfg.model)
-    };
+    let mut model_desc = app.picker_catalog().model_display_name(&cfg.model);
     if let Some(ref eff) = cfg.effort {
         model_desc.push_str(&format!(" · {eff}"));
     }

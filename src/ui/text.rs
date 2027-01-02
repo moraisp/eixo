@@ -69,11 +69,29 @@ pub fn command_row(command: &str) -> String {
 }
 
 /// The label of a tool, with a tool of our own under its plain name. Harnesses put the name of the
-/// server in front, each in its way: `mcp__t3-code__show_media`, `t3-code.show_media`.
+/// server in front, each in its way: `mcp__t3-code__show_media`, `mcp__t3_code__show_media`,
+/// `t3-code.show_media`, `t3-code-direct.show_media`, `@t3-code/show_media`, `t3-code-<hex>_show_media`.
 pub fn plain_tool_label(label: &str) -> &str {
-    let name = label.strip_prefix("mcp").map(|l| l.trim_start_matches('_'));
-    let name = name.unwrap_or(label).strip_prefix("t3-code");
-    let name = name.map(|n| n.trim_start_matches(['_', '.', ':', '/']));
+    let trimmed = label
+        .strip_prefix('@')
+        .unwrap_or(label)
+        .strip_prefix("mcp")
+        .map(|l| l.trim_start_matches('_'))
+        .unwrap_or_else(|| label.strip_prefix('@').unwrap_or(label));
+    let after_server = trimmed
+        .strip_prefix("t3-code-direct")
+        .or_else(|| trimmed.strip_prefix("t3_code_direct"))
+        .or_else(|| {
+            trimmed.strip_prefix("t3-code-").and_then(|rest| {
+                // OpenCode 2 prefixes tools with `t3-code-<16hex>_`.
+                let hex_len = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+                (hex_len >= 8 && rest.as_bytes().get(hex_len) == Some(&b'_'))
+                    .then(|| &rest[hex_len..])
+            })
+        })
+        .or_else(|| trimmed.strip_prefix("t3-code"))
+        .or_else(|| trimmed.strip_prefix("t3_code"));
+    let name = after_server.map(|n| n.trim_start_matches(['_', '.', ':', '/']));
     name.filter(|n| !n.is_empty()).unwrap_or(label)
 }
 
@@ -528,7 +546,11 @@ mod tests {
         for (label, plain) in [
             ("mcp__t3-code__show_media tide.png", "show_media tide.png"),
             ("mcp_t3-code_show_media", "show_media"),
+            ("mcp__t3_code__show_media", "show_media"),
             ("t3-code.show_media", "show_media"),
+            ("t3-code-direct.show_media", "show_media"),
+            ("t3-code-0123456789abcdef_show_media", "show_media"),
+            ("@t3-code/show_media", "show_media"),
             ("mcp__github__show_media", "mcp__github__show_media"),
             ("t3-code", "t3-code"),
         ] {

@@ -21,8 +21,10 @@ pub enum SettingId {
     MediaMinVisibleRows,
     MediaResyncDelayMs,
     MouseScrollLines,
+    AutoCopyOnSelection,
     ToastDurationSecs,
     AutoDedupSkills,
+    LeanAgentMedia,
     BackgroundTaskHook,
     BackgroundTaskHookAuto,
     BgTerminalMaxLines,
@@ -253,6 +255,13 @@ pub const SETTINGS_ITEMS: &[SettingSpec] = &[
         description: "Number of lines scrolled per mouse wheel tick in the timeline and document viewer (1–12).",
     },
     SettingSpec {
+        id: SettingId::AutoCopyOnSelection,
+        key: "auto_copy_on_selection",
+        label: "Auto-copy on selection",
+        kind: SettingKind::Bool,
+        description: "Automatically copy selected text to the clipboard when finishing a mouse selection in the timeline or composer.",
+    },
+    SettingSpec {
         id: SettingId::ToastDurationSecs,
         key: "toast_duration_secs",
         label: "Toast duration",
@@ -265,6 +274,13 @@ pub const SETTINGS_ITEMS: &[SettingSpec] = &[
         label: "Auto-dedup duplicate skills",
         kind: SettingKind::Bool,
         description: "Automatically merge duplicate real-directory skill copies into .agents/skills while keeping symlinks intact.",
+    },
+    SettingSpec {
+        id: SettingId::LeanAgentMedia,
+        key: "lean_agent_media",
+        label: "Small media for Antigravity",
+        kind: SettingKind::Bool,
+        description: "Give Antigravity small copies of large images, audio and video, at the detail its models can use. It sends them again with every request, so large files make each answer slower. Needs magick and ffmpeg. Originals stay as they are.",
     },
     SettingSpec {
         id: SettingId::BackgroundTaskHook,
@@ -573,12 +589,20 @@ pub fn setting_value_display(app: &AppState, id: SettingId) -> (String, bool) {
             let n = clamp_mouse_scroll_lines(app.settings.mouse_scroll_lines);
             (format!("{n} lines"), true)
         }
+        SettingId::AutoCopyOnSelection => {
+            let v = app.settings.auto_copy_on_selection;
+            ((if v { "true" } else { "false" }).into(), v)
+        }
         SettingId::ToastDurationSecs => {
             let secs = clamp_toast_duration_secs(app.settings.toast_duration_secs);
             (format!("{secs}s"), true)
         }
         SettingId::AutoDedupSkills => {
             let v = app.settings.auto_dedup_skills;
+            ((if v { "true" } else { "false" }).into(), v)
+        }
+        SettingId::LeanAgentMedia => {
+            let v = app.settings.lean_agent_media;
             ((if v { "true" } else { "false" }).into(), v)
         }
         SettingId::BackgroundTaskHook => {
@@ -698,20 +722,7 @@ pub fn setting_value_display(app: &AppState, id: SettingId) -> (String, bool) {
                 .settings
                 .default_model_for(&app.driver, app.acp_agent_id.as_deref())
             {
-                let mut label = if app.driver == "antigravity" && is_orchestrator_slug(&def.model) {
-                    if let Some(ref orch) = def.orchestrator {
-                        let (p, _, e, _) = app.resolved_orchestrator_config(orch);
-                        format!(
-                            "Orchestrator ({}/{})",
-                            app.short_role_model_name(&p),
-                            app.short_role_model_name(&e)
-                        )
-                    } else {
-                        "Orchestrator".to_string()
-                    }
-                } else {
-                    app.model_display_name(&def.model)
-                };
+                let mut label = app.model_display_name(&def.model);
                 if let Some(ref eff) = def.effort {
                     label.push_str(&format!(" · {eff}"));
                 }

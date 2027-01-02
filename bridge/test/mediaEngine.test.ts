@@ -15,6 +15,7 @@ import {
   isSafeMagickPath,
   prepareNativeMedia,
   pruneNativeMediaTempDir,
+  renderMermaidStyled,
   renderMermaidUnicode,
 } from "../src/mediaEngine.ts";
 
@@ -54,6 +55,17 @@ test("prepareNativeMedia renders Mermaid Unicode box art and persists native slo
     assert.ok(art.join("\n").includes("Start"));
     assert.ok(art.join("\n").includes("End"));
 
+    const styled = await renderMermaidStyled(
+      "flowchart LR\n  A[Start]:::hot --> B[End]\n  classDef hot fill:#1e3a5f,stroke:#58a6ff,font-weight:bold",
+    );
+    assert.ok(styled && styled.styled.length >= 3);
+    assert.equal(styled.kind, "flowchart");
+    assert.ok(
+      styled.styled.some((row) =>
+        row.some((s) => s.fill === "#1e3a5f" && s.stroke === "#58a6ff" && s.bold === true),
+      ),
+    );
+
     const res = await prepareNativeMedia(
       {
         kind: "mermaid",
@@ -64,6 +76,8 @@ test("prepareNativeMedia renders Mermaid Unicode box art and persists native slo
     );
     assert.equal(res.slot.kind, "mermaid");
     assert.ok(res.slot.text_lines && res.slot.text_lines.length >= 3);
+    assert.ok(res.slot.styled_lines && res.slot.styled_lines.length >= 3);
+    assert.equal(res.slot.diagram_kind, "flowchart");
     assert.ok(res.markdown.includes(`⟦media:${res.slot.slot_id}⟧`));
     assert.equal(res.markdown.split("\n").filter((l) => l.startsWith("⟦media:")).length, 1);
     const slotFile = NodePath.join(tmpRoot, "slots", `${res.slot.slot_id}.json`);

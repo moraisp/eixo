@@ -17,7 +17,6 @@ import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCod
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ServerSecretStore from "../../vendor/t3code/apps/server/src/auth/ServerSecretStore.ts";
@@ -35,7 +34,6 @@ import * as ProviderHostLive from "../../vendor/t3code/apps/server/src/provider/
 import * as ProviderInstallationGate from "../../vendor/t3code/apps/server/src/provider/ProviderInstallationGate.ts";
 import * as ResetCreditCoordinator from "../../vendor/t3code/apps/server/src/provider/resetCreditCoordinator.ts";
 import * as ServerSettings from "../../vendor/t3code/apps/server/src/serverSettings.ts";
-import { mergeAntigravityOrchestratorSettingsJson } from "./modelResolver.ts";
 import { makeClaudeQueryRunnerLayer, type ClaudeQueryRunnerHooks } from "./claudePermissions.ts";
 import {
   makeCodexClientFactoryLayer,
@@ -147,12 +145,9 @@ const envIdentityLayer = Layer.effect(
   }),
 );
 
-const ANTIGRAVITY_SETTINGS_SUFFIX = `${NodePath.sep}antigravity-acp${NodePath.sep}settings.json`;
-
 export function buildHostLayer(
   paths: TuiPaths,
   daemonEntryPath: string,
-  getOrchestratorSettings: () => { readonly planner?: string | null; readonly executor?: string | null } | null,
   hooks: {
     readonly claude: ClaudeQueryRunnerHooks;
     readonly codex: CodexClientFactoryHooks;
@@ -160,23 +155,8 @@ export function buildHostLayer(
     readonly idleCompaction: ServerIdleCompactionMode;
   },
 ) {
-  const wrappedFsLayer = Layer.effect(
-    FileSystem.FileSystem,
-    Effect.gen(function* () {
-      const base = yield* FileSystem.FileSystem;
-      return FileSystem.FileSystem.of({
-        ...base,
-        writeFileString: (filePath, data, options) => {
-          const nextData = filePath.endsWith(ANTIGRAVITY_SETTINGS_SUFFIX)
-            ? mergeAntigravityOrchestratorSettingsJson(data, getOrchestratorSettings())
-            : data;
-          return base.writeFileString(filePath, nextData, options);
-        },
-      });
-    }),
-  ).pipe(Layer.provide(NodeServices.layer));
   const baseServices = Layer.mergeAll(
-    Layer.merge(NodeServices.layer, wrappedFsLayer),
+    NodeServices.layer,
     NodeCryptoLayer.layer,
     // What upstream uses, too. The one for undici brings its own copy of it: 110 modules.
     FetchHttpClient.layer,

@@ -90,16 +90,19 @@ export function installAntigravityHook(profileDirectory: string, socketPath: str
 export interface HookAnswer {
   readonly verdict: "allow" | "ask" | "deny";
   readonly message?: string;
+  /** Arguments to change before the tool runs. Only agy gets them. */
+  readonly overwrite?: Readonly<Record<string, unknown>>;
 }
 
 /** The answer in the words of the harness. Saying nothing to agy leaves its own checks in force. */
-export function hookOutput(harness: string, { verdict, message = "The user declined this." }: HookAnswer): object {
+export function hookOutput(harness: string, { verdict, message = "The user declined this.", overwrite }: HookAnswer): object {
   if (harness === "cursor") {
     return verdict === "allow"
       ? { permission: "allow" }
       : { permission: "deny", user_message: message, agent_message: message };
   }
-  return verdict === "allow" ? {} : { decision: verdict === "ask" ? "force_ask" : "deny", reason: message };
+  if (verdict === "allow") return overwrite ? { overwrite } : {};
+  return { decision: verdict === "ask" ? "force_ask" : "deny", reason: message };
 }
 
 async function runHook(harness: string, socketPath: string): Promise<void> {

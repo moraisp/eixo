@@ -288,7 +288,7 @@ fn status_and_context_overlays_render_with_clickable_hits() {
 }
 
 #[test]
-fn model_picker_is_compact_and_renders_orchestrator_with_indented_executor() {
+fn model_picker_is_compact_and_renders_orchestrator_presets() {
     use crate::bridge::protocol::{ModelInfo, ModelOptionChoice, OptionDescriptor};
 
     let mut app = AppState::new("/tmp".into(), "antigravity".into(), "antigravity".into());
@@ -383,27 +383,21 @@ fn model_picker_is_compact_and_renders_orchestrator_with_indented_executor() {
     app.overlay = Overlay::Picker(PickerTab::Model);
 
     let rows = model_picker_rows(&app);
-    // Two raw Orchestrator rows collapse into ONE Orchestrator + ONE indented Executor row.
+    // Both Orchestrator presets are shown directly as selectable rows.
     assert_eq!(rows.len(), 8);
-    assert!(matches!(rows[4], ModelPickerRow::Orchestrator { .. }));
-    assert!(matches!(
-        rows[5],
-        ModelPickerRow::OrchestratorExecutor { .. }
-    ));
+    assert_eq!(rows[4].slug, "gemini-pro-orchestrator-neon");
+    assert_eq!(rows[5].slug, "gemini-pro-orchestrator");
 
-    // Searching "executor" never orphans Executor without Orchestrator above it.
-    app.overlay_query = "executor".into();
-    let exec_rows = model_picker_rows(&app);
-    assert_eq!(exec_rows.len(), 2);
-    assert!(matches!(exec_rows[0], ModelPickerRow::Orchestrator { .. }));
-    assert!(matches!(
-        exec_rows[1],
-        ModelPickerRow::OrchestratorExecutor { .. }
-    ));
+    // Searching "carbon" matches both Gemini Carbon and Orchestrator (Carbon).
+    app.overlay_query = "carbon".into();
+    let carbon_rows = model_picker_rows(&app);
+    assert_eq!(carbon_rows.len(), 2);
+    assert_eq!(carbon_rows[0].slug, "gemini-4-carbon");
+    assert_eq!(carbon_rows[1].slug, "gemini-pro-orchestrator");
     app.overlay_query.clear();
 
-    // Modal is compact on a large 160x50 screen (not 72%x70% = 115x35).
-    app.overlay_selected = 5; // Focus on indented Executor sub-row
+    // Modal is compact on a large 160x50 screen and shows honest preset hints.
+    app.overlay_selected = 4; // Focus on Orchestrator (Neon)
     let mut term = Terminal::new(TestBackend::new(160, 50)).unwrap();
     let mut ol = OverlayLayout::default();
     term.draw(|f| {
@@ -419,31 +413,55 @@ fn model_picker_is_compact_and_renders_orchestrator_with_indented_executor() {
         ol.modal.height, 16,
         "expected snug height (8 rows + 8 chrome w/ tabs and dividers)"
     );
-    assert!(ol
-        .hits
-        .iter()
-        .any(|h| h.hit == UiHit::OverlayCycleRoleModel));
-    assert!(ol.hits.iter().any(|h| h.hit == UiHit::OverlayCycleEffort));
+    assert!(!ol.hits.iter().any(|h| h.hit == UiHit::OverlayCycleEffort));
 
-    // Check rendered rows inside modal: Executor starts 4 terminal columns indented under Orchestrator.
     let buf = term.backend().buffer();
-    let mut orch_col = None;
-    let mut exec_col = None;
-    for y in ol.modal.y..ol.modal.y + ol.modal.height {
-        let line: String = (ol.modal.x..ol.modal.x + ol.modal.width)
-            .map(|x| buf[(x, y)].symbol())
-            .collect();
-        if let Some(c) = line.find("Orchestrator") {
-            orch_col = Some(line[..c].chars().count());
-        }
-        if let Some(c) = line.find("Executor") {
-            exec_col = Some(line[..c].chars().count());
-        }
-    }
-    assert_eq!(
-        exec_col.zip(orch_col).map(|(e, o)| e.saturating_sub(o)),
-        Some(4),
-        "Executor should be tab-indented 4 columns under Orchestrator (orch={orch_col:?}, exec={exec_col:?})"
+    let modal_text: String = (ol.modal.y..ol.modal.y + ol.modal.height)
+        .map(|y| {
+            (ol.modal.x..ol.modal.x + ol.modal.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        modal_text.contains("Orchestrator (Neon)") && modal_text.contains("Neon → Helium"),
+        "expected Neon preset hint in modal:\n{modal_text}"
+    );
+    assert!(
+        modal_text.contains("Orchestrator (Carbon)") && modal_text.contains("Carbon → Helium"),
+        "expected Carbon preset hint in modal:\n{modal_text}"
+    );
+    assert!(
+        modal_text.contains("Preset · Tab for Team"),
+        "expected preset footer hint in modal:\n{modal_text}"
+    );
+
+    // Narrow 40x24 terminal also renders cleanly without overflowing.
+    let mut narrow = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    let mut narrow_ol = OverlayLayout::default();
+    narrow
+        .draw(|f| {
+            narrow_ol = render_overlay(f, f.area(), &app);
+        })
+        .unwrap();
+    assert!(narrow_ol.modal.width <= 40 && narrow_ol.modal.height <= 24);
+    let nbuf = narrow.backend().buffer();
+    let narrow_text: String = (narrow_ol.modal.y..narrow_ol.modal.y + narrow_ol.modal.height)
+        .map(|y| {
+            (narrow_ol.modal.x..narrow_ol.modal.x + narrow_ol.modal.width)
+                .map(|x| nbuf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        narrow_text.contains("Orchestrator (Neon)"),
+        "expected Neon preset in narrow modal:\n{narrow_text}"
+    );
+    assert!(
+        narrow_text.contains("Preset · Tab Team"),
+        "expected compact preset footer hint in narrow modal:\n{narrow_text}"
     );
 }
 
@@ -501,7 +519,6 @@ fn model_picker_renders_default_button_and_saved_star_wide_and_narrow() {
             model: "gpt-6-luna".into(),
             effort: Some("high".into()),
             speed: None,
-            orchestrator: None,
         },
     );
     app.picker_effort = Some("medium".into());

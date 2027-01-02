@@ -33,6 +33,21 @@ export interface ShowMediaInput {
   readonly network?: boolean | undefined;
 }
 
+export interface MermaidStyledSpan {
+  readonly text: string;
+  readonly role: "border" | "text" | "edge" | "edgeLabel" | "title" | "none";
+  readonly stroke?: string | undefined;
+  readonly color?: string | undefined;
+  readonly fill?: string | undefined;
+  readonly bold?: boolean | undefined;
+}
+
+export interface MermaidStyledArt {
+  readonly plain: ReadonlyArray<string>;
+  readonly styled: ReadonlyArray<ReadonlyArray<MermaidStyledSpan>>;
+  readonly kind?: string | undefined;
+}
+
 export interface NativeMediaSlotMeta {
   readonly slot_id: number;
   readonly kind: "image" | "compare" | "video" | "audio" | "pdf" | "mermaid";
@@ -47,6 +62,8 @@ export interface NativeMediaSlotMeta {
   readonly page_idx?: number | undefined;
   readonly page_count?: number | undefined;
   readonly text_lines?: ReadonlyArray<string> | undefined;
+  readonly styled_lines?: ReadonlyArray<ReadonlyArray<MermaidStyledSpan>> | undefined;
+  readonly diagram_kind?: string | undefined;
   readonly title?: string | undefined;
   readonly source?: string | undefined;
   readonly before?: string | undefined;
@@ -324,7 +341,7 @@ function scratchSiblingPath(finalPath: string): string {
  * Fills a single cache file via a sibling scratch path + atomic rename, so killed or timed-out
  * renders never poison the cache with a truncated/0-byte file.
  */
-async function renderCachedFile(
+export async function renderCachedFile(
   finalPath: string,
   render: (tmpPath: string) => Promise<void>,
   isValid: (path: string) => boolean = (p) => NodeFS.existsSync(p) && NodeFS.statSync(p).size > 0,
@@ -512,7 +529,7 @@ function readPngDimensions(filePath: string): { width: number; height: number } 
   return null;
 }
 
-async function probeMediaDimensions(filePath: string): Promise<{ width: number; height: number; duration: number; fps: number }> {
+export async function probeMediaDimensions(filePath: string): Promise<{ width: number; height: number; duration: number; fps: number }> {
   const pngDims = readPngDimensions(filePath);
   if (pngDims) {
     return { width: pngDims.width, height: pngDims.height, duration: 0, fps: 0 };
@@ -1005,14 +1022,43 @@ async function preparePdf(rootDir: string, input: ShowMediaInput): Promise<ShowM
   };
 }
 
-export async function renderMermaidUnicode(source: string): Promise<ReadonlyArray<string> | null> {
+export async function renderMermaidStyled(source: string): Promise<MermaidStyledArt | null> {
   try {
-    const { render } = await import("lovely-mermaid");
-    const art = render(source);
-    return art?.plain.length ? art.plain : null;
+    const normalized = source.replace(/"([^"\n]*)"/g, (m) => m.replace(/(^|[^\\])((?:\\\\)*)\\n/g, "$1$2<br/>"));
+    const { diagramKind, render, resolveClassStyle } = await import("lovely-mermaid");
+    const art = render(normalized);
+    if (!art?.plain.length) return null;
+    const styled: MermaidStyledSpan[][] = art.styled.map((row) =>
+      row.map((span) => {
+        const cls = resolveClassStyle(span.classes, art.classDefs);
+        const out: {
+          text: string;
+          role: MermaidStyledSpan["role"];
+          stroke?: string;
+          color?: string;
+          fill?: string;
+          bold?: boolean;
+        } = {
+          text: span.text,
+          role: span.role,
+        };
+        if (cls?.stroke) out.stroke = cls.stroke;
+        if (cls?.color) out.color = cls.color;
+        if (cls?.fill) out.fill = cls.fill;
+        if (cls?.bold) out.bold = true;
+        return out;
+      }),
+    );
+    const kind = diagramKind(source) ?? undefined;
+    return { plain: art.plain, styled, kind };
   } catch {
     return null;
   }
+}
+
+export async function renderMermaidUnicode(source: string): Promise<ReadonlyArray<string> | null> {
+  const art = await renderMermaidStyled(source);
+  return art?.plain.length ? art.plain : null;
 }
 
 async function prepareMermaid(rootDir: string, input: ShowMediaInput): Promise<ShowMediaResult> {
@@ -1027,8 +1073,8 @@ async function prepareMermaid(rootDir: string, input: ShowMediaInput): Promise<S
     throw new Error("show_media(mermaid) requires 'content' (Mermaid source) or 'path' (.mmd file).");
   }
 
-  const artLines = await renderMermaidUnicode(source);
-  const textLines = artLines ?? source.trimEnd().split(/\r?\n/u);
+  const art = await renderMermaidStyled(source);
+  const textLines = art?.plain ?? source.trimEnd().split(/\r?\n/u);
   const cols = Math.max(24, Math.min(120, textLines.reduce((m, l) => Math.max(m, l.length), 0) + 4));
   const rows = Math.max(2, Math.min(30, textLines.length));
   const slotId = allocateSlotId(rootDir);
@@ -1039,6 +1085,8 @@ async function prepareMermaid(rootDir: string, input: ShowMediaInput): Promise<S
     cols,
     rows,
     text_lines: textLines,
+    styled_lines: art?.styled,
+    diagram_kind: art?.kind,
     title,
     source: srcPath,
   };
@@ -1048,7 +1096,7 @@ async function prepareMermaid(rootDir: string, input: ShowMediaInput): Promise<S
   return {
     slot,
     markdown: md,
-    summary: artLines
+    summary: art
       ? `Prepared native Mermaid diagram slot #${slotId} '${title}' (${textLines.length} lines of Unicode box art).`
       : `Prepared Mermaid slot #${slotId} '${title}' (diagram type not supported for Unicode art; showing source).`,
   };

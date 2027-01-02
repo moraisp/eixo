@@ -453,9 +453,6 @@ pub(super) fn apply_session_info(
     app.model_name = info.model_name;
     app.effort = info.effort;
     app.speed = info.speed;
-    if let Some(orch) = info.orchestrator {
-        app.orchestrator = orch;
-    }
     app.interaction_mode = info.interaction_mode;
     app.runtime_mode = info.runtime_mode;
     app.runtime_modes = info.runtime_modes;
@@ -529,6 +526,7 @@ pub(super) fn apply_session_info(
         app.is_running = false;
         app.active_turn_status_msg = None;
         app.turn_started_at = None;
+        app.quick_return_turn = None;
         app.last_turn_duration = None;
         app.pending_quick_return = None;
         app.pending_recovery = None;
@@ -644,7 +642,6 @@ pub(super) fn params_without_handoff(app: &AppState) -> SessionCreateParams {
         model: (!app.model.is_empty() && app.model != "default").then(|| app.model.clone()),
         effort: app.effort.clone(),
         speed: app.speed.clone(),
-        orchestrator: app.is_orchestrator().then(|| app.orchestrator.clone()),
         interaction_mode: Some(mode.interaction().into()),
         runtime_mode: Some(mode.runtime().unwrap_or(&app.runtime_mode).into()),
         native_thread_id: app.native_thread_id.clone(),
@@ -902,8 +899,7 @@ pub(super) fn should_save_last_config(app: &AppState) -> bool {
 pub(super) fn last_config_from_app(app: &AppState) -> Option<LastConfig> {
     let slug = app.effective_model_slug();
     let model = (!slug.is_empty()).then_some(slug);
-    let orchestrator = app.is_orchestrator().then(|| app.orchestrator.clone());
-    let effort = if orchestrator.is_some() {
+    let effort = if app.is_orchestrator() {
         None
     } else {
         app.effort.clone()
@@ -914,7 +910,6 @@ pub(super) fn last_config_from_app(app: &AppState) -> Option<LastConfig> {
         model,
         effort,
         speed: app.speed.clone(),
-        orchestrator,
         team_on: app.team.on,
     }
     .normalized()
@@ -973,12 +968,7 @@ pub(crate) fn resolve_startup_model_selection(
     resumed_entry: Option<&SessionIndexEntry>,
     settings: &Settings,
     driver: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<OrchestratorConfig>,
-) {
+) -> (Option<String>, Option<String>, Option<String>) {
     resolve_startup_model_selection_with_last(opts, resumed_entry, settings, driver, None)
 }
 
@@ -988,12 +978,7 @@ pub(crate) fn resolve_startup_model_selection_with_last(
     settings: &Settings,
     driver: &str,
     last_config: Option<&LastConfig>,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<OrchestratorConfig>,
-) {
+) -> (Option<String>, Option<String>, Option<String>) {
     if let Some(ref cli_model) = opts.model {
         return (
             Some(cli_model.clone()),
@@ -1003,7 +988,6 @@ pub(crate) fn resolve_startup_model_selection_with_last(
             opts.speed
                 .clone()
                 .or_else(|| resumed_entry.and_then(|e| e.speed.clone())),
-            None,
         );
     }
     if let Some(entry) = resumed_entry {
@@ -1011,7 +995,6 @@ pub(crate) fn resolve_startup_model_selection_with_last(
             Some(entry.model.clone()),
             opts.effort.clone().or_else(|| entry.effort.clone()),
             opts.speed.clone().or_else(|| entry.speed.clone()),
-            None,
         );
     }
     if let Some(last) = last_config {
@@ -1021,7 +1004,6 @@ pub(crate) fn resolve_startup_model_selection_with_last(
                     Some(model.clone()),
                     opts.effort.clone().or_else(|| last.effort.clone()),
                     opts.speed.clone().or_else(|| last.speed.clone()),
-                    last.orchestrator.clone(),
                 );
             }
         }
@@ -1038,10 +1020,9 @@ pub(crate) fn resolve_startup_model_selection_with_last(
             Some(saved.model.clone()),
             opts.effort.clone().or_else(|| saved.effort.clone()),
             opts.speed.clone().or_else(|| saved.speed.clone()),
-            saved.orchestrator.clone(),
         );
     }
-    (None, opts.effort.clone(), opts.speed.clone(), None)
+    (None, opts.effort.clone(), opts.speed.clone())
 }
 
 pub(super) fn saved_default_for_harness_switch(
@@ -1071,7 +1052,6 @@ pub(super) fn catalog_default_for_harness_switch(
         model: model.slug.clone(),
         effort: catalog.default_effort_for(Some(&model.slug)),
         speed: None,
-        orchestrator: None,
     })
 }
 
@@ -1109,9 +1089,6 @@ fn open_on_other_harness(
     app.model = chosen.model;
     app.effort = chosen.effort;
     app.speed = chosen.speed;
-    if let Some(orchestrator) = chosen.orchestrator {
-        app.orchestrator = orchestrator;
-    }
     app.native_thread_id = None;
     if !carry_context {
         leave_team(app);
@@ -1181,11 +1158,6 @@ pub(super) fn trigger_switch_harness(
             }
             if let Some(spd) = def.speed {
                 params["speed"] = Value::String(spd);
-            }
-            if let Some(orch) = def.orchestrator {
-                if let Ok(v) = serde_json::to_value(orch) {
-                    params["orchestrator"] = v;
-                }
             }
         }
         if let Some(s) = full_transcript_handoff(&c, &sid, turns, output_chars).await {

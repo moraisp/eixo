@@ -499,7 +499,7 @@ pub(crate) async fn run_headless_print_with_resumed(
 
     let (settings, _) = state::settings::Settings::load();
     let compaction_cfg = settings.compaction_for(&driver);
-    let (init_model, init_effort, init_speed, init_orchestrator) =
+    let (init_model, init_effort, init_speed) =
         tui::resolve_startup_model_selection(opts, resumed_entry.as_ref(), &settings, &driver);
     let handoff_context = resumed_entry
         .as_ref()
@@ -513,7 +513,6 @@ pub(crate) async fn run_headless_print_with_resumed(
         model: init_model,
         effort: init_effort,
         speed: init_speed,
-        orchestrator: init_orchestrator,
         interaction_mode: Some(interaction_mode),
         runtime_mode: Some(runtime_mode),
         native_thread_id: resumed.and_then(|e| e.native_thread_id.clone()),

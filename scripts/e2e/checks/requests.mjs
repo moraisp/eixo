@@ -1,4 +1,5 @@
 /** What a harness asks and gets from its user: questions, secrets, pictures, and permission. */
+import { execFileSync } from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -34,8 +35,95 @@ function solidPng(size, rgb) {
   ]);
 }
 
+/** A photo with small writing, a sound that hisses in one part, and a video that is green in one part. */
+function writeLargeMedia(dir, word) {
+  const run = (program, ...args) => execFileSync(program, args, { stdio: ["ignore", "pipe", "inherit"] }).toString();
+  const ffmpeg = (...args) => run("ffmpeg", "-nostdin", "-v", "error", "-y", ...args);
+  const [photo, sound, video] = ["photo.png", "sound.wav", "video.mp4"].map((name) => NodePath.join(dir, name));
+  let font = "";
+  try {
+    font = run("fc-match", "-f", "%{file}", "sans").trim();
+  } catch {}
+  run(
+    "magick", "-size", "2000x1500", "-seed", "3", "plasma:gray60-gray90", "-attenuate", "0.1", "+noise", "Gaussian",
+    ...(font ? ["-font", font] : []), "-pointsize", "26", "-fill", "black", "-annotate", "+1310+1120", word, photo,
+  );
+  ffmpeg("-f", "lavfi", "-i", "aevalsrc='if(between(t,19,28),0.4*(random(0)*2-1),0.5*sin(2*PI*440*t))':s=48000:d=60", sound);
+  const color = (name, seconds) => ["-f", "lavfi", "-i", `color=${name}:s=1920x1080:r=30:d=${seconds},noise=alls=12:allf=t`];
+  ffmpeg(...color("red", 5), ...color("green", 4), ...color("blue", 5), "-filter_complex", "concat=n=3", "-c:v", "libx264", "-preset", "veryfast", video);
+  return { photo, sound, video };
+}
+
 export function requestChecks(s) {
   const { client, harness } = s;
+
+  s.lane(["lean_media"], (dir) =>
+    s.check("lean_media", async () => {
+      if (harness !== "antigravity") skip("only Antigravity sends media again with every request");
+      const word = `KITE-${NodeCrypto.randomInt(1000, 9999)}`;
+      const files = writeLargeMedia(dir, word);
+      return s.withSession(dir, { runtimeMode: "approval-required" }, async (sessionId) => {
+        const { reply, asked, events } = await s.ask(
+          sessionId,
+          `Use only your file reading tool, once for each file. Read ${files.photo}; ${files.sound} from 20000 to 27000 ms; and ` +
+            `${files.video} from 6000 to 8000 ms. Then reply with these three lines and nothing else: the word with a number written ` +
+            "small in the photo; tone or hiss, whichever that part of the sound is; the color that fills that part of the video.",
+          { cost: 4, decide: () => ({ decision: "decline" }) },
+        );
+        const copies = NodeFS.globSync(NodePath.join(s.root, "runtime/userdata/providers/antigravity/*/antigravity-acp/brain/*/.eixo-media/*/*"));
+        const byName = new Map(copies.map((p) => [NodePath.basename(p), NodeFS.statSync(p).size]));
+        const names = copies.map((path) => `${NodePath.basename(path)} (${Math.round(NodeFS.statSync(path).size / 1000)} KB)`).join(", ");
+        if (process.env.EIXO_E2E_SHOW) console.log({ reply, names, asked, events: events.length });
+        expectReply(reply, new RegExp(`${word}[\\s\\S]*hiss[\\s\\S]*green`, "i"), "The model misread a copy");
+        for (const [name, original] of [
+          ["photo.webp", files.photo],
+          ["sound from 20s to 27s of 60s.ogg", files.sound],
+          ["video from 6s to 8s of 14s.mp4", files.video],
+        ]) {
+          const copySize = byName.get(name);
+          if (copySize === undefined) throw new Error(`There is no copy of ${name}: ${names || "none"}`);
+          const origSize = NodeFS.statSync(original).size;
+          if (!(copySize < origSize)) {
+            throw new Error(`Copy ${name} (${copySize} B) is not smaller than original (${origSize} B)`);
+          }
+        }
+        if (asked.length > 0) throw new Error(`agy asked before it read a copy: ${kindsOf(asked)}`);
+        return names;
+      });
+    }));
+
+  s.lane(["subagent_pro_model"], (dir) =>
+    s.check("subagent_pro_model", async () => {
+      if (harness !== "antigravity") skip("only Antigravity has the \"pro\" subagent tier alias");
+      return s.withSession(dir, { runtimeMode: "full-access" }, async (sessionId) => {
+        const token = `PRO_OK_${NodeCrypto.randomInt(1000, 9999)}`;
+        const { reply } = await s.ask(
+          sessionId,
+          `Call invoke_subagent once with TypeName="research", Role="Pro Model Check", Model="pro", ` +
+            `Prompt="Reply with only ${token} and call no tools." Wait for its message, then reply with only ${token}.`,
+          { cost: 3, followUp: (events) => new RegExp(token).test(textOf(events)) },
+        );
+        expectReply(reply, new RegExp(token), "The subagent result did not come back");
+        const transcripts = NodeFS.globSync(
+          NodePath.join(s.root, "runtime/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl"),
+        );
+        const childModels = [];
+        for (const path of transcripts) {
+          const lines = NodeFS.readFileSync(path, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line));
+          if (lines[0]?.type !== "SYSTEM_MESSAGE" || !(lines[0]?.content ?? "").includes(token)) continue;
+          for (const entry of lines) if (entry.model) childModels.push(entry.model);
+        }
+        const unique = [...new Set(childModels)];
+        if (unique.length === 0) throw new Error(`No subagent transcript models found (reply: ${reply.slice(0, 200)})`);
+        if (unique.some((m) => /helium/i.test(m)) || !unique.some((m) => /^gemini-4-(?:neon|carbon)-/i.test(m))) {
+          throw new Error(`invoke_subagent(Model="pro") ran on ${unique.join(", ")} instead of explicit Neon/Carbon`);
+        }
+        return unique.join(", ");
+      });
+    }));
 
   s.lane(["mcp_show_media", "question_other", "secret_prompt", "mcp_tool_call", "image_attachment"], async (dir) => {
     const picture = NodePath.join(dir, "swatch.png");

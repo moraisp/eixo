@@ -471,14 +471,10 @@ fn set_team_model_and_effort(
     match role {
         TeamRole::Orchestrator => {
             let current = app.picker_model();
-            let roles = is_orchestrator_slug(&slug).then(|| {
-                normalized_orchestrator_config(app, &current.orchestrator.unwrap_or_default())
-            });
             app.picker.model = Some(HarnessDefaultModel {
                 model: slug,
                 effort,
                 speed: current.speed,
-                orchestrator: roles,
             });
         }
         // A model belongs to a harness, so this one no longer follows the orchestrator.

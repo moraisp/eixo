@@ -11,6 +11,16 @@ const RESERVED_TOKENS = 40_000;
 /** Prose has about four bytes in a token, code and paths fewer. */
 const BYTES_PER_TOKEN = 3;
 
+/**
+ * Harnesses that cut a long prompt without a word, whatever the model could take, and the bytes they
+ * keep. The user's own words are at the end of the prompt, so they would be the first to go.
+ */
+const MAX_PROMPT_BYTES: Readonly<Record<string, number>> = { antigravity: 192_000 };
+/** Room for what the harness puts around a prompt, and for our short notes. */
+const RESERVED_PROMPT_BYTES = 16_000;
+/** With less than this, summarizing a long conversation would take too many parts. */
+const MIN_HANDOFF_BYTES = 32_000;
+
 const TURN_START = "\n## Turn ";
 const OUTPUT_BLOCK = /^<output>\n[\s\S]*?\n<\/output>\n?/gmu;
 
@@ -19,6 +29,12 @@ const byteLength = (text: string) => Buffer.byteLength(text);
 /** How many bytes of conversation fit in a context that is compacted at `compactPoint` tokens. */
 export function handoffLimit(compactPoint: number): number {
   return Math.floor(Math.max(compactPoint - RESERVED_TOKENS, compactPoint / 4) * BYTES_PER_TOKEN);
+}
+
+/** The largest handoff that fits in one prompt of the harness together with `others`, in bytes. */
+export function promptHandoffLimit(driver: string, others: ReadonlyArray<string | null>): number {
+  const taken = others.reduce((sum, text) => sum + byteLength(text ?? ""), RESERVED_PROMPT_BYTES);
+  return Math.max(MIN_HANDOFF_BYTES, (MAX_PROMPT_BYTES[driver] ?? Infinity) - taken);
 }
 
 /** Says what the conversation is, or the model may take the last message in it for a request. */

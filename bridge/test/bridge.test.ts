@@ -1,14 +1,17 @@
 // Turn lifecycle of the bridge against a fake harness: starting, stopping, losing and rewinding turns.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 
 import * as Effect from "effect/Effect";
 
 import { BridgeFixture, FakeHarness, until } from "./fakeDriver.ts";
+import { inspectCursorCompactionRun } from "../src/cursorCompaction.ts";
 import { SessionFileRollbackStore } from "../src/fileRollback.ts";
 import { ItemDetails, MAX_ITEM_CHARS } from "../src/itemDetails.ts";
 import { McpEndpoint } from "../src/mcpEndpoint.ts";
@@ -62,7 +65,7 @@ test("long outputs do not fill the memory, and the latest ones can be read", asy
   await until("the end of the turn", () => fx.of("turn.completed").length === 1);
   assert.equal((bridge.getItemDetail(sessionId, "cmd-5").item as { output?: string }).output, output);
   bridge.getItemDetail(sessionId, "cmd-3");
-  assert.throws(() => bridge.getItemDetail(sessionId, "cmd-1"));
+  assert.equal(bridge.getItemDetail(sessionId, "cmd-1").item, null);
 });
 
 test("a harness is asked what it offers once, and again only behind the user's back", async (t) => {
@@ -1802,4 +1805,312 @@ test("lowering auto-recovery retry budget updates status or cancels scheduled An
     assert.equal(fx.of("turn.recovery_cleared").at(-1)?.reason, "disabled");
     assert.equal((await fx.bridge.attachSession(sessionId)).session?.pendingRecovery, null);
   }
+});
+
+test("Cursor summarize without checkpoint advance rolls over to a fresh thread seeded with the summary", async (t) => {
+  const harness = new FakeHarness("cursor");
+  harness.canCompact = true;
+  let inspected: Array<{ workspaceRef: string; agentId: string; runId?: string | null }> = [];
+  const fx = BridgeFixture.withOptions(
+    {
+      inspectCursorCompaction: (params) => {
+        inspected.push(params);
+        return {
+          kind: "uncommitted",
+          runId: "run-sum-99",
+          summary: "# Summary\nPreserved critical investigation findings.",
+          checkpointBlobId: "b49fe76930ba",
+        };
+      },
+    },
+    harness,
+  );
+  t.after(() => fx.dispose());
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "cursor",
+    cwd: "/tmp/cursor-proj",
+    headless: true,
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 55,
+  });
+  await fx.turn(harness, sessionId, "u1", { usage: usage(880_000) });
+  await until("Cursor auto-compact starts", () => harness.prompts.includes("/compact"));
+  assert.equal(harness.threads, 1);
+
+  // Cursor finishes summarize without reducing token usage (checkpoint stuck at 880k).
+  await harness.runtime.finish("completed", { tokenUsage: usage(880_000) });
+  await until("rollover compaction reported", () => compactions(fx) === 1);
+
+  assert.equal(inspected.length, 1);
+  assert.equal(inspected[0]!.workspaceRef, "/tmp/cursor-proj");
+  assert.equal(inspected[0]!.agentId, "native-1");
+  assert.equal(shownSize(fx), null, "pre-compaction token size is cleared after rollover");
+  const lastCompactSummary = fx
+    .of("tool.updated")
+    .filter((p) => p.summary.actionKind === "compaction")
+    .at(-1)?.summary;
+  assert.equal(lastCompactSummary?.label, "Context compacted (fresh thread)");
+  const clearedThreadEvent = fx
+    .of("provider_thread.updated")
+    .findLast((p) => p.nativeThreadId === null);
+  assert.ok(clearedThreadEvent, "provider_thread.updated clears nativeThreadId on rollover");
+
+  // Calling /compact again before sending a message reports already-compacted cleanly.
+  const again = await fx.bridge.compactSession({ sessionId });
+  assert.equal(again.ok, false);
+  assert.match(again.message ?? "", /already compacted/i);
+
+  // Next user turn opens a fresh Cursor thread and passes Cursor's generated summary as handoff.
+  await fx.turn(harness, sessionId, "continue fixing the bug", { usage: usage(24_000) });
+  assert.equal(harness.threads, 2, "next turn opens a fresh Cursor thread");
+  const nextPrompt = harness.prompts.at(-1) ?? "";
+  assert.match(nextPrompt, /Preserved critical investigation findings/);
+  assert.match(nextPrompt, /continue fixing the bug/);
+  assert.equal(shownSize(fx), 24_000, "fresh thread reports new small context size");
+});
+
+test("Cursor native compaction that shrinks context does not roll over or inspect index.db", async (t) => {
+  const harness = new FakeHarness("cursor");
+  harness.canCompact = true;
+  let inspectCalls = 0;
+  const fx = BridgeFixture.withOptions(
+    {
+      inspectCursorCompaction: () => {
+        inspectCalls += 1;
+        return null;
+      },
+    },
+    harness,
+  );
+  t.after(() => fx.dispose());
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "cursor",
+    cwd: "/tmp/cursor-native",
+    headless: true,
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 55,
+  });
+  await fx.turn(harness, sessionId, "u1", { usage: usage(600_000) });
+  await until("Cursor auto-compact starts", () => harness.prompts.includes("/compact"));
+  await harness.runtime.finish("completed", { tokenUsage: usage(35_000) });
+  await until("native compaction reported", () => compactions(fx) === 1);
+
+  assert.equal(inspectCalls, 0, "happy path never falls back to index.db rollover");
+  await fx.turn(harness, sessionId, "u2", { usage: usage(42_000) });
+  assert.equal(harness.threads, 1, "continues on the same native Cursor thread");
+});
+
+test("Cursor summarize without shrink and without uncommitted summary backs off without rolling over", async (t) => {
+  const harness = new FakeHarness("cursor");
+  harness.canCompact = true;
+  let inspectCalls = 0;
+  const fx = BridgeFixture.withOptions(
+    {
+      inspectCursorCompaction: () => {
+        inspectCalls += 1;
+        return null;
+      },
+    },
+    harness,
+  );
+  t.after(() => fx.dispose());
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "cursor",
+    cwd: "/tmp/cursor-noop",
+    headless: true,
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 55,
+  });
+  await fx.turn(harness, sessionId, "u1", { usage: usage(600_000) });
+  await until("Cursor auto-compact starts", () => harness.prompts.includes("/compact"));
+  await harness.runtime.finish("completed", { tokenUsage: usage(600_000) });
+  await settle();
+
+  assert.equal(inspectCalls, 1);
+  assert.equal(compactions(fx), 0, "does not falsely claim compaction succeeded");
+  await fx.turn(harness, sessionId, "u2", { usage: usage(610_000) });
+  assert.equal(harness.threads, 1, "stays on existing thread when no summary is available");
+  assert.equal(
+    harness.prompts.filter((p) => p === "/compact").length,
+    1,
+    "backs off via compactFloor instead of retrying immediately on every turn",
+  );
+});
+
+test("Cursor uncommitted compaction rolls over end-to-end via real SQLite index.db", async (t) => {
+  const homeDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-cursor-e2e-home-"));
+  t.after(() => NodeFS.rmSync(homeDir, { recursive: true, force: true }));
+  const workspaceRef = "/tmp/cursor-real-sqlite-workspace";
+  const slug = workspaceRef
+    .replace(/[^a-zA-Z0-9]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const sha = NodeCrypto.createHash("sha256").update(workspaceRef).digest("hex");
+  const storeDir = NodePath.join(homeDir, ".cursor", "projects", slug, "sdk-agent-store", sha);
+  NodeFS.mkdirSync(storeDir, { recursive: true });
+  const dbPath = NodePath.join(storeDir, "index.db");
+  const db = new DatabaseSync(dbPath);
+  const stuckCp = JSON.stringify({
+    blobId: "0f169e979b6c61ee86f5c6a8376d77cc17b495858f8da66d34a23142f74d87be",
+    storeKind: "local-agent-store",
+  });
+  db.exec(`
+    CREATE TABLE runs (
+      run_id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      turn_number INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      start_checkpoint_ref_json TEXT,
+      latest_checkpoint_ref_json TEXT,
+      result TEXT,
+      resume TEXT
+    );
+  `);
+  db.prepare(
+    "INSERT INTO runs (run_id, agent_id, turn_number, status, start_checkpoint_ref_json, latest_checkpoint_ref_json, result, resume) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    "run-real-summarize-1",
+    "native-1",
+    63,
+    "FINISHED",
+    stuckCp,
+    stuckCp,
+    "# Summary\nProject label is ZEBRA42; checkpoint was stuck at 886k.",
+    JSON.stringify({ kind: "summarize", needs: [], start: "b194c9b1" }),
+  );
+  db.close();
+
+  const harness = new FakeHarness("cursor");
+  harness.canCompact = true;
+  const fx = BridgeFixture.withOptions(
+    {
+      inspectCursorCompaction: (params) => inspectCursorCompactionRun({ ...params, homeDir }),
+    },
+    harness,
+  );
+  t.after(() => fx.dispose());
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "cursor",
+    cwd: workspaceRef,
+    headless: true,
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 55,
+  });
+  await fx.turn(harness, sessionId, "u1", { usage: usage(886_000) });
+  await until("Cursor auto-compact starts", () => harness.prompts.includes("/compact"));
+  await harness.runtime.finish("completed", { tokenUsage: usage(886_000) });
+  await until("real index.db rollover reported", () => compactions(fx) === 1);
+
+  assert.equal(shownSize(fx), null);
+  assert.ok(fx.of("provider_thread.updated").some((p) => p.nativeThreadId === null));
+
+  await fx.turn(harness, sessionId, "What is the project label?", { usage: usage(22_000) });
+  assert.equal(harness.threads, 2);
+  assert.match(harness.prompts.at(-1) ?? "", /Project label is ZEBRA42/);
+  assert.equal(shownSize(fx), 22_000);
+});
+
+test("Antigravity handoff compacts below the 192 KB USER_INPUT cap even on 1M-context models", async (t) => {
+  const harness = new FakeHarness("antigravity");
+  harness.contextWindow = 1_048_576;
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+
+  // Build a ~280 KB conversation (larger than Antigravity's 192 KB USER_INPUT limit,
+  // far smaller than Gemini's ~2.4 MB context-window handoff limit).
+  const bigHistory = Array.from(
+    { length: 28 },
+    (_, i) =>
+      `## Turn ${i + 1}\n\nUser: step ${i + 1}\n\nTool: python3 -c '${"x".repeat(8_000)}'\n\nAssistant: completed step ${i + 1}\n`,
+  ).join("\n");
+  const maxPromptBytes = 192_000;
+  assert.ok(Buffer.byteLength(bigHistory) > maxPromptBytes);
+
+  const instructions = `<role>${"r".repeat(6_000)}</role>`;
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "antigravity",
+    cwd: fx.root,
+    handoffContext: bigHistory,
+    instructions,
+    headless: true,
+  });
+
+  const userPrompt = "Now do the same thing for the kuku_beach skin.";
+  const turnPromise = fx.bridge.startTurn({ sessionId, text: userPrompt });
+
+  // Answer every #askAside summarization turn until the main turn is sent.
+  const mainThreadId = `thread:${sessionId}`;
+  let asideCount = 0;
+  let turnIndex = 0;
+  while (true) {
+    await until("next provider turn", () => harness.runtimes.some((r) => r.active !== null));
+    const rt = harness.runtimes.find((r) => r.active !== null)!;
+    turnIndex += 1;
+    const active = rt.active!;
+    const promptBytes = Buffer.byteLength(active.input.message.text);
+    assert.ok(
+      promptBytes < maxPromptBytes - 8_000,
+      `prompt ${turnIndex} (${promptBytes} bytes) must stay safely below Antigravity's 192 KB cap`,
+    );
+    if (active.input.threadId === mainThreadId) {
+      assert.ok(active.input.message.text.includes("## Summary of the older turns"));
+      assert.ok(active.input.message.text.includes("completed step 28"), "latest turns stay verbatim");
+      assert.ok(active.input.message.text.endsWith(userPrompt), "user prompt at the tail is never truncated");
+      await rt.finish("completed");
+      break;
+    }
+    asideCount += 1;
+    await rt.emit({
+      type: "turn_item.updated",
+      threadId: active.input.threadId,
+      turnItem: {
+        id: `aside-msg-${asideCount}`,
+        threadId: active.input.threadId,
+        type: "assistant_message",
+        status: "completed",
+        text: `Summary through chunk ${asideCount}.`,
+      },
+    });
+    await rt.finish("completed");
+    await until("aside session finishes", () => rt.active === null);
+  }
+
+  await turnPromise;
+  assert.ok(asideCount >= 1, "older turns were summarized via aside sessions");
+});
+
+test("Cursor committed compaction without fresh usage clears stale pre-compaction context size", async (t) => {
+  const harness = new FakeHarness("cursor");
+  harness.canCompact = true;
+  const fx = BridgeFixture.withOptions(
+    {
+      inspectCursorCompaction: () => ({
+        kind: "committed",
+        runId: "run-committed-1",
+        checkpointBlobId: "bbb222",
+      }),
+    },
+    harness,
+  );
+  t.after(() => fx.dispose());
+
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "cursor",
+    cwd: "/tmp/cursor-committed",
+    headless: true,
+    backgroundCompactionEnabled: true,
+    autoCompactPercent: 55,
+  });
+  await fx.turn(harness, sessionId, "u1", { usage: usage(600_000) });
+  await until("Cursor auto-compact starts", () => harness.prompts.includes("/compact"));
+  // Compaction completes without reporting a shrunk token usage count.
+  await harness.runtime.finish("completed", { tokenUsage: usage(600_000) });
+  await until("compaction reported", () => compactions(fx) === 1);
+
+  assert.equal(shownSize(fx), null, "stale pre-compaction token usage must be cleared");
+  assert.equal(harness.threads, 1, "committed compaction keeps the same native thread");
 });

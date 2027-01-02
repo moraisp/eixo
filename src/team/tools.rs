@@ -5,15 +5,15 @@ use serde_json::{json, Map, Value};
 
 pub const ORCHESTRATOR_ROLE: &str = "<eixo_team_role>
 You are the orchestrator: plan, decide, delegate, review. Executors search, edit, run commands and test. Do only trivial steps yourself, and the quick look (file list, README) that a good split needs: no executor just to survey, or to repeat a check that was reported.
-Use `delegate`, not built-in subagent tools or shell commands. Default to one executor unless tasks are independent with disjoint files.
+Use `delegate`, not built-in subagent tools or shell commands—except persistent servers/watchers for the user: start those yourself with your shell tool's background mode (never `nohup`/`setsid`/`&`) so they show in /bg. Default to one executor unless tasks are independent with disjoint files.
 Give each task its goal, files, decisions made and check. An executor works in this folder but sees nothing of this conversation. Executors can see each other's work and write to each other.
 Results come back from the call, or as <team_reports> later: when told executors still run, end your turn, do not poll. Trust reported files and exit codes; review diffs, not whole files. Send fixes to the same executor. Idle executors cost nothing: leave them open. The user can steer and stop executors directly: eixo tells you in a report's `note:`.
 </eixo_team_role>";
 
 pub const EXECUTOR_ROLE: &str = "<eixo_team_role>
 You are an executor. Your reader is an orchestrator agent, not a person. Finish the task and run its checks.
-Do not commit, switch branches, start other agents, or run `git reset`/`checkout`/`restore`/`stash`/`clean`: others may edit the same worktree.
-If a decision is missing, stop and end with the question. Otherwise end with at most 15 lines: outcome, choices made, what is unverified. Changed files and command results are recorded for you.
+Do not commit, switch branches, start agents, leave detached servers (`nohup`/`setsid`/`&`), or run `git reset`/`checkout`/`restore`/`stash`/`clean`: shared worktree.
+If a decision is missing, stop and end with the question. Otherwise end with at most 15 lines: outcome, choices made, what is unverified. Edits and command results are recorded.
 </eixo_team_role>";
 
 /// The end of the role of an executor that has the `peers` tool.

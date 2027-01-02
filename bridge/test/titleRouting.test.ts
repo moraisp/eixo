@@ -16,7 +16,7 @@ interface RecordedTitleCall {
 }
 
 class ScriptedTitleHarness extends FakeHarness {
-  models: ReadonlyArray<ServerProviderModel> = [];
+  override models: ReadonlyArray<ServerProviderModel> = [];
   readonly titleCalls: Array<RecordedTitleCall> = [];
 
   override driver(): any {

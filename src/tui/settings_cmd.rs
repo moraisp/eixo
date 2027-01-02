@@ -398,6 +398,15 @@ pub(super) fn adjust_setting_by_id(
             let (val, _) = setting_value_display(app, id);
             persist_settings_with_toast(app, "Mouse scroll speed", &val);
         }
+        SettingId::AutoCopyOnSelection => {
+            app.settings.auto_copy_on_selection = !app.settings.auto_copy_on_selection;
+            let val = if app.settings.auto_copy_on_selection {
+                "true"
+            } else {
+                "false"
+            };
+            persist_settings_with_toast(app, "Auto-copy on selection", val);
+        }
         SettingId::ToastDurationSecs => {
             let cur = clamp_toast_duration_secs(app.settings.toast_duration_secs);
             app.settings.toast_duration_secs = step_u64_setting(
@@ -418,6 +427,15 @@ pub(super) fn adjust_setting_by_id(
                 "false"
             };
             persist_settings_with_toast(app, "Auto-dedup duplicate skills", val);
+        }
+        SettingId::LeanAgentMedia => {
+            app.settings.lean_agent_media = !app.settings.lean_agent_media;
+            let val = if app.settings.lean_agent_media {
+                "true"
+            } else {
+                "false"
+            };
+            persist_settings_with_toast(app, "Small media for Antigravity", val);
         }
         SettingId::BackgroundTaskHook => {
             if delta == 0 {
@@ -606,10 +624,7 @@ pub(super) fn adjust_setting_by_id(
                     .clear_default_model(&app.driver, app.acp_agent_id.as_deref());
                 persist_settings_with_toast(app, "Default model (harness)", "Provider default");
             } else if !app.model.trim().is_empty() && app.model != "default" {
-                let orch = app
-                    .is_orchestrator()
-                    .then(|| normalized_orchestrator_config(app, &app.orchestrator));
-                let eff = if orch.is_some() {
+                let eff = if app.is_orchestrator() {
                     None
                 } else {
                     app.effort.clone()
@@ -621,7 +636,6 @@ pub(super) fn adjust_setting_by_id(
                         model: app.model.clone(),
                         effort: eff,
                         speed: app.speed.clone(),
-                        orchestrator: orch,
                     },
                 );
                 let (val, _) = setting_value_display(app, id);
@@ -928,6 +942,19 @@ pub(super) fn handle_settings_command(arg: &str, app: &mut AppState, client: &Br
                 None => app.set_toast("Usage: /settings mouse_scroll_lines <1..12>"),
             }
         }
+        "auto_copy_on_selection" | "auto-copy-on-selection" | "auto_copy" | "auto-copy" => {
+            match parse_bool_setting(val.as_deref(), app.settings.auto_copy_on_selection) {
+                Ok(next) => {
+                    app.settings.auto_copy_on_selection = next;
+                    persist_settings_with_toast(
+                        app,
+                        "Auto-copy on selection",
+                        if next { "true" } else { "false" },
+                    );
+                }
+                Err(msg) => app.set_toast(msg),
+            }
+        }
         "toast_duration_secs" | "toast-duration-secs" => {
             match val
                 .as_deref()
@@ -948,6 +975,19 @@ pub(super) fn handle_settings_command(arg: &str, app: &mut AppState, client: &Br
                     persist_settings_with_toast(
                         app,
                         "Auto-dedup duplicate skills",
+                        if next { "true" } else { "false" },
+                    );
+                }
+                Err(msg) => app.set_toast(msg),
+            }
+        }
+        "lean_agent_media" | "lean-agent-media" => {
+            match parse_bool_setting(val.as_deref(), app.settings.lean_agent_media) {
+                Ok(next) => {
+                    app.settings.lean_agent_media = next;
+                    persist_settings_with_toast(
+                        app,
+                        "Small media for Antigravity",
                         if next { "true" } else { "false" },
                     );
                 }
@@ -1275,10 +1315,7 @@ pub(super) fn handle_settings_command(arg: &str, app: &mut AppState, client: &Br
                 let first = tokens.next().unwrap_or("");
                 let second = tokens.next().map(str::to_string);
                 let candidate = if first.eq_ignore_ascii_case("current") {
-                    let orch = app
-                        .is_orchestrator()
-                        .then(|| normalized_orchestrator_config(app, &app.orchestrator));
-                    let eff = if orch.is_some() {
+                    let eff = if app.is_orchestrator() {
                         None
                     } else {
                         second.or_else(|| app.effort.clone())
@@ -1287,21 +1324,18 @@ pub(super) fn handle_settings_command(arg: &str, app: &mut AppState, client: &Br
                         model: app.model.clone(),
                         effort: eff,
                         speed: app.speed.clone(),
-                        orchestrator: orch,
                     }
                 } else if let Some((m, e)) = first.split_once(':') {
                     HarnessDefaultModel {
                         model: m.to_string(),
                         effort: Some(e.to_string()),
                         speed: None,
-                        orchestrator: None,
                     }
                 } else {
                     HarnessDefaultModel {
                         model: first.to_string(),
                         effort: second,
                         speed: None,
-                        orchestrator: None,
                     }
                 };
                 if app

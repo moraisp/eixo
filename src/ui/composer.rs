@@ -2757,7 +2757,9 @@ mod tests {
             "hello".into(),
         ));
         app.is_running = true;
-        app.turn_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        let recent = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        app.turn_started_at = Some(recent);
+        app.quick_return_turn = Some(("t-1".into(), recent));
 
         let h = composer_height(&app, 84, 24);
         let mut term_early = Terminal::new(TestBackend::new(84, h)).unwrap();
@@ -2778,10 +2780,10 @@ mod tests {
             "expected 'Esc returns' under 15s: {early_txt:?}"
         );
 
-        app.turn_started_at = Some(
-            std::time::Instant::now()
-                - std::time::Duration::from_secs(crate::state::app::QUICK_RETURN_WINDOW_SECS + 1),
-        );
+        let stale = std::time::Instant::now()
+            - std::time::Duration::from_secs(crate::state::app::QUICK_RETURN_WINDOW_SECS + 1);
+        app.turn_started_at = Some(stale);
+        app.quick_return_turn = Some(("t-1".into(), stale));
         let mut term_late = Terminal::new(TestBackend::new(84, h)).unwrap();
         term_late
             .draw(|f| {

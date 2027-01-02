@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { fitHandoff, handoffLimit, splitConversation } from "../src/handoff.ts";
+import { fitHandoff, handoffLimit, promptHandoffLimit, splitConversation } from "../src/handoff.ts";
 
 const turn = (n: number, reply = `reply ${n}`, output = "") =>
   `## Turn ${n}\n\nUser: ask ${n}\n\n[Ran make ${n}]\n${output ? `<output>\n${output}\n</output>\n` : ""}\nAssistant: ${reply}\n\n`;
@@ -71,4 +71,12 @@ test("fitHandoff clamps half when maxBytes is very small without hanging", async
   });
   assert.equal(res.loss, "summary");
   assert.ok(calls >= 1);
+});
+
+test("a harness that cuts long prompts gets a handoff that leaves room for the rest of the prompt", () => {
+  const alone = promptHandoffLimit("antigravity", []);
+  assert.ok(alone > 150_000 && alone < 192_000);
+  assert.equal(promptHandoffLimit("antigravity", ["é".repeat(5_000), null]), alone - 10_000);
+  assert.ok(promptHandoffLimit("antigravity", ["x".repeat(500_000)]) > 0);
+  for (const driver of ["claudeAgent", "codex", "cursor"]) assert.equal(promptHandoffLimit(driver, ["x"]), Infinity);
 });

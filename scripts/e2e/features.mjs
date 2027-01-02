@@ -52,6 +52,20 @@ export const LANES = [
     },
   },
   {
+    name: "media for the model",
+    turns: 1,
+    checks: {
+      lean_media: "small copies of images, audio and video for Antigravity (lean_agent_media)",
+    },
+  },
+  {
+    name: "subagent pro routing",
+    turns: 1,
+    checks: {
+      subagent_pro_model: 'Antigravity PreToolUse rewrites invoke_subagent Model="pro" to explicit Neon',
+    },
+  },
+  {
     name: "approvals",
     turns: 3,
     checks: {
@@ -91,10 +105,11 @@ export const LANES = [
   { name: "full context", turns: 3, checks: { auto_compact: "compaction when the context is full (session.setCompactionConfig)" } },
   {
     name: "switch",
-    turns: 2,
+    turns: 3,
     checks: {
       switch_harness: "/harness takes the conversation along (session.switchHarness)",
-      switch_compacts: "the same when it is too long",
+      switch_long: "the same when it is longer than some harnesses take in one prompt",
+      switch_compacts: "the same when it is too long for the model",
     },
   },
   {

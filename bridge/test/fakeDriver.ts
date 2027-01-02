@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import type { ServerProviderUsageLimits } from "@t3tools/contracts";
+import type { ServerProviderModel, ServerProviderUsageLimits } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Effect from "effect/Effect";
@@ -11,6 +11,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
 import { Bridge } from "../src/bridge.ts";
+import type { CursorCompactionInspector } from "../src/cursorCompaction.ts";
 
 // Keep tests off this machine: no real home, and no session bus to set systemd limits through.
 const HOME = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-bridge-home-"));
@@ -58,6 +59,10 @@ export class FakeHarness {
   limits: ServerProviderUsageLimits | undefined;
   /** The commands that the harness says it has. */
   commands: ReadonlyArray<{ readonly name: string }> = [];
+  /** The models that the harness advertises in its snapshot. */
+  models: ReadonlyArray<ServerProviderModel> = [
+    { slug: "m1", name: "M1", isCustom: false, isDefault: true, capabilities: null },
+  ];
   /** Stops a single background task. Without it the harness cannot do that. */
   stopTask: ((taskId: string) => void) | null = null;
   /** All sessions share one process, as with Codex. Letting go of a thread takes until its `unloads` is called. */
@@ -131,7 +136,7 @@ export class FakeHarness {
             installed: true,
             status: "ready",
             auth: { status: "authenticated" },
-            models: [{ slug: "m1", name: "M1", isCustom: false, isDefault: true, capabilities: null }],
+            models: self.models,
             slashCommands: self.commands,
             checkedAt: new Date().toISOString(),
           };
@@ -149,7 +154,7 @@ export class FakeHarness {
                 self.snapshots += 1;
                 return Effect.sleep(self.snapshotMs);
               }),
-              getSnapshot: Effect.sync(() => ({ ...snapshot, usageLimits: self.limits })) },
+              getSnapshot: Effect.sync(() => ({ ...snapshot, models: self.models, usageLimits: self.limits })) },
             textGeneration: { generateThreadTitle: () => Effect.succeed({ title: "t" }) },
             orchestrationAdapter: {
               getCapabilities: () => Effect.succeed({
@@ -307,7 +312,20 @@ export class BridgeFixture {
   readonly events: Array<BridgeEvent> = [];
   readonly root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-bridge-test-"));
 
-  constructor(...harnesses: Array<FakeHarness>) {
+  static withOptions(
+    opts: { readonly inspectCursorCompaction?: CursorCompactionInspector },
+    ...harnesses: Array<FakeHarness>
+  ): BridgeFixture {
+    return new BridgeFixture(opts, ...harnesses);
+  }
+
+  constructor(...args: Array<FakeHarness | { readonly inspectCursorCompaction?: CursorCompactionInspector }>) {
+    const first = args[0];
+    const hasOpts = first !== undefined && !(first instanceof FakeHarness);
+    const opts = hasOpts
+      ? (first as { readonly inspectCursorCompaction?: CursorCompactionInspector })
+      : undefined;
+    const harnesses = (hasOpts ? args.slice(1) : args) as Array<FakeHarness>;
     const dir = (name: string) => {
       const path = NodePath.join(this.root, name);
       NodeFS.mkdirSync(path, { recursive: true });
@@ -330,6 +348,7 @@ export class BridgeFixture {
       (event, sessionId, payload, targetClientId) =>
         void this.events.push({ event, sessionId, payload, ...(targetClientId ? { targetClientId } : {}) }),
       harnesses.map((h) => h.driver()),
+      opts,
     );
   }
 

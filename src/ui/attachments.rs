@@ -1647,11 +1647,11 @@ pub fn render_attachment_shelf(
         return (hits, media_slots);
     }
     let t = &app.theme;
-    // Clear strip background cleanly with theme surface.
+    // Clear strip background with theme bg so attachment cards float cleanly on the terminal canvas.
     let blank = " ".repeat(area.width as usize);
     for r in 0..area.height {
         frame.render_widget(
-            Paragraph::new(Span::styled(blank.clone(), Style::default().bg(t.surface))),
+            Paragraph::new(Span::styled(blank.clone(), Style::default().bg(t.bg))),
             Rect {
                 x: area.x,
                 y: area.y + r,

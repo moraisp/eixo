@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::bridge::client::default_config_dir;
-use crate::bridge::protocol::OrchestratorConfig;
 
 pub const DEFAULT_AUTO_COMPACT_PERCENT: u8 = 70;
 pub const MIN_AUTO_COMPACT_PERCENT: u8 = 20;
@@ -439,8 +438,6 @@ pub struct HarnessDefaultModel {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orchestrator: Option<OrchestratorConfig>,
 }
 
 impl HarnessDefaultModel {
@@ -463,33 +460,6 @@ impl HarnessDefaultModel {
                 None
             } else {
                 Some(trimmed.to_string())
-            }
-        });
-        self.orchestrator = self.orchestrator.and_then(|mut o| {
-            o.planner_model = o
-                .planner_model
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            o.planner_effort = o
-                .planner_effort
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            o.executor_model = o
-                .executor_model
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            o.executor_effort = o
-                .executor_effort
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            if o.planner_model.is_some()
-                || o.planner_effort.is_some()
-                || o.executor_model.is_some()
-                || o.executor_effort.is_some()
-            {
-                Some(o)
-            } else {
-                None
             }
         });
         Some(self)
@@ -742,6 +712,9 @@ pub struct Settings {
     /// Lines scrolled per mouse wheel tick in the timeline and document viewer.
     #[serde(default = "default_mouse_scroll_lines")]
     pub mouse_scroll_lines: u16,
+    /// Automatically copy selected text to the clipboard when finishing a mouse selection.
+    #[serde(default = "default_true")]
+    pub auto_copy_on_selection: bool,
     /// How long toast notifications remain visible in seconds.
     #[serde(default = "default_toast_duration_secs")]
     pub toast_duration_secs: u64,
@@ -772,6 +745,9 @@ pub struct Settings {
     /// Automatically merge duplicate real-directory skill copies into `.agents/skills` (preserving symlinks).
     #[serde(default = "default_true")]
     pub auto_dedup_skills: bool,
+    /// Give Antigravity small copies of large images, audio and video, which it sends again with every request.
+    #[serde(default = "default_true")]
+    pub lean_agent_media: bool,
     /// Optional external shell command hook to view background tasks instead of the built-in bottom terminal.
     /// Supports placeholders `{log_file}`, `{task_id}`, `{item_id}`, `{kind}`, `{label}`, `{command}`, `{cwd}`, `{session_id}`, `{driver}`, `{action}`
     /// and matching `EIXO_BG_*` environment variables (empty = built-in bottom terminal).
@@ -946,6 +922,7 @@ impl Default for Settings {
             handoff_output_chars: DEFAULT_HANDOFF_OUTPUT_CHARS,
             rules_max_bytes: DEFAULT_RULES_MAX_BYTES,
             mouse_scroll_lines: DEFAULT_MOUSE_SCROLL_LINES,
+            auto_copy_on_selection: true,
             toast_duration_secs: DEFAULT_TOAST_DURATION_SECS,
             max_cached_images: DEFAULT_MAX_CACHED_IMAGES,
             media_max_png_kb: DEFAULT_MEDIA_MAX_PNG_KB,
@@ -956,6 +933,7 @@ impl Default for Settings {
             media_min_visible_rows: DEFAULT_MEDIA_MIN_VISIBLE_ROWS,
             media_resync_delay_ms: DEFAULT_MEDIA_RESYNC_DELAY_MS,
             auto_dedup_skills: true,
+            lean_agent_media: true,
             background_task_hook: String::new(),
             background_task_hook_auto: false,
             bg_terminal_max_lines: DEFAULT_BG_TERMINAL_MAX_LINES,
@@ -1536,6 +1514,8 @@ mod tests {
             quick_return_secs: 25,
             visible_work_items: 8,
             sticky_prompts: false,
+            auto_copy_on_selection: false,
+            lean_agent_media: false,
             ..Settings::default()
         };
         updated.shortcuts.insert("/compact".into(), "Alt+C".into());
@@ -1588,6 +1568,8 @@ mod tests {
     fn missing_fields_default_cleanly() {
         let parsed: Settings = serde_json::from_str("{}").expect("parse empty json");
         assert!(!parsed.compact_thoughts);
+        assert!(parsed.auto_copy_on_selection);
+        assert!(parsed.lean_agent_media);
         assert!(parsed.background_task_hook.is_empty());
         assert!(!parsed.background_task_hook_auto);
         assert_eq!(parsed.bg_terminal_max_lines, DEFAULT_BG_TERMINAL_MAX_LINES);
@@ -1822,7 +1804,6 @@ mod tests {
                 model: "  gemini-4-neon ".into(),
                 effort: Some(" high ".into()),
                 speed: Some("normal".into()),
-                orchestrator: None,
             },
         );
         s.set_default_model(
@@ -1832,7 +1813,6 @@ mod tests {
                 model: "claude-opus-5-5".into(),
                 effort: Some("xhigh".into()),
                 speed: Some("fast".into()),
-                orchestrator: None,
             },
         );
         s.set_default_model(
@@ -1842,7 +1822,6 @@ mod tests {
                 model: "agent-model-v2".into(),
                 effort: None,
                 speed: None,
-                orchestrator: None,
             },
         );
         assert!(s
@@ -1853,7 +1832,6 @@ mod tests {
                     model: "   ".into(),
                     effort: Some("high".into()),
                     speed: None,
-                    orchestrator: None,
                 },
             )
             .is_none());
@@ -1883,6 +1861,22 @@ mod tests {
         assert!(loaded
             .default_model_for("acpRegistry", Some("other-agent"))
             .is_none());
+
+        // Legacy settings.json containing an `orchestrator` object on a default model still loads cleanly.
+        let legacy_path = dir.join("legacy-settings.json");
+        std::fs::write(
+            &legacy_path,
+            br#"{"default_models":{"antigravity":{"model":"gemini-pro-orchestrator-neon","orchestrator":{"plannerModel":"gemini-4-neon","executorModel":"gemini-4-neon"}}}}"#,
+        )
+        .expect("write legacy settings");
+        let (legacy_loaded, legacy_err) = Settings::load_from(&legacy_path);
+        assert!(legacy_err.is_none(), "unexpected error: {legacy_err:?}");
+        assert_eq!(
+            legacy_loaded
+                .default_model_for("antigravity", None)
+                .map(|d| d.model.as_str()),
+            Some("gemini-pro-orchestrator-neon")
+        );
         assert!(loaded.default_model_for("codex", None).is_none());
 
         let mut cleared = loaded;

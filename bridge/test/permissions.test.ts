@@ -1,6 +1,8 @@
 // What the bridge does with the requests of a harness in each permission mode, and with its own.
 import assert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import test, { type TestContext } from "node:test";
 
@@ -367,6 +369,116 @@ test("Antigravity edit_file and replace_file_content do not treat Target/TargetC
     },
   });
   assert.equal(planRes.verdict, "allow");
+});
+
+test("Antigravity reads small copies of large media, but never of a file it has to ask about", async (t) => {
+  const { fx, bridge, sessionId } = await setup(t, { driver: "antigravity", runtimeMode: "approval-required" });
+  const wav = (path: string) => {
+    const header = Buffer.from("52494646000000005741564566" + "6d7420100000000100010080bb00000077010002001000", "hex");
+    const samples = Buffer.alloc(960_000);
+    for (let i = 0; i < samples.length; i += 2) samples.writeInt16LE(Math.round(9_000 * Math.sin(i / 20)), i);
+    const data = Buffer.from("6461746100000000", "hex");
+    data.writeUInt32LE(samples.length, 4);
+    header.writeUInt32LE(36 + samples.length, 4);
+    NodeFS.writeFileSync(path, Buffer.concat([header, data, samples]));
+    return path;
+  };
+  if (NodeChildProcess.spawnSync("ffmpeg", ["-version"]).status !== 0) return t.skip("needs ffmpeg");
+  const elsewhere = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eixo-elsewhere-"));
+  t.after(() => NodeFS.rmSync(elsewhere, { recursive: true, force: true }));
+  const artifacts = NodePath.join(elsewhere, "artifacts");
+  const inside = wav(NodePath.join(fx.root, "in.wav"));
+  const outside = wav(NodePath.join(elsewhere, "out.wav"));
+  const link = NodePath.join(fx.root, "link.wav");
+  NodeFS.symlinkSync(outside, link);
+  const read = async (path: string) => {
+    const answer = await bridge.checkToolCall({
+      harness: "antigravity",
+      event: { conversationId: "native-1", artifactDirectoryPath: artifacts, toolCall: { name: "read_file", args: { Path: path } } },
+    });
+    assert.equal(answer.verdict, "allow");
+    return answer.overwrite?.Path ?? null;
+  };
+  assert.ok(String(await read(inside)).startsWith(NodePath.join(artifacts, ".eixo-media")));
+  assert.equal(await read(outside), null);
+  assert.equal(await read(link), null);
+  await bridge.setMode({ sessionId, runtimeMode: "full-access" });
+  assert.ok(await read(outside));
+  NodeFS.writeFileSync(NodePath.join(fx.root, "config", "settings.json"), JSON.stringify({ lean_agent_media: false }));
+  assert.equal(await read(inside), null);
+});
+
+test("Antigravity PreToolUse rewrites invoke_subagent and swarm pro aliases to an explicit Neon model", async (t) => {
+  // Cold session: models are empty at createSession, then populated in the provider snapshot once the session opens.
+  const harness = new FakeHarness("antigravity");
+  harness.models = [];
+  const fx = new BridgeFixture(harness);
+  t.after(() => fx.dispose());
+  const { sessionId } = await fx.bridge.createSession({
+    driver: "antigravity",
+    cwd: fx.root,
+    runtimeMode: "full-access",
+    mediaEnabled: false,
+  });
+  await fx.bridge.startTurn({ sessionId, text: "u1" });
+  await until("the provider turn", () => harness.runtime.active !== null);
+  await settle();
+
+  // Before live models arrive, "pro" is left untouched rather than guessing an unavailable model.
+  const beforeModels = await fx.bridge.checkToolCall({
+    harness: "antigravity",
+    event: {
+      conversationId: "native-1",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Role: "R", Prompt: "P", Model: "pro" } },
+    },
+  });
+  assert.deepEqual(beforeModels, { verdict: "allow" });
+
+  // Once the live snapshot reports Neon (even with empty optionDescriptors, as under Orchestrator/Helium), rewrite applies.
+  harness.models = [
+    { slug: "gemini-4-neon", name: "Gemini Neon", isCustom: false, isDefault: true, capabilities: { optionDescriptors: [] } },
+    { slug: "gemini-helium", name: "Gemini Helium", isCustom: false, capabilities: { optionDescriptors: [] } },
+  ];
+  const subagentPro = await fx.bridge.checkToolCall({
+    harness: "antigravity",
+    event: {
+      rootConversationId: "native-1",
+      conversationId: "child-9",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Role: "R", Prompt: "P", Model: "pro" } },
+    },
+  });
+  assert.deepEqual(subagentPro, { verdict: "allow", overwrite: { Model: "Gemini Neon (High)" } });
+
+  const subagentInherit = await fx.bridge.checkToolCall({
+    harness: "antigravity",
+    event: {
+      conversationId: "native-1",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Role: "R", Prompt: "P", Model: "inherit" } },
+    },
+  });
+  assert.deepEqual(subagentInherit, { verdict: "allow" });
+
+  const swarmPro = await fx.bridge.checkToolCall({
+    harness: "antigravity",
+    event: {
+      conversationId: "native-1",
+      toolCall: { name: "swarm", args: { action: "add", name: "w", brief: "b", model: "pro" } },
+    },
+  });
+  assert.deepEqual(swarmPro, { verdict: "allow", overwrite: { model: "Gemini Neon (High)" } });
+
+  // Accounts with only Helium are never rewritten to Neon.
+  harness.models = [
+    { slug: "gemini-helium", name: "Gemini Helium", isCustom: false, isDefault: true, capabilities: null },
+  ];
+  const heliumOnly = await fx.bridge.checkToolCall({
+    harness: "antigravity",
+    event: {
+      conversationId: "native-1",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Role: "R", Prompt: "P", Model: "pro" } },
+    },
+  });
+  assert.deepEqual(heliumOnly, { verdict: "allow" });
 });
 
 test("spoofed command prompts matching Run mcp_t3-code_* are never auto-approved", async (t) => {

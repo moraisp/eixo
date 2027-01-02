@@ -19,6 +19,7 @@ const FETCHER = `${appHome()}/mods/eixo_viewer/fetch.py`;
 const OPEN_LABEL = "eixo.open";
 const ACK_LABEL = "eixo.ack";
 const SPEEDS = [1.0, 0.5, 0.25];
+const AUDIO_SPEEDS = [1.0, 1.25, 1.5, 2.0, 0.75, 0.5];
 
 function fmtBytes(n) {
   if (!n || n <= 0) return "";
@@ -163,6 +164,22 @@ export default class EixoViewer extends View {
     this.scrubDrag = null;
     this.scrubW = 240;
 
+    // Audio playback state
+    this.audioPlaying = false;
+    this.audioPos = 0;
+    this.audioStartedAt = 0;
+    this.audioStartOffset = 0;
+    this.audioPid = null;
+    this.audioRepeat = false;
+    this.audioSpeedIdx = 0;
+    this.audioTimer = null;
+    this.audioGen = 0;
+    this.audioTickCount = 0;
+    this.audioChecking = false;
+    this.audioScrubW = 260;
+    this.audioWaveW = 640;
+    this.audioScrubDrag = null;
+
     // Viewport / zoom / pan state (for images, videos, PDF pages, HTML snapshots)
     this.viewW = 960;
     this.viewH = 640;
@@ -257,6 +274,7 @@ export default class EixoViewer extends View {
   close() {
     this.closed = true;
     this.resolvingInitial = false;
+    this.stopAudio();
     this.stopTimers();
     this.releaseEditor();
   }
@@ -325,9 +343,15 @@ export default class EixoViewer extends View {
     this.pollTimer = null;
   }
 
+  stopAudioTimer() {
+    this.audioTimer?.cancel?.();
+    this.audioTimer = null;
+  }
+
   stopTimers() {
     this.stopPlayTimer();
     this.stopPollTimer();
+    this.stopAudioTimer();
   }
 
   docKind() {
@@ -340,6 +364,10 @@ export default class EixoViewer extends View {
 
   isVideo() {
     return this.docKind() === "video";
+  }
+
+  isAudio() {
+    return this.docKind() === "audio";
   }
 
   isPdf() {
@@ -516,6 +544,189 @@ export default class EixoViewer extends View {
     }
   }
 
+  audioCurrentSecs() {
+    const dur = Number(this.asset?.duration || 0);
+    let raw = this.audioPos;
+    if (this.audioPlaying && !this.audioScrubDrag && this.audioStartedAt > 0) {
+      const speed = AUDIO_SPEEDS[this.audioSpeedIdx] || 1.0;
+      const elapsed = Math.max(0, (Date.now() - this.audioStartedAt) / 1000) * speed;
+      raw = this.audioStartOffset + elapsed;
+    }
+    return dur > 0 ? clamp(raw, 0, dur) : Math.max(0, raw);
+  }
+
+  stopAudio({ resetPos = false } = {}) {
+    this.audioGen++;
+    this.stopAudioTimer();
+    this.audioChecking = false;
+    this.audioPos = resetPos ? 0 : this.audioCurrentSecs();
+    this.audioStartOffset = this.audioPos;
+    this.audioStartedAt = 0;
+    this.audioPlaying = false;
+    const pid = this.audioPid;
+    this.audioPid = null;
+    if (pid) {
+      exec("python3", [FETCHER, "audio-stop", "--pid", String(pid)], { timeout: 5000 }).catch(() => {});
+    }
+  }
+
+  startAudioTimer(cx, gen) {
+    this.stopAudioTimer();
+    this.audioTickCount = 0;
+    this.audioTimer = cx.timer.every(80, (cx) => {
+      if (this.closed || gen !== this.audioGen || !this.audioPlaying || !this.isAudio()) {
+        this.stopAudioTimer();
+        return;
+      }
+      if (this.audioScrubDrag) return;
+      const dur = Number(this.asset?.duration || 0);
+      const cur = this.audioCurrentSecs();
+      // Let audio-status (`!data.alive`) end playback naturally so buffering latency doesn't clip
+      // the tail; only force-stop as a safety net well past the reported duration.
+      if (dur > 0 && cur >= dur + 2.0) {
+        if (this.audioRepeat) {
+          this.startAudioAt(0, cx);
+        } else {
+          this.stopAudio({ resetPos: true });
+          this.notifyView(cx);
+        }
+        return;
+      }
+      this.audioTickCount++;
+      if (this.audioPid && !this.audioChecking && this.audioTickCount % 5 === 0) {
+        const pid = this.audioPid;
+        this.audioChecking = true;
+        cx.spawn(async (cx) => {
+          try {
+            const res = await exec("python3", [FETCHER, "audio-status", "--pid", String(pid)], { timeout: 4000 });
+            if (this.closed || gen !== this.audioGen) return;
+            const data = this.parseFetchResult(res, "");
+            if (data.ok && !data.alive) {
+              this.audioPid = null;
+              if (this.audioRepeat) {
+                this.startAudioAt(0, cx);
+              } else {
+                this.audioPlaying = false;
+                this.audioPos = 0;
+                this.audioStartOffset = 0;
+                this.audioStartedAt = 0;
+                this.stopAudioTimer();
+                this.notifyView(cx);
+              }
+            }
+          } catch {
+          } finally {
+            this.audioChecking = false;
+          }
+        });
+      }
+      this.notifyView(cx);
+    });
+  }
+
+  startAudioAt(posSecs, cx) {
+    if (!this.isAudio()) return;
+    const src = this.asset?.audio_local || this.asset?.orig_abs;
+    if (!src) return;
+    const dur = Number(this.asset?.duration || 0);
+    const startPos = dur > 0 ? clamp(posSecs, 0, Math.max(0, dur - 0.05)) : Math.max(0, posSecs);
+    const speed = AUDIO_SPEEDS[this.audioSpeedIdx] || 1.0;
+
+    this.audioPid = null;
+    this.stopAudioTimer();
+    this.audioChecking = false;
+    const gen = ++this.audioGen;
+    this.audioPos = startPos;
+    this.audioStartOffset = startPos;
+    this.audioStartedAt = Date.now();
+    this.audioPlaying = true;
+    this.statusMsg = "";
+    this.notifyView(cx);
+
+    const args = [
+      FETCHER,
+      "audio-play",
+      `--src=${src}`,
+      `--start=${startPos.toFixed(2)}`,
+      `--speed=${speed.toFixed(2)}`,
+    ];
+    if (this.path) args.push(`--path=${this.path}`);
+    if (this.machine) args.push(`--machine=${this.machine}`);
+    // `fetch.py audio-play` stops any prior player under lock before spawning the new one.
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec("python3", args, { timeout: 10000 });
+        const data = this.parseFetchResult(res, "Audio playback failed");
+        if (this.closed || gen !== this.audioGen) {
+          if (data?.pid) {
+            exec("python3", [FETCHER, "audio-stop", "--pid", String(data.pid)], { timeout: 5000 }).catch(() => {});
+          }
+          return;
+        }
+        if (!data.ok || !data.pid) {
+          this.audioPlaying = false;
+          this.audioStartedAt = 0;
+          this.statusMsg = data.error || "Audio playback unavailable";
+          this.notifyView(cx);
+          return;
+        }
+        this.audioPid = data.pid;
+        this.audioStartedAt = Date.now();
+        this.startAudioTimer(cx, gen);
+        this.notifyView(cx);
+      } catch (err) {
+        if (this.closed || gen !== this.audioGen) return;
+        this.audioPlaying = false;
+        this.audioStartedAt = 0;
+        this.statusMsg = String(err?.message || err);
+        this.notifyView(cx);
+      }
+    });
+  }
+
+  toggleAudioPlay(cx) {
+    if (!this.isAudio()) return;
+    if (this.audioPlaying) {
+      this.stopAudio();
+      this.notifyView(cx);
+    } else {
+      const dur = Number(this.asset?.duration || 0);
+      const start = dur > 0 && this.audioPos >= dur - 0.1 ? 0 : this.audioPos;
+      this.startAudioAt(start, cx);
+    }
+  }
+
+  seekAudioBy(deltaSecs, cx) {
+    if (!this.isAudio()) return;
+    const dur = Number(this.asset?.duration || 0);
+    const cur = this.audioCurrentSecs();
+    const next = dur > 0 ? clamp(cur + deltaSecs, 0, dur) : Math.max(0, cur + deltaSecs);
+    this.audioPos = next;
+    this.audioStartOffset = next;
+    if (this.audioPlaying) {
+      this.startAudioAt(next, cx);
+    } else {
+      this.notifyView(cx);
+    }
+  }
+
+  toggleAudioRepeat(cx) {
+    if (!this.isAudio()) return;
+    this.audioRepeat = !this.audioRepeat;
+    this.notifyView(cx);
+  }
+
+  cycleAudioSpeed(cx) {
+    if (!this.isAudio()) return;
+    const cur = this.audioCurrentSecs();
+    this.audioSpeedIdx = (this.audioSpeedIdx + 1) % AUDIO_SPEEDS.length;
+    if (this.audioPlaying) {
+      this.startAudioAt(cur, cx);
+    } else {
+      this.notifyView(cx);
+    }
+  }
+
   goToPdfPage(targetPage, cx) {
     if (!this.isPdf() || this.pageLoading || !this.asset?.pdf_local) return;
     const total = Math.max(1, Number(this.asset.page_count || 1));
@@ -638,6 +849,7 @@ export default class EixoViewer extends View {
 
   loadAsset(cx, { notify = true } = {}) {
     const seq = ++this.loadSeq;
+    this.stopAudio({ resetPos: true });
     this.stopTimers();
     this.releaseEditor();
     this.asset = null;
@@ -651,6 +863,10 @@ export default class EixoViewer extends View {
     this.readyFrames = 1;
     this.estFrames = 1;
     this.videoDone = true;
+    this.audioPos = 0;
+    this.audioStartOffset = 0;
+    this.audioStartedAt = 0;
+    this.audioPlaying = false;
     if (notify) this.notifyView(cx);
 
     if (!this.path && !this.before && !this.after) {
@@ -701,6 +917,8 @@ export default class EixoViewer extends View {
           this.playing = true;
           this.startPlayTimer(cx);
           if (!this.videoDone) this.startVideoPoll(cx);
+        } else if (dk === "audio") {
+          this.startAudioAt(0, cx);
         }
         if (this.showsImageCanvas() && this.hasSized) this.applyFit();
         this.notifyView(cx);
@@ -777,6 +995,8 @@ export default class EixoViewer extends View {
   }
 
   closeSelf() {
+    this.closed = true;
+    this.stopAudio();
     this.stopTimers();
     this.releaseEditor();
     const id = this.overlayId ?? props()?.overlay;
@@ -840,6 +1060,32 @@ export default class EixoViewer extends View {
     }
     if (k === "o" && plainKey) {
       this.openNative(cx);
+      return;
+    }
+    if (this.isAudio()) {
+      if (k === "space") {
+        cx.stop_propagation();
+        this.toggleAudioPlay(cx);
+        return;
+      }
+      if (k === "left" || k === "h") {
+        cx.stop_propagation();
+        this.seekAudioBy(-5, cx);
+        return;
+      }
+      if (k === "right" || k === "l") {
+        cx.stop_propagation();
+        this.seekAudioBy(+5, cx);
+        return;
+      }
+      if (k === "r" && plainKey) {
+        this.toggleAudioRepeat(cx);
+        return;
+      }
+      if (k === "0") {
+        this.startAudioAt(0, cx);
+        return;
+      }
       return;
     }
     if (this.isPdf()) {
@@ -989,6 +1235,88 @@ export default class EixoViewer extends View {
       .child(btn("eixo-viewer-vid-speed", `${speed}×`, (_e, cx) => this.cycleSpeed(cx)));
   }
 
+  renderAudioBar(t, btn) {
+    const dur = Number(this.asset?.duration || 0);
+    const cur = this.audioCurrentSecs();
+    const frac = dur > 0 ? clamp(cur / dur, 0, 1) : 0;
+    const fillW = Math.max(0, Math.round(this.audioScrubW * frac));
+    const knobX = clamp(fillW - 5, 0, Math.max(0, this.audioScrubW - 10));
+    const speed = AUDIO_SPEEDS[this.audioSpeedIdx] || 1.0;
+
+    return h_flex()
+      .items_center()
+      .gap(8)
+      .px(14)
+      .py(7)
+      .border_t_1()
+      .border_color(t.border)
+      .bg(t.surface ?? t.chrome)
+      .child(btn("eixo-viewer-aud-play", this.audioPlaying ? "|| Pause" : "> Play", (_e, cx) => this.toggleAudioPlay(cx), { primary: !this.audioPlaying }))
+      .child(btn("eixo-viewer-aud-back", "-5s", (_e, cx) => this.seekAudioBy(-5, cx)))
+      .child(btn("eixo-viewer-aud-fwd", "+5s", (_e, cx) => this.seekAudioBy(+5, cx)))
+      .child(
+        div()
+          .id("eixo-viewer-aud-scrub")
+          .relative()
+          .flex_1()
+          .min_w(80)
+          .h(20)
+          .flex()
+          .items_center()
+          .cursor_pointer()
+          .on_size_change((size, cx) => {
+            const z = settings()?.zoom || 1;
+            const w = Math.max(60, Math.round(size.width / z));
+            if (Math.abs(w - this.audioScrubW) > 2) {
+              this.audioScrubW = w;
+              cx.notify();
+            }
+          })
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            this.handle.focus();
+            if (dur <= 0) return;
+            const z = settings()?.zoom || 1;
+            const barX = e.bounds ? e.bounds.x / z : 0;
+            const barW = e.bounds ? Math.max(1, e.bounds.width / z) : this.audioScrubW;
+            const nextFrac = clamp((e.position.x / z - barX) / barW, 0, 1);
+            const nextPos = nextFrac * dur;
+            this.audioScrubDrag = { barX, barW, wasPlaying: this.audioPlaying };
+            this.audioPos = nextPos;
+            this.audioStartOffset = nextPos;
+            cx.notify();
+          })
+          .child(
+            div()
+              .relative()
+              .w_full()
+              .h(6)
+              .rounded(3)
+              .bg(t.raised)
+              .overflow_hidden()
+              .child(div().absolute().left(0).top(0).h(6).w(fillW).bg(t.accent ?? "#89b4fa"))
+          )
+          .child(
+            div()
+              .absolute()
+              .left(knobX)
+              .top(5)
+              .size(10)
+              .rounded(5)
+              .bg(t.foreground)
+          )
+      )
+      .child(
+        div()
+          .text_xs()
+          .text_color(t.muted)
+          .flex_none()
+          .child(dur > 0 ? `${fmtSec(cur)} / ${fmtSec(dur)}` : fmtSec(cur))
+      )
+      .child(btn("eixo-viewer-aud-loop", this.audioRepeat ? "Loop: On" : "Loop", (_e, cx) => this.toggleAudioRepeat(cx), { active: this.audioRepeat }))
+      .child(btn("eixo-viewer-aud-speed", `${speed}×`, (_e, cx) => this.cycleAudioSpeed(cx)));
+  }
+
   renderPdfBar(t, btn) {
     const cur = Number(this.asset?.page || 1);
     const total = Math.max(1, Number(this.asset?.page_count || 1));
@@ -1049,6 +1377,98 @@ export default class EixoViewer extends View {
         .child(div().text_xs().text_color(t.muted).child(this.error));
     }
 
+    if (this.isAudio()) {
+      const dur = Number(this.asset?.duration || 0);
+      const cur = this.audioCurrentSecs();
+      const frac = dur > 0 ? clamp(cur / dur, 0, 1) : 0;
+      const playheadX = Math.max(0, Math.round(this.audioWaveW * frac));
+      const codec = (this.asset?.codec || "").toUpperCase();
+      const sr = this.asset?.sample_rate ? `${(this.asset.sample_rate / 1000).toFixed(1)} kHz` : "";
+      const ch = this.asset?.channels === 1 ? "Mono" : this.asset?.channels === 2 ? "Stereo" : this.asset?.channels ? `${this.asset.channels}ch` : "";
+      const br = this.asset?.bit_rate ? `${Math.round(this.asset.bit_rate / 1000)} kbps` : "";
+      const details = [codec, sr, ch, br, dur > 0 ? fmtSec(dur) : "", fmtBytes(this.asset?.size)].filter(Boolean).join(" · ");
+
+      return v_flex()
+        .flex_1()
+        .min_h(0)
+        .items_center()
+        .justify_center()
+        .gap(16)
+        .p(28)
+        .bg(t.background)
+        .child(
+          v_flex()
+            .w_full()
+            .max_w(880)
+            .gap(12)
+            .p(20)
+            .rounded(12)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface ?? t.chrome ?? t.background)
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .child(div().text_sm().font_semibold().text_color(t.foreground).truncate().child(this.title || this.asset?.name || "Audio"))
+                .child(
+                  div()
+                    .px(7)
+                    .py(2)
+                    .rounded(4)
+                    .bg(t.raised)
+                    .text_xs()
+                    .text_color(this.audioPlaying ? (t.done ?? t.accent ?? t.foreground) : t.muted)
+                    .flex_none()
+                    .child(this.audioPlaying ? "Playing" : "Paused")
+                )
+            )
+            .when(Boolean(this.asset?.rel), (el) =>
+              el.child(
+                div()
+                  .id("eixo-viewer-aud-wave")
+                  .relative()
+                  .w_full()
+                  .h(180)
+                  .rounded(8)
+                  .border_1()
+                  .border_color(t.border)
+                  .overflow_hidden()
+                  .cursor_pointer()
+                  .on_size_change((size, cx) => {
+                    const z = settings()?.zoom || 1;
+                    const w = Math.max(80, Math.round(size.width / z));
+                    if (Math.abs(w - this.audioWaveW) > 2) {
+                      this.audioWaveW = w;
+                      cx.notify();
+                    }
+                  })
+                  .on_mouse_down("left", (e, cx) => {
+                    cx.stop_propagation();
+                    this.handle.focus();
+                    if (dur <= 0) return;
+                    const z = settings()?.zoom || 1;
+                    const barX = e.bounds ? e.bounds.x / z : 0;
+                    const barW = e.bounds ? Math.max(1, e.bounds.width / z) : this.audioWaveW;
+                    const nextFrac = clamp((e.position.x / z - barX) / barW, 0, 1);
+                    const nextPos = nextFrac * dur;
+                    this.audioScrubDrag = { barX, barW, wasPlaying: this.audioPlaying };
+                    this.audioPos = nextPos;
+                    this.audioStartOffset = nextPos;
+                    cx.notify();
+                  })
+                  .child(image(this.asset.rel).absolute().inset_0().w_full().h_full())
+                  .when(playheadX > 0, (wbox) =>
+                    wbox.child(div().absolute().left(0).top(0).bottom(0).w(playheadX).bg(t.accent ?? "#89b4fa").opacity(0.14))
+                  )
+                  .child(div().absolute().left(clamp(playheadX, 0, Math.max(0, this.audioWaveW - 2))).top(0).bottom(0).w(2).bg(t.accent ?? "#89b4fa"))
+              )
+            )
+            .child(div().text_xs().text_color(t.muted).child(details))
+        );
+    }
+
     if (this.isBinary()) {
       return v_flex()
         .flex_1()
@@ -1076,6 +1496,106 @@ export default class EixoViewer extends View {
     if (this.isMarkdown() && this.viewMode === "rendered") {
       const mdText = this.asset?.text || "";
       const mdId = `eixo-viewer-md-${this.loadSeq}-${this.asset?.name || "doc"}`;
+      const segs = Array.isArray(this.asset?.md_segments) ? this.asset.md_segments : null;
+      if (segs && segs.some((seg) => seg.type === "mermaid")) {
+        const monoFont = s?.font_family || undefined;
+        const monoSize = Math.max(11, (s?.font_size || 13) - 1);
+        const uiSize = s?.ui_font_size || 14;
+        const toneColor = (tone) => {
+          switch (tone) {
+            case "magenta": return t.ansi5 ?? t.accent ?? t.foreground;
+            case "green": return t.ansi2 ?? t.foreground;
+            case "blue": return t.ansi4 ?? t.accent ?? t.foreground;
+            case "orange": return t.ansi1 ?? t.ansi3 ?? t.accent ?? t.foreground;
+            case "yellow": return t.ansi3 ?? t.foreground;
+            case "cyan": return t.ansi6 ?? t.accent ?? t.foreground;
+            case "accent": return t.accent ?? t.ansi4 ?? t.foreground;
+            case "border": return t.border ?? t.muted ?? t.foreground;
+            case "muted": return t.muted ?? t.dim ?? t.foreground;
+            case "none": return t.foreground;
+            default: return t.foreground;
+          }
+        };
+        const contrastOn = (hex) => {
+          if (typeof hex !== "string" || !/^#[0-9a-fA-F]{6}$/.test(hex)) return t.foreground;
+          const r = parseInt(hex.slice(1, 3), 16);
+          const g = parseInt(hex.slice(3, 5), 16);
+          const b = parseInt(hex.slice(5, 7), 16);
+          return (r * 299 + g * 587 + b * 114) / 1000 >= 128 ? "#10121c" : "#f5f5fa";
+        };
+        const children = segs.map((seg, idx) => {
+          if (seg.type === "mermaid" && Array.isArray(seg.rows)) {
+            const label = seg.kind ? `mermaid · ${seg.kind}` : "mermaid";
+            const rowEls = seg.rows.map((row) =>
+              h_flex()
+                .flex_shrink_0()
+                .children(
+                  row.length === 0
+                    ? [div().when(Boolean(monoFont), (el) => el.font_family(monoFont)).text_size(monoSize).child(" ")]
+                    : row.map((sp) => {
+                        let el = div()
+                          .flex_shrink_0()
+                          .whitespace_nowrap()
+                          .when(Boolean(monoFont), (el) => el.font_family(monoFont))
+                          .text_size(monoSize)
+                          .text_color(sp.fg || (sp.bg ? contrastOn(sp.bg) : toneColor(sp.tone)));
+                        if (sp.bg) el = el.bg(sp.bg);
+                        if (sp.bold) el = el.font_bold();
+                        if (sp.italic) el = el.italic();
+                        return el.child(sp.text);
+                      })
+                )
+            );
+            return div()
+              .flex_shrink_0()
+              .rounded(8)
+              .bg(t.surface ?? t.chrome ?? t.background)
+              .border_1()
+              .border_color(t.border)
+              .overflow_hidden()
+              .child(
+                div()
+                  .px(12)
+                  .py(6)
+                  .border_b_1()
+                  .border_color(t.border)
+                  .text_xs()
+                  .text_color(t.muted)
+                  .child(label)
+              )
+              .child(
+                div()
+                  .id(`eixo-viewer-mmd-${this.loadSeq}-${idx}`)
+                  .overflow_x_scrollbar()
+                  .p(14)
+                  .child(v_flex().gap(0).children(rowEls))
+              );
+          }
+          const chunk = (seg.text || "").trim();
+          if (!chunk) return null;
+          return div()
+            .flex_shrink_0()
+            .w_full()
+            .child(
+              TextView.markdown(`${mdId}-seg-${idx}`, chunk)
+                .selectable(true)
+                .on_link_click((url, cx) => this.handleMarkdownLink(url, cx))
+                .text_color(t.foreground)
+                .text_size(uiSize)
+            );
+        }).filter(Boolean);
+
+        return v_flex()
+          .id("eixo-viewer-md-scroll")
+          .flex_1()
+          .min_w(0)
+          .min_h(0)
+          .bg(t.background)
+          .overflow_y_scrollbar()
+          .gap(16)
+          .p(24)
+          .children(children);
+      }
       return div()
         .id("eixo-viewer-md-scroll")
         .flex_1()
@@ -1243,6 +1763,8 @@ export default class EixoViewer extends View {
 
     const modeLabel = this.isVideo()
       ? "Video"
+      : this.isAudio()
+      ? "Audio"
       : this.isPdf()
       ? `PDF · ${this.asset?.page || 1}/${this.asset?.page_count || 1}`
       : this.isHtml()
@@ -1284,6 +1806,8 @@ export default class EixoViewer extends View {
 
     const hintText = this.isVideo()
       ? "Space play/pause · ,/. step · Scroll zoom · Drag pan"
+      : this.isAudio()
+      ? "Space play/pause · ←/→ seek ±5s · r loop · d download · o open native"
       : this.isPdf()
       ? "PgUp/PgDn pages · Scroll zoom · Drag pan · 0 Fit · 1 1:1"
       : this.isHtml()
@@ -1309,6 +1833,23 @@ export default class EixoViewer extends View {
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
       .on_window_mouse_move((e, cx) => {
         const z = settings()?.zoom || 1;
+        if (this.audioScrubDrag) {
+          if (e.pressed_button !== "left") {
+            const wasPlaying = this.audioScrubDrag.wasPlaying;
+            this.audioScrubDrag = null;
+            if (wasPlaying) this.startAudioAt(this.audioPos, cx);
+            else cx.notify();
+            return;
+          }
+          const dur = Number(this.asset?.duration || 0);
+          if (dur > 0) {
+            const frac = clamp((e.position.x / z - this.audioScrubDrag.barX) / this.audioScrubDrag.barW, 0, 1);
+            this.audioPos = frac * dur;
+            this.audioStartOffset = this.audioPos;
+            cx.notify();
+          }
+          return;
+        }
         if (this.scrubDrag) {
           if (e.pressed_button !== "left") {
             this.scrubDrag = null;
@@ -1330,6 +1871,13 @@ export default class EixoViewer extends View {
         cx.notify();
       })
       .on_window_mouse_up("left", (_e, cx) => {
+        if (this.audioScrubDrag) {
+          const wasPlaying = this.audioScrubDrag.wasPlaying;
+          this.audioScrubDrag = null;
+          if (wasPlaying) this.startAudioAt(this.audioPos, cx);
+          else cx.notify();
+          return;
+        }
         if (this.drag || this.scrubDrag) {
           this.drag = null;
           this.scrubDrag = null;
@@ -1415,6 +1963,8 @@ export default class EixoViewer extends View {
       .child(this.renderBody(t))
       // Video playback bar
       .when(!this.loading && !this.error && this.isVideo(), (el) => el.child(this.renderVideoBar(t, btn)))
+      // Audio playback bar
+      .when(!this.loading && !this.error && this.isAudio(), (el) => el.child(this.renderAudioBar(t, btn)))
       // PDF pagination bar (when multi-page)
       .when(!this.loading && !this.error && this.isPdf() && Number(this.asset?.page_count || 1) > 1, (el) =>
         el.child(this.renderPdfBar(t, btn))

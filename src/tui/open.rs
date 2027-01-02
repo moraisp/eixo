@@ -14,28 +14,31 @@ impl Drop for TempFileGuard {
 
 pub(super) fn copy_text_everywhere(text: &str, proto: &TerminalProto) {
     proto.copy_clipboard(text);
-    let owned = text.to_string();
-    std::thread::spawn(move || {
-        let spawned = std::process::Command::new("wl-copy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .or_else(|_| {
-                std::process::Command::new("xclip")
-                    .args(["-selection", "clipboard"])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-            });
-        if let Ok(mut child) = spawned {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(owned.as_bytes());
+    #[cfg(not(test))]
+    {
+        let owned = text.to_string();
+        std::thread::spawn(move || {
+            let spawned = std::process::Command::new("wl-copy")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .or_else(|_| {
+                    std::process::Command::new("xclip")
+                        .args(["-selection", "clipboard"])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                });
+            if let Ok(mut child) = spawned {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(owned.as_bytes());
+                }
+                let _ = child.wait();
             }
-            let _ = child.wait();
-        }
-    });
+        });
+    }
 }
 
 pub(super) fn read_doc_capped(path: &Path) -> Result<String, String> {
@@ -534,6 +537,40 @@ pub(super) fn doc_modal_copy_scp_action(app: &mut AppState, proto: &TerminalProt
     let cmd = build_scp_command(Path::new(&path_str));
     copy_text_everywhere(&cmd, proto);
     app.set_toast("Copied scp command via OSC 52 / wl-copy");
+}
+
+pub(super) fn doc_modal_share_media_action(app: &mut AppState, proto: &TerminalProto) {
+    let (kind, path, mime) = match &app.doc_mode {
+        DocViewerMode::Media {
+            kind, path, mime, ..
+        } if kind == "audio" || kind == "video" => (kind.clone(), path.clone(), mime.clone()),
+        _ => return,
+    };
+    match media_share::share_media_file(Path::new(&path), &kind, &app.doc_title, &mime) {
+        Ok(link) => {
+            copy_text_everywhere(&link.url, proto);
+            let qr_lines = generate_qr_lines(&link.url).unwrap_or_default();
+            let action = if kind == "video" { "Watch" } else { "Listen" };
+            app.doc_title = format!("{action} · {}", app.doc_title);
+            app.doc_path = None;
+            app.doc_is_diff = false;
+            app.doc_target_line = None;
+            app.doc_show_html_source = false;
+            app.doc_scroll = 0;
+            app.doc_content = link.url.clone();
+            app.doc_mode = DocViewerMode::Url {
+                url: link.url,
+                qr_lines,
+            };
+            app.overlay = Overlay::DocDiff;
+            if link.is_tailscale {
+                app.set_toast("Tailscale stream URL copied (OSC 52) — open on phone");
+            } else {
+                app.set_toast("Stream URL copied (OSC 52)");
+            }
+        }
+        Err(e) => app.set_toast(format!("Could not start media stream: {e}")),
+    }
 }
 
 /// What git sees as changed in `cwd`: the diff, and the names of new files.

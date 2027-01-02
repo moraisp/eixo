@@ -79,7 +79,7 @@ test("t3AcpPromptWithInstructions emits only interaction mode and memoizes uncha
     prompt: "Hello",
     state: defaultState,
   });
-  assert.ok(first.startsWith("<t3_code_instructions>\n"));
+  assert.ok(first.startsWith("<eixo_instructions>\n"));
   assert.ok(first.includes("## Interaction mode: Default"));
   assert.ok(first.includes("<user_request>\nHello\n</user_request>"));
   assertNoUnimplementedReferences(first, "ACP default prompt");

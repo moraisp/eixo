@@ -182,8 +182,6 @@ impl Ui {
                     app.overlay_selected = 0;
                     app.picker_effort = app.effort.clone();
                     app.picker_speed = app.speed.clone();
-                    app.picker_orchestrator =
-                        normalized_orchestrator_config(app, &app.orchestrator);
                     sync_picker_effort_for_selected(app);
                     app.unlock_first_queued_to_composer();
                     app.set_toast("Multiple models match — choose one");
@@ -502,15 +500,6 @@ impl Ui {
                 if let Some(s) = v.get("speed") {
                     app.speed = s.as_str().map(String::from);
                 }
-                if let Some(orch) = v.get("orchestrator") {
-                    if !orch.is_null() {
-                        if let Ok(parsed) =
-                            serde_json::from_value::<OrchestratorConfig>(orch.clone())
-                        {
-                            app.orchestrator = parsed;
-                        }
-                    }
-                }
                 if let Some(desc) = v.get("optionDescriptors") {
                     if let Ok(parsed) = serde_json::from_value(desc.clone()) {
                         app.option_descriptors = parsed;
@@ -524,8 +513,6 @@ impl Ui {
                         app.overlay_selected = 0;
                         app.picker_effort = app.effort.clone();
                         app.picker_speed = app.speed.clone();
-                        app.picker_orchestrator =
-                            normalized_orchestrator_config(app, &app.orchestrator);
                         sync_picker_effort_for_selected(app);
                     }
                 }

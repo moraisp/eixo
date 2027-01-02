@@ -219,6 +219,7 @@ impl Ui {
                     pressed_hit: None,
                     pressed_timeline_hit: None,
                     suppress_up: false,
+                    selection_created: false,
                 };
                 if let Some(ref areas) = last_areas {
                     if areas
@@ -245,7 +246,6 @@ impl Ui {
                                             UiHit::OverlayItem(_)
                                                 | UiHit::OverlayToggleHandoff
                                                 | UiHit::OverlayCycleEffort
-                                                | UiHit::OverlayCycleRoleModel
                                                 | UiHit::OverlayCycleSpeed
                                                 | UiHit::OverlayApplyModel
                                                 | UiHit::OverlaySetDefaultModel
@@ -281,6 +281,7 @@ impl Ui {
                                                 | UiHit::OverlayClose
                                                 | UiHit::OverlayOpenDocExternal
                                                 | UiHit::OverlayCopyDocScp
+                                                | UiHit::OverlayShareMedia
                                                 | UiHit::OverlayToggleHtmlSource
                                                 | UiHit::OverlayOpenDocLink(_)
                                                 | UiHit::OverlayDocScroll(_)
@@ -495,12 +496,14 @@ impl Ui {
                                     crate::ui::timeline::word_range_at_col(line_txt, rel_col)
                                 {
                                     app.set_timeline_selection((doc_line, ws), (doc_line, we));
+                                    ds.selection_created = true;
                                 }
                             }
                             ds.suppress_up = true;
                         } else if click_count >= 3 {
                             if doc_line < areas.timeline_plain_lines.len() {
                                 app.set_timeline_selection((doc_line, 0), (doc_line, usize::MAX));
+                                ds.selection_created = true;
                             }
                             ds.suppress_up = true;
                         }
@@ -528,6 +531,7 @@ impl Ui {
                                 );
                                 app.set_composer_selection(ws, we);
                                 app.composer_cursor = we;
+                                ds.selection_created = true;
                                 ds.suppress_up = true;
                             } else if click_count >= 3 {
                                 let (ls, le) = crate::ui::composer::line_byte_range_at(
@@ -536,6 +540,7 @@ impl Ui {
                                 );
                                 app.set_composer_selection(ls, le);
                                 app.composer_cursor = le;
+                                ds.selection_created = true;
                                 ds.suppress_up = true;
                             }
                         }
@@ -595,6 +600,7 @@ impl Ui {
                                 as usize;
                             if ds.dragged {
                                 app.set_timeline_selection(anchor, (doc_line, rel_col));
+                                ds.selection_created = true;
                             }
                         }
                     } else if ds.started_in_composer && !ds.suppress_up {
@@ -629,6 +635,7 @@ impl Ui {
                                 if ds.dragged {
                                     app.composer_cursor = byte;
                                     app.set_composer_selection(anchor, byte);
+                                    ds.selection_created = true;
                                 }
                             }
                         }
@@ -680,6 +687,14 @@ impl Ui {
                     return;
                 };
                 if ds.dragged || ds.suppress_up {
+                    if ds.selection_created && app.settings.auto_copy_on_selection {
+                        if let Some(n) = copy_active_selection(app, last_areas, proto) {
+                            app.set_toast(format!(
+                                "Copied {n} char{}",
+                                if n == 1 { "" } else { "s" }
+                            ));
+                        }
+                    }
                     return;
                 }
                 if let Some(ref areas) = last_areas {
@@ -696,19 +711,6 @@ impl Ui {
                                         app.harness_carry_context = !app.harness_carry_context;
                                     }
                                     UiHit::OverlayCycleEffort => cycle_picker_effort(app, true),
-                                    UiHit::OverlayCycleRoleModel => {
-                                        match selected_picker_row(app) {
-                                            Some(ModelPickerRow::Orchestrator { .. }) => {
-                                                cycle_picker_orchestrator_model(app, true, true);
-                                            }
-                                            Some(ModelPickerRow::OrchestratorExecutor {
-                                                ..
-                                            }) => {
-                                                cycle_picker_orchestrator_model(app, false, true);
-                                            }
-                                            _ => {}
-                                        }
-                                    }
                                     UiHit::OverlayCycleSpeed => cycle_picker_speed(app),
                                     UiHit::OverlayApplyModel => {
                                         apply_model_picker_selection(app, client, tx);
@@ -792,6 +794,9 @@ impl Ui {
                                     }
                                     UiHit::OverlayCopyDocScp => {
                                         doc_modal_copy_scp_action(app, proto);
+                                    }
+                                    UiHit::OverlayShareMedia => {
+                                        doc_modal_share_media_action(app, proto);
                                     }
                                     UiHit::OverlayToggleHtmlSource => {
                                         if matches!(&app.doc_mode, DocViewerMode::Media { kind, .. } if kind == "html")

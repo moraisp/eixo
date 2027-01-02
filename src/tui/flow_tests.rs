@@ -1728,6 +1728,41 @@ async fn a_compaction_between_turns_is_seen_and_the_old_size_is_not() {
 }
 
 #[tokio::test]
+async fn provider_thread_rollover_clears_and_persists_native_thread_id() {
+    let id = "flow-cursor-rollover";
+    let mut pane = Pane::ready(id).await;
+    pane.enter("work");
+    let turn = pane.daemon.expect("turn.start").await;
+    pane.daemon.reply(turn.id, json!({ "ok": true }));
+    pane.daemon.event(
+        id,
+        "provider_thread.updated",
+        json!({ "providerThreadId": "pt-1", "nativeThreadId": "agent-old" }),
+    );
+    pane.daemon.event(
+        id,
+        "turn.completed",
+        json!({ "status": "completed", "nativeThreadId": "agent-old" }),
+    );
+    pane.settle().await;
+    assert_eq!(pane.ui.app.native_thread_id.as_deref(), Some("agent-old"));
+    crate::state::history::flush_history_writer_checked().unwrap();
+    let before = crate::state::history::find_session(id).expect("session saved before rollover");
+    assert_eq!(before.native_thread_id.as_deref(), Some("agent-old"));
+
+    pane.daemon.event(
+        id,
+        "provider_thread.updated",
+        json!({ "providerThreadId": null, "nativeThreadId": null }),
+    );
+    pane.settle().await;
+    assert_eq!(pane.ui.app.native_thread_id, None);
+    crate::state::history::flush_history_writer_checked().unwrap();
+    let saved = crate::state::history::find_session(id).expect("session saved after rollover");
+    assert_eq!(saved.native_thread_id, None);
+}
+
+#[tokio::test]
 async fn overlapping_session_requests_preserve_live_state_when_newer_fails() {
     let mut pane = Pane::ready("flow-overlap").await;
     let (client, tx) = (pane.ui.client.clone(), pane.ui.tx.clone());
@@ -3974,4 +4009,87 @@ async fn task_hook_failure_clears_tracking_when_help_is_open_and_preserves_activ
     })
     .await;
     assert!(!pane.ui.app.active_subagent_hooks.contains("sa-fail"));
+}
+
+#[tokio::test]
+async fn auto_copy_on_selection_copies_on_mouse_release_when_enabled() {
+    let mut pane = Pane::ready("flow-auto-copy-selection").await;
+    assert!(pane.ui.app.settings.auto_copy_on_selection);
+
+    pane.ui.app.set_composer_text("hello world");
+    let mut turn = TurnState::new("t1".into(), "alpha beta gamma".into());
+    turn.completed = true;
+    pane.ui.app.turns.push(turn);
+    let _ = pane.draw(100, 30);
+
+    // Drag selection in the composer auto-copies on mouse release.
+    let comp = pane.ui.areas.as_ref().unwrap().composer_text_rect;
+    pane.ui.app.status_toast = None;
+    pane.mouse(MouseEventKind::Down(MouseButton::Left), comp.x, comp.y);
+    pane.mouse(MouseEventKind::Drag(MouseButton::Left), comp.x + 5, comp.y);
+    pane.mouse(MouseEventKind::Up(MouseButton::Left), comp.x + 5, comp.y);
+    assert_eq!(
+        pane.ui.app.selected_composer_text().as_deref(),
+        Some("hello")
+    );
+    assert_eq!(pane.ui.app.active_toast(), Some("Copied 5 chars"));
+
+    // Double-click word selection in the composer auto-copies on release.
+    pane.ui.app.status_toast = None;
+    pane.mouse(MouseEventKind::Down(MouseButton::Left), comp.x + 7, comp.y);
+    pane.mouse(MouseEventKind::Up(MouseButton::Left), comp.x + 7, comp.y);
+    pane.mouse(MouseEventKind::Down(MouseButton::Left), comp.x + 7, comp.y);
+    pane.mouse(MouseEventKind::Up(MouseButton::Left), comp.x + 7, comp.y);
+    assert_eq!(
+        pane.ui.app.selected_composer_text().as_deref(),
+        Some("world")
+    );
+    assert_eq!(pane.ui.app.active_toast(), Some("Copied 5 chars"));
+
+    // Drag selection in the timeline auto-copies on release.
+    let tl = pane.ui.areas.as_ref().unwrap().timeline;
+    let delta_row = (0..tl.height)
+        .find(|&dy| {
+            let line_idx = dy as usize + pane.ui.areas.as_ref().unwrap().scroll_y;
+            pane.ui
+                .areas
+                .as_ref()
+                .unwrap()
+                .timeline_plain_lines
+                .get(line_idx)
+                .is_some_and(|l| l.contains("alpha beta"))
+        })
+        .expect("prompt line visible in timeline");
+    let y = tl.y + delta_row;
+    pane.ui.app.status_toast = None;
+    pane.mouse(MouseEventKind::Down(MouseButton::Left), tl.x, y);
+    pane.mouse(MouseEventKind::Drag(MouseButton::Left), tl.x + 8, y);
+    pane.mouse(MouseEventKind::Up(MouseButton::Left), tl.x + 8, y);
+    assert!(pane.ui.app.timeline_selection_range().is_some());
+    assert!(
+        pane.ui
+            .app
+            .active_toast()
+            .is_some_and(|t| t.starts_with("Copied ")),
+        "expected copy toast after timeline drag, got {:?}",
+        pane.ui.app.active_toast()
+    );
+
+    // Turning the setting off via /settings stops auto-copying while keeping selection.
+    pane.ui.app.clear_selection();
+    pane.enter("/settings auto_copy_on_selection false");
+    assert!(!pane.ui.app.settings.auto_copy_on_selection);
+
+    pane.ui.app.set_composer_text("hello world");
+    let _ = pane.draw(100, 30);
+    let comp = pane.ui.areas.as_ref().unwrap().composer_text_rect;
+    pane.ui.app.status_toast = None;
+    pane.mouse(MouseEventKind::Down(MouseButton::Left), comp.x, comp.y);
+    pane.mouse(MouseEventKind::Drag(MouseButton::Left), comp.x + 5, comp.y);
+    pane.mouse(MouseEventKind::Up(MouseButton::Left), comp.x + 5, comp.y);
+    assert_eq!(
+        pane.ui.app.selected_composer_text().as_deref(),
+        Some("hello")
+    );
+    assert_eq!(pane.ui.app.active_toast(), None);
 }

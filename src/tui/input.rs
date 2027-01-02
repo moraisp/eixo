@@ -131,6 +131,7 @@ pub(super) struct MouseDragState {
     pub(super) pressed_hit: Option<UiHit>,
     pub(super) pressed_timeline_hit: Option<TimelineHit>,
     pub(super) suppress_up: bool,
+    pub(super) selection_created: bool,
 }
 
 /// Adds what was typed to the history, as an older prompt is about to take its place.

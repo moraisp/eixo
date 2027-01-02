@@ -9,12 +9,11 @@ import { ProviderDriverKind, type ServerProviderModel, defaultInstanceIdForDrive
 import {
   ANTIGRAVITY_COLD_FALLBACK_MODELS,
   filterVisibleModels,
-  formatOrchestratorRoleLabel,
-  mergeAntigravityOrchestratorSettingsJson,
-  parseOrchestratorRoleLabel,
+  formatAntigravityModelLabel,
   readDriverModelsCache,
+  resolveAntigravityProSubagentModel,
   resolveModelAndTraits,
-  resolveOrchestratorAcpSlug,
+  rewriteAntigravityProToolArgs,
   selectCheapTitleModelSelection,
   writeDriverModelsCache,
 } from "../src/modelResolver.ts";
@@ -331,35 +330,10 @@ test("modelResolver resolves aliases, effort, speed, and cold-start fallback", (
   assert.equal(agyOrch.effort, null);
   assert.equal(agyOrch.options.length, 0);
 
-  // Orchestrator label formatting, parsing, ACP slug mapping, and settings.json merging.
   assert.equal(
-    formatOrchestratorRoleLabel("gemini-4-neon", "xhigh"),
+    formatAntigravityModelLabel("gemini-4-neon", "xhigh"),
     "Gemini Neon (XHigh)",
   );
-  assert.deepEqual(parseOrchestratorRoleLabel("Gemini Helium (XHigh)"), {
-    model: "gemini-helium",
-    effort: "xhigh",
-  });
-  assert.equal(
-    resolveOrchestratorAcpSlug("gemini-4-carbon", [
-      { slug: "gemini-pro-orchestrator-neon" },
-      { slug: "gemini-pro-orchestrator" },
-    ]),
-    "gemini-pro-orchestrator",
-  );
-  const merged = JSON.parse(
-    mergeAntigravityOrchestratorSettingsJson('{"auth":{"type":"oauth-personal"}}\n', {
-      planner: "Gemini Neon (XHigh)",
-      executor: "Gemini Helium (XHigh)",
-    }),
-  );
-  assert.deepEqual(merged, {
-    auth: { type: "oauth-personal" },
-    orchestrator: {
-      planner: "Gemini Neon (XHigh)",
-      executor: "Gemini Helium (XHigh)",
-    },
-  });
 });
 
 test("Antigravity cold fallback catalog, legacy filtering, and driver-models disk cache", () => {
@@ -644,4 +618,111 @@ test("selectCheapTitleModelSelection downgrades flagship Opus/xhigh to Haiku/min
     { id: "thinking", value: false },
     { id: "fastMode", value: false },
   ]);
+});
+
+test("resolveAntigravityProSubagentModel selects explicit Neon/Carbon labels only when available", () => {
+  const neonOnlyNoDescriptors: ReadonlyArray<ServerProviderModel> = [
+    { slug: "gemini-4-neon", name: "Gemini Neon", isCustom: false, capabilities: { optionDescriptors: [] } },
+    { slug: "gemini-helium", name: "Gemini Helium", isCustom: false, capabilities: { optionDescriptors: [] } },
+  ];
+  assert.equal(resolveAntigravityProSubagentModel(ANTIGRAVITY_COLD_FALLBACK_MODELS), "Gemini Neon (High)");
+  // Sessions opened on Orchestrator/Helium omit thought_level on Neon until selected; still targets High.
+  assert.equal(resolveAntigravityProSubagentModel(neonOnlyNoDescriptors), "Gemini Neon (High)");
+
+  const neonMediumOnly: ReadonlyArray<ServerProviderModel> = [
+    {
+      slug: "gemini-4-neon",
+      name: "Gemini Neon",
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "thought_level",
+            label: "Thinking Level",
+            type: "select",
+            role: "reasoning",
+            currentValue: "medium",
+            options: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium", isDefault: true },
+            ],
+          },
+        ],
+      },
+    },
+  ];
+  assert.equal(resolveAntigravityProSubagentModel(neonMediumOnly), "Gemini Neon (Medium)");
+
+  const carbonOnly: ReadonlyArray<ServerProviderModel> = [
+    { slug: "gemini-4-neon", name: "Gemini Neon", isCustom: false, isLegacy: true, capabilities: null },
+    { slug: "gemini-4-carbon", name: "Gemini Carbon", isCustom: false, capabilities: null },
+  ];
+  assert.equal(resolveAntigravityProSubagentModel(carbonOnly), "Gemini Carbon (High)");
+
+  const heliumOnly: ReadonlyArray<ServerProviderModel> = [
+    { slug: "gemini-helium", name: "Gemini Helium", isCustom: false, isDefault: true, capabilities: null },
+  ];
+  assert.equal(resolveAntigravityProSubagentModel(heliumOnly), null);
+  assert.equal(resolveAntigravityProSubagentModel([]), null);
+});
+
+test("rewriteAntigravityProToolArgs rewrites invoke_subagent and swarm pro aliases without touching other calls", () => {
+  const models = ANTIGRAVITY_COLD_FALLBACK_MODELS;
+
+  assert.deepEqual(
+    rewriteAntigravityProToolArgs("invoke_subagent", { TypeName: "research", Role: "R", Prompt: "P", Model: "pro" }, models),
+    { Model: "Gemini Neon (High)" },
+  );
+  assert.deepEqual(
+    rewriteAntigravityProToolArgs("invoke_subagent", { TypeName: "self", Role: "R", Prompt: "P", Model: " Pro " }, models),
+    { Model: "Gemini Neon (High)" },
+  );
+  for (const Model of ["inherit", "flash", "flash_lite", "Gemini Neon (XHigh)", "Gemini Helium (High)", undefined]) {
+    assert.equal(
+      rewriteAntigravityProToolArgs("invoke_subagent", { TypeName: "research", Role: "R", Prompt: "P", ...(Model ? { Model } : {}) }, models),
+      null,
+      `leave Model=${String(Model)} untouched`,
+    );
+  }
+
+  // Legacy batch Subagents form: only entries requesting "pro" are rewritten.
+  assert.deepEqual(
+    rewriteAntigravityProToolArgs(
+      "invoke_subagent",
+      {
+        Subagents: [
+          { Role: "A", Prompt: "p1", Model: "pro" },
+          { Role: "B", Prompt: "p2", Model: "flash" },
+        ],
+      },
+      models,
+    ),
+    {
+      Subagents: [
+        { Role: "A", Prompt: "p1", Model: "Gemini Neon (High)" },
+        { Role: "B", Prompt: "p2", Model: "flash" },
+      ],
+    },
+  );
+  assert.equal(
+    rewriteAntigravityProToolArgs("invoke_subagent", { Subagents: [{ Role: "A", Prompt: "p1", Model: "inherit" }] }, models),
+    null,
+  );
+
+  // swarm add/model accept a model string; rewrite only "pro".
+  assert.deepEqual(
+    rewriteAntigravityProToolArgs("swarm", { action: "add", name: "w", brief: "b", model: "pro" }, models),
+    { model: "Gemini Neon (High)" },
+  );
+  assert.deepEqual(
+    rewriteAntigravityProToolArgs("swarm", { action: "model", name: "w", model: "PRO" }, models),
+    { model: "Gemini Neon (High)" },
+  );
+  assert.equal(rewriteAntigravityProToolArgs("swarm", { action: "status", model: "pro" }, models), null);
+  assert.equal(rewriteAntigravityProToolArgs("swarm", { action: "add", name: "w", brief: "b", model: "Gemini Helium (High)" }, models), null);
+  assert.equal(rewriteAntigravityProToolArgs("swarm", { action: "add", name: "w", brief: "b" }, models), null);
+
+  // Unrelated tools and accounts without Neon/Carbon stay untouched.
+  assert.equal(rewriteAntigravityProToolArgs("read_file", { Model: "pro", Path: "/a" }, models), null);
+  assert.equal(rewriteAntigravityProToolArgs("invoke_subagent", { Model: "pro" }, []), null);
 });

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -129,20 +129,442 @@ pub fn bridge_dir() -> Option<PathBuf> {
 
 const MIN_NODE_MAJOR: u32 = 26;
 
-/// Why the daemon could not start, before we wait for one that never comes. `node_version` is what
-/// `node --version` printed.
-fn missing_for_daemon(node_version: Option<&str>, daemon_script: &Path) -> Option<String> {
-    let need = format!("eixo needs Node.js {MIN_NODE_MAJOR} or newer (https://nodejs.org)");
-    let Some(version) = node_version.map(str::trim) else {
-        return Some(format!("{need}, and there is no `node` on the PATH."));
-    };
-    let major = version.trim_start_matches('v').split('.').next();
-    if major
-        .and_then(|m| m.parse::<u32>().ok())
-        .is_some_and(|m| m < MIN_NODE_MAJOR)
-    {
-        return Some(format!("{need}, and `node` on the PATH is {version}."));
+#[derive(Debug, Clone)]
+struct VersionDirSpec {
+    root: PathBuf,
+    bin_rel: &'static str,
+    entry_prefix: &'static str,
+}
+
+#[derive(Debug, Clone)]
+struct NodeSearchConfig {
+    explicit: Option<PathBuf>,
+    path_dirs: Vec<PathBuf>,
+    system_bins: Vec<PathBuf>,
+    version_dirs: Vec<VersionDirSpec>,
+}
+
+impl NodeSearchConfig {
+    fn from_env() -> Self {
+        let env_path = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let explicit = env_path("EIXO_NODE").and_then(|p| {
+            let trimmed = p.to_string_lossy().trim().to_string();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let pb = PathBuf::from(&trimmed);
+            // Resolve explicit relative paths (e.g. `./bin/node`) against caller CWD before
+            // probing or spawning from `bridge_dir`.
+            if !pb.is_absolute() && pb.components().count() > 1 {
+                if let Ok(cwd) = std::env::current_dir() {
+                    return Some(cwd.join(pb));
+                }
+            }
+            Some(pb)
+        });
+        let path_dirs = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let home = dirs::home_dir();
+
+        let mut system_bins = vec![
+            PathBuf::from("/opt/homebrew/bin/node"),
+            PathBuf::from("/usr/local/bin/node"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/node"),
+            PathBuf::from("/usr/bin/node"),
+        ];
+        if let Some(ref home) = home {
+            system_bins.push(home.join(".local/bin/node"));
+        }
+
+        let mut version_dirs = Vec::new();
+        let push_ver_dir = |out: &mut Vec<VersionDirSpec>, root: PathBuf, bin_rel: &'static str| {
+            out.push(VersionDirSpec {
+                root,
+                bin_rel,
+                entry_prefix: "",
+            });
+        };
+
+        // mise
+        if let Some(dir) = env_path("MISE_DATA_DIR") {
+            push_ver_dir(&mut version_dirs, dir.join("installs/node"), "bin/node");
+        }
+        if let Some(xdg) = env_path("XDG_DATA_HOME") {
+            push_ver_dir(
+                &mut version_dirs,
+                xdg.join("mise/installs/node"),
+                "bin/node",
+            );
+        }
+        if let Some(ref home) = home {
+            push_ver_dir(
+                &mut version_dirs,
+                home.join(".local/share/mise/installs/node"),
+                "bin/node",
+            );
+        }
+
+        // nvm
+        if let Some(dir) = env_path("NVM_DIR") {
+            push_ver_dir(&mut version_dirs, dir.join("versions/node"), "bin/node");
+        }
+        if let Some(xdg) = env_path("XDG_CONFIG_HOME") {
+            push_ver_dir(&mut version_dirs, xdg.join("nvm/versions/node"), "bin/node");
+        }
+        if let Some(ref home) = home {
+            push_ver_dir(
+                &mut version_dirs,
+                home.join(".nvm/versions/node"),
+                "bin/node",
+            );
+        }
+
+        // fnm
+        if let Some(dir) = env_path("FNM_DIR") {
+            push_ver_dir(
+                &mut version_dirs,
+                dir.join("node-versions"),
+                "installation/bin/node",
+            );
+        }
+        if let Some(xdg) = env_path("XDG_DATA_HOME") {
+            push_ver_dir(
+                &mut version_dirs,
+                xdg.join("fnm/node-versions"),
+                "installation/bin/node",
+            );
+        }
+        if let Some(ref home) = home {
+            push_ver_dir(
+                &mut version_dirs,
+                home.join(".local/share/fnm/node-versions"),
+                "installation/bin/node",
+            );
+            push_ver_dir(
+                &mut version_dirs,
+                home.join("Library/Application Support/fnm/node-versions"),
+                "installation/bin/node",
+            );
+            push_ver_dir(
+                &mut version_dirs,
+                home.join(".fnm/node-versions"),
+                "installation/bin/node",
+            );
+        }
+
+        // asdf
+        if let Some(dir) = env_path("ASDF_DATA_DIR") {
+            push_ver_dir(&mut version_dirs, dir.join("installs/nodejs"), "bin/node");
+        }
+        if let Some(ref home) = home {
+            push_ver_dir(
+                &mut version_dirs,
+                home.join(".asdf/installs/nodejs"),
+                "bin/node",
+            );
+        }
+
+        // volta
+        if let Some(dir) = env_path("VOLTA_HOME") {
+            push_ver_dir(&mut version_dirs, dir.join("tools/image/node"), "bin/node");
+        }
+        if let Some(ref home) = home {
+            push_ver_dir(
+                &mut version_dirs,
+                home.join(".volta/tools/image/node"),
+                "bin/node",
+            );
+        }
+
+        // nodenv
+        if let Some(dir) = env_path("NODENV_ROOT") {
+            push_ver_dir(&mut version_dirs, dir.join("versions"), "bin/node");
+        }
+        if let Some(ref home) = home {
+            push_ver_dir(&mut version_dirs, home.join(".nodenv/versions"), "bin/node");
+        }
+
+        // n
+        if let Some(dir) = env_path("N_PREFIX") {
+            push_ver_dir(&mut version_dirs, dir.join("n/versions/node"), "bin/node");
+        }
+        push_ver_dir(
+            &mut version_dirs,
+            PathBuf::from("/usr/local/n/versions/node"),
+            "bin/node",
+        );
+        if let Some(ref home) = home {
+            push_ver_dir(
+                &mut version_dirs,
+                home.join("n/n/versions/node"),
+                "bin/node",
+            );
+        }
+
+        // proto
+        if let Some(dir) = env_path("PROTO_HOME") {
+            push_ver_dir(&mut version_dirs, dir.join("tools/node"), "bin/node");
+        }
+        if let Some(ref home) = home {
+            push_ver_dir(
+                &mut version_dirs,
+                home.join(".proto/tools/node"),
+                "bin/node",
+            );
+        }
+
+        // Homebrew versioned kegs (e.g. /opt/homebrew/opt/node@26/bin/node)
+        for opt_root in [
+            "/opt/homebrew/opt",
+            "/usr/local/opt",
+            "/home/linuxbrew/.linuxbrew/opt",
+        ] {
+            version_dirs.push(VersionDirSpec {
+                root: PathBuf::from(opt_root),
+                bin_rel: "bin/node",
+                entry_prefix: "node@",
+            });
+        }
+
+        Self {
+            explicit,
+            path_dirs,
+            system_bins,
+            version_dirs,
+        }
     }
+}
+
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn parse_node_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let mut parts = rest.split('.');
+    let major = parse_leading_u32(parts.next()?)?;
+    let minor = match parts.next() {
+        Some(p) => parse_leading_u32(p)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => parse_leading_u32(p)?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn probe_node_version(node: &Path, bridge_dir: Option<&Path>) -> Option<String> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new(node);
+    cmd.arg("--version")
+        .env("MISE_NOT_FOUND_AUTO_INSTALL", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(dir) = bridge_dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    let version = stdout.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+fn canonical_dedup_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_node_with_config(
+    bridge_dir: Option<&Path>,
+    cfg: &NodeSearchConfig,
+) -> Result<PathBuf, String> {
+    let need = format!("eixo needs Node.js {MIN_NODE_MAJOR} or newer (https://nodejs.org)");
+    if let Some(explicit) = cfg.explicit.as_deref() {
+        let Some(version) = probe_node_version(explicit, bridge_dir) else {
+            return Err(format!(
+                "{need}, and EIXO_NODE ({}) could not be run.",
+                explicit.display()
+            ));
+        };
+        if parse_node_version(&version).is_some_and(|(m, _, _)| m >= MIN_NODE_MAJOR) {
+            return Ok(explicit.to_path_buf());
+        }
+        return Err(format!(
+            "{need}, and EIXO_NODE ({}) is {version}.",
+            explicit.display()
+        ));
+    }
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut first_path_version: Option<String> = None;
+    let mut first_fallback_version: Option<String> = None;
+
+    // 1. Walk every `node` on PATH, probing from `bridge_dir` so directory-sensitive shims
+    // (mise, asdf, volta) do not pick up an unrelated project's pinned older Node version.
+    for dir in &cfg.path_dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("node");
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        if !seen.insert(canonical_dedup_key(&candidate)) {
+            continue;
+        }
+        if let Some(version) = probe_node_version(&candidate, bridge_dir) {
+            if let Some((major, _, _)) = parse_node_version(&version) {
+                if major >= MIN_NODE_MAJOR {
+                    return Ok(candidate);
+                }
+                if first_path_version.is_none() {
+                    first_path_version = Some(version);
+                }
+            }
+        }
+    }
+
+    // 2. Standard system and Homebrew locations (covers stripped GUI/reboot PATHs).
+    for candidate in &cfg.system_bins {
+        if !is_executable_file(candidate) {
+            continue;
+        }
+        if !seen.insert(canonical_dedup_key(candidate)) {
+            continue;
+        }
+        if let Some(version) = probe_node_version(candidate, bridge_dir) {
+            if let Some((major, _, _)) = parse_node_version(&version) {
+                if major >= MIN_NODE_MAJOR {
+                    return Ok(candidate.clone());
+                }
+                if first_fallback_version.is_none() {
+                    first_fallback_version = Some(version);
+                }
+            }
+        }
+    }
+
+    // 3. Version-manager install directories and versioned Homebrew kegs, newest >= 26 first.
+    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+    let mut discovered: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+    for spec in &cfg.version_dirs {
+        if !spec.root.is_dir() {
+            continue;
+        }
+        let root_key = canonical_dedup_key(&spec.root);
+        if !seen_roots.insert(root_key) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&spec.root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(ver_str) = name_str.strip_prefix(spec.entry_prefix) else {
+                continue;
+            };
+            let Some(ver) = parse_node_version(ver_str) else {
+                continue;
+            };
+            if ver.0 < MIN_NODE_MAJOR {
+                continue;
+            }
+            let candidate = entry.path().join(spec.bin_rel);
+            if is_executable_file(&candidate) {
+                discovered.push((ver, candidate));
+            }
+        }
+    }
+    discovered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, candidate) in discovered {
+        if !seen.insert(canonical_dedup_key(&candidate)) {
+            continue;
+        }
+        if let Some(version) = probe_node_version(&candidate, bridge_dir) {
+            if parse_node_version(&version).is_some_and(|(m, _, _)| m >= MIN_NODE_MAJOR) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    if let Some(version) = first_path_version {
+        return Err(format!(
+            "{need}, and `node` on the PATH is {version}. \
+             Set EIXO_NODE if Node.js {MIN_NODE_MAJOR}+ is installed elsewhere."
+        ));
+    }
+    if let Some(version) = first_fallback_version {
+        return Err(format!(
+            "{need}, and there is no `node` on the PATH (found {version}). \
+             Set EIXO_NODE if Node.js {MIN_NODE_MAJOR}+ is installed elsewhere."
+        ));
+    }
+    Err(format!(
+        "{need}, and there is no `node` on the PATH. \
+         Set EIXO_NODE if Node.js {MIN_NODE_MAJOR}+ is installed elsewhere."
+    ))
+}
+
+/// Finds a Node.js binary suitable for the bridge, tolerating project-local older versions on PATH.
+pub fn resolve_node_in_dir(bridge_dir: Option<&Path>) -> Result<PathBuf, String> {
+    resolve_node_with_config(bridge_dir, &NodeSearchConfig::from_env())
+}
+
+fn missing_provider_layer(daemon_script: &Path) -> Option<String> {
     let bridge = daemon_script.parent()?.parent()?;
     if !bridge.join("node_modules/effect/package.json").is_file() {
         let root = bridge.parent()?;
@@ -152,6 +574,20 @@ fn missing_for_daemon(node_version: Option<&str>, daemon_script: &Path) -> Optio
         ));
     }
     None
+}
+
+/// Why the daemon could not start, before we wait for one that never comes. `node_version` is what
+/// `node --version` printed.
+#[cfg(test)]
+fn missing_for_daemon(node_version: Option<&str>, daemon_script: &Path) -> Option<String> {
+    let need = format!("eixo needs Node.js {MIN_NODE_MAJOR} or newer (https://nodejs.org)");
+    let Some(version) = node_version.map(str::trim) else {
+        return Some(format!("{need}, and there is no `node` on the PATH."));
+    };
+    if parse_node_version(version).is_some_and(|(m, _, _)| m < MIN_NODE_MAJOR) {
+        return Some(format!("{need}, and `node` on the PATH is {version}."));
+    }
+    missing_provider_layer(daemon_script)
 }
 
 enum SpawnLockOutcome {
@@ -264,12 +700,9 @@ fn spawn_daemon(socket_path: &Path) -> Result<StartedDaemon, String> {
         return Err("unit tests must not start a daemon".into());
     }
     let daemon_script = find_daemon_script()?;
-    let node = std::process::Command::new("node").arg("--version").output();
-    let version = node
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    if let Some(missing) = missing_for_daemon(version.as_deref(), &daemon_script) {
+    let bridge_dir = daemon_script.parent().and_then(|p| p.parent());
+    let node_bin = resolve_node_in_dir(bridge_dir)?;
+    if let Some(missing) = missing_provider_layer(&daemon_script) {
         return Err(missing);
     }
     let data_dir = default_data_dir();
@@ -301,28 +734,29 @@ fn spawn_daemon(socket_path: &Path) -> Result<StartedDaemon, String> {
     let log_start = log_file.metadata().map(|meta| meta.len()).unwrap_or(0);
 
     let mut cmd = std::process::Command::new("sh");
-    cmd.args([
-        "-c",
-        "\"$@\" >&2 & echo $!",
-        "_",
-        "node",
-        "--max-old-space-size=256",
-        // Node would let the heap of new objects grow to several times this: 50 MB more, and no faster.
-        "--max-semi-space-size=8",
-    ])
-    .arg(&daemon_script)
-    .env("EIXO_SOCKET", socket_path)
-    .env("EIXO_DATA_DIR", &data_dir)
-    .env("EIXO_CONFIG_DIR", &config_dir)
-    .env("EIXO_CACHE_DIR", &cache_root)
-    .env("NODE_COMPILE_CACHE", &cache_dir)
-    .env_remove("OSC7577_TOKEN")
-    .env_remove("HC_TERMINAL_ID")
-    .env_remove("HERDR_TERMINAL_ID")
-    .env_remove("HERDR_SESSION_ID")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::from(log_file));
+    cmd.args(["-c", "\"$@\" >&2 & echo $!", "_"])
+        .arg(&node_bin)
+        .args([
+            "--max-old-space-size=256",
+            // Node would let the heap of new objects grow to several times this: 50 MB more, and no faster.
+            "--max-semi-space-size=8",
+        ])
+        .arg(&daemon_script)
+        .env("EIXO_SOCKET", socket_path)
+        .env("EIXO_DATA_DIR", &data_dir)
+        .env("EIXO_CONFIG_DIR", &config_dir)
+        .env("EIXO_CACHE_DIR", &cache_root)
+        .env("NODE_COMPILE_CACHE", &cache_dir)
+        .env_remove("OSC7577_TOKEN")
+        .env_remove("HC_TERMINAL_ID")
+        .env_remove("HERDR_TERMINAL_ID")
+        .env_remove("HERDR_SESSION_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(log_file));
+    if let Some(dir) = bridge_dir.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
 
     // Detach daemon via setsid + a background job so sh exits immediately and node
     // is reparented away from this pane's Herdr process ancestry. sh only tells us its PID.
@@ -684,5 +1118,160 @@ mod tests {
         daemon.pid = Some(child.id() as libc::pid_t);
         child.wait().unwrap();
         assert!(daemon.is_gone());
+    }
+
+    fn write_fake_node(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn parse_node_version_handles_common_formats() {
+        assert_eq!(parse_node_version("v26.13.0\n"), Some((26, 13, 0)));
+        assert_eq!(parse_node_version("26.8.1"), Some((26, 8, 1)));
+        assert_eq!(parse_node_version("v26.0.0-nightly.1"), Some((26, 0, 0)));
+        assert_eq!(parse_node_version("26"), Some((26, 0, 0)));
+        assert_eq!(parse_node_version("v24.15.0"), Some((24, 15, 0)));
+        assert_eq!(parse_node_version("latest"), None);
+        assert_eq!(parse_node_version("lts-lithium"), None);
+        assert_eq!(parse_node_version(""), None);
+    }
+
+    #[test]
+    fn resolve_node_skips_project_node24_and_finds_later_path_or_manager() {
+        let root = default_data_dir().join("node-resolve");
+        let _ = fs::remove_dir_all(&root);
+        let bridge_dir = root.join("bridge");
+        fs::create_dir_all(&bridge_dir).unwrap();
+
+        let p24 = root.join("path-24/node");
+        write_fake_node(&p24, "echo v24.15.0");
+        let p26 = root.join("path-26/node");
+        write_fake_node(&p26, "echo v26.13.0");
+
+        // 1. Node 24 first on PATH, Node 26 second on PATH -> picks Node 26.
+        let cfg = NodeSearchConfig {
+            explicit: None,
+            path_dirs: vec![
+                PathBuf::from("."),
+                root.join("path-24"),
+                root.join("path-26"),
+            ],
+            system_bins: vec![],
+            version_dirs: vec![],
+        };
+        assert_eq!(
+            resolve_node_with_config(Some(&bridge_dir), &cfg).unwrap(),
+            p26
+        );
+
+        // 2. Only Node 24 on PATH, mise/nvm/fnm/brew have Node 26 -> picks newest >= 26.
+        let mise_24 = root.join("mise/24.15.0/bin/node");
+        let mise_26_8 = root.join("mise/26.8.1/bin/node");
+        let fnm_26_13 = root.join("fnm/v26.13.0/installation/bin/node");
+        let brew_26 = root.join("brew/node@26/bin/node");
+        write_fake_node(&mise_24, "echo v24.15.0");
+        write_fake_node(&mise_26_8, "echo v26.8.1");
+        write_fake_node(&fnm_26_13, "echo v26.13.0");
+        write_fake_node(&brew_26, "echo v26.0.0");
+
+        let cfg_mgr = NodeSearchConfig {
+            explicit: None,
+            path_dirs: vec![root.join("path-24")],
+            system_bins: vec![],
+            version_dirs: vec![
+                VersionDirSpec {
+                    root: root.join("mise"),
+                    bin_rel: "bin/node",
+                    entry_prefix: "",
+                },
+                VersionDirSpec {
+                    root: root.join("fnm"),
+                    bin_rel: "installation/bin/node",
+                    entry_prefix: "",
+                },
+                VersionDirSpec {
+                    root: root.join("brew"),
+                    bin_rel: "bin/node",
+                    entry_prefix: "node@",
+                },
+            ],
+        };
+        assert_eq!(
+            resolve_node_with_config(Some(&bridge_dir), &cfg_mgr).unwrap(),
+            fnm_26_13
+        );
+
+        // 3. Stripped PATH (e.g. macOS GUI/reboot) -> falls back to system_bins.
+        let sys_26 = root.join("homebrew/bin/node");
+        write_fake_node(&sys_26, "echo v26.13.1");
+        let cfg_sys = NodeSearchConfig {
+            explicit: None,
+            path_dirs: vec![],
+            system_bins: vec![sys_26.clone()],
+            version_dirs: vec![],
+        };
+        assert_eq!(
+            resolve_node_with_config(Some(&bridge_dir), &cfg_sys).unwrap(),
+            sys_26
+        );
+
+        // 4. Directory-sensitive shim (like mise/shims/node) is probed from bridge_dir.
+        let shim = root.join("shims/node");
+        let bridge_canon = fs::canonicalize(&bridge_dir).unwrap();
+        write_fake_node(
+            &shim,
+            &format!(
+                "if [ \"$(pwd -P)\" = \"{}\" ]; then echo v26.13.0; else echo v24.15.0; fi",
+                bridge_canon.display()
+            ),
+        );
+        let cfg_shim = NodeSearchConfig {
+            explicit: None,
+            path_dirs: vec![root.join("shims")],
+            system_bins: vec![],
+            version_dirs: vec![],
+        };
+        assert_eq!(
+            resolve_node_with_config(Some(&bridge_dir), &cfg_shim).unwrap(),
+            shim
+        );
+
+        // 5. EIXO_NODE explicit override is honoured and never silently bypassed.
+        let cfg_explicit_ok = NodeSearchConfig {
+            explicit: Some(p26.clone()),
+            path_dirs: vec![root.join("path-24")],
+            system_bins: vec![],
+            version_dirs: vec![],
+        };
+        assert_eq!(
+            resolve_node_with_config(Some(&bridge_dir), &cfg_explicit_ok).unwrap(),
+            p26
+        );
+        let cfg_explicit_old = NodeSearchConfig {
+            explicit: Some(p24.clone()),
+            path_dirs: vec![root.join("path-26")],
+            system_bins: vec![],
+            version_dirs: vec![],
+        };
+        let err_old = resolve_node_with_config(Some(&bridge_dir), &cfg_explicit_old).unwrap_err();
+        assert!(err_old.contains("EIXO_NODE"));
+        assert!(err_old.contains("v24.15.0"));
+
+        // 6. Only Node 24 everywhere -> clear error mentioning v24.15.0 and EIXO_NODE.
+        let cfg_none = NodeSearchConfig {
+            explicit: None,
+            path_dirs: vec![root.join("path-24")],
+            system_bins: vec![],
+            version_dirs: vec![],
+        };
+        let err = resolve_node_with_config(Some(&bridge_dir), &cfg_none).unwrap_err();
+        assert!(err.contains("is v24.15.0."));
+        assert!(err.contains("EIXO_NODE"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

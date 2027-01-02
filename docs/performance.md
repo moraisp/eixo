@@ -164,6 +164,31 @@ metadata), and evicts oldest turns beyond 50,000 retained session entries.
   capture vs 3 before).
 - Pre-edit hooks (`stagePreEditPaths` / `recordPreEditPaths`) remain synchronous for single-file safety.
 
+### Media in Antigravity
+
+2026-12-31, 39,000 requests of `agy` 1.6.4 on one machine. It sends all media of a conversation again with each request,
+and Google takes about 0.3 MB a second (the connection waits for the receiver 97% of the time). The first token comes
+after 5.5 s plus 3.7 s for each megabyte (r² 0.89), no matter how many tokens there are. `agentMedia.ts` gives it copies.
+The same `read_file` calls again, from five slow sessions:
+
+| Session | Original | Copies |
+| --- | ---: | ---: |
+| Music, 21 tracks and some images | 68.0 MB | 5.6 MB |
+| Character art | 32.8 MB | 5.3 MB |
+| Three more with generated images | 54.5 MB | 7.1 MB |
+
+- **Images:** WebP at 95%, or without loss if that is no larger or below 150 KB. At most 3.75 million pixels and 2,576 on
+  the long edge, the largest limit that a provider documents (Claude). Gemini does not document pixels, only 1,120 tokens.
+- **Audio:** Opus at 16 kbit/s in one channel, which is what Gemini turns audio into.
+- **Video:** H.264 at 640×360 and 10 frames a second, or 1280×720 and 20 for `high`, and more frames if agy asks for them.
+  One a second is too few, although that is agy's default: without a rate from agy, Gemini Helium picks the moments
+  itself, and saw a word that was there for 0.4 s. ffmpeg's `fps` filter takes frames half a step late unless it rounds up.
+- Making a copy took at most 1.9 s, once for each file and section.
+- A 95% copy was chosen over 82%, which is half the size: 36 to 50 dB against 34 to 46 dB on 24 real images.
+- **Only Antigravity gets copies.** With more than 8 MB of images in a conversation, half of Codex's answers began within
+  3.5 s (3.0 s below 1 MB), and Claude's within 5.8 s (4.2 s). Cursor, Pi and OpenCode were not measured.
+- **Left as it is:** taking old media out of a conversation. Only a compaction can, and it does.
+
 ## Tokens
 
 2026-12-24, input of the first request in an empty folder, with the same prompt and settings:

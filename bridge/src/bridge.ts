@@ -70,17 +70,13 @@ import {
 } from "./cursorUsage.ts";
 import {
   buildFallbackModels,
-  formatOrchestratorRoleLabel,
-  isOrchestratorModelSlug,
-  mergeAntigravityOrchestratorSettingsJson,
   readDriverModelsCache,
   resolveModelAndTraits,
-  resolveOrchestratorAcpSlug,
+  rewriteAntigravityProToolArgs,
   selectCheapTitleModelSelection,
   serializeModels,
   serializeOptionDescriptors,
   writeDriverModelsCache,
-  type OrchestratorConfig,
 } from "./modelResolver.ts";
 import { harnessCommands, harnessCommandText, rankSlashCommands } from "./slashRouter.ts";
 import {
@@ -120,6 +116,7 @@ import {
   prepareNativeMedia,
   type ShowMediaInput,
 } from "./mediaEngine.ts";
+import { isLeanMediaPath, leanAttachments, leanRead } from "./agentMedia.ts";
 import { endCommand, findAgyCommand, isRunning, type CommandProcess } from "./agyCommands.ts";
 import {
   MAX_BG_LOG_TAIL_BYTES,
@@ -148,6 +145,7 @@ import {
   formatMessages,
   handoffLimit,
   introduceHandoff,
+  promptHandoffLimit,
   pushTranscriptEntry,
   summaryPrompt,
   wrapHandoffPrompt,
@@ -272,8 +270,9 @@ import {
   type TokenUsageInput,
 } from "./presenter.ts";
 
-import { readOrchestratorFromSettingsFile, seedAntigravityCredentials, seedCursorCredentialsIfNeeded } from "./credentials.ts";
+import { seedAntigravityCredentials, seedCursorCredentialsIfNeeded } from "./credentials.ts";
 import { CommandOutput } from "./commandOutput.ts";
+import { inspectCursorCompactionRun, type CursorCompactionInspector } from "./cursorCompaction.ts";
 import { buildHostLayer } from "./hostLayer.ts";
 import { McpEndpoint } from "./mcpEndpoint.ts";
 import {
@@ -474,9 +473,6 @@ export class Bridge {
   readonly #persistedDriverModels: Map<string, ReadonlyArray<ServerProviderModel>>;
   readonly #lastKnownLimits: LastKnownLimits;
   #disposed = false;
-  #antigravityOrchestrator: OrchestratorConfig | null = null;
-  #antigravityOrchestratorLabels: { planner?: string; executor?: string } | null = null;
-  #antigravitySettingsPath: string | null = null;
   #cursorEnvFallbackSource: string | null = null;
   #cachedCursorUsage: { value: CursorDashboardUsageResult; fetchedAt: number } | null = null;
   #inflightCursorUsage: Promise<CursorDashboardUsageResult> | null = null;
@@ -499,14 +495,19 @@ export class Bridge {
   /** Live Claude SDK queries by threadId, for native flag-settings updates & threshold reads. */
   readonly #claudeQueries = new Map<string, ClaudeAdapterSupport.ClaudeAgentSdkQuerySession>();
   readonly #authFlows = new Map<string, { owner: string; fiber: Fiber.Fiber<unknown, unknown> }>();
+  readonly #inspectCursorCompaction: CursorCompactionInspector;
 
   constructor(
     paths: TuiPaths,
     daemonEntryPath: string,
     push: PushEvent,
     drivers: ReadonlyArray<AnyProviderDriver<any, any>> = BUILT_IN_DRIVERS,
+    opts?: {
+      readonly inspectCursorCompaction?: CursorCompactionInspector;
+    },
   ) {
     this.#paths = paths;
+    this.#inspectCursorCompaction = opts?.inspectCursorCompaction ?? inspectCursorCompactionRun;
     this.#rules = new RuleManager(paths.configDir);
     this.#push = (event, sessionId, payload, targetClientId) => {
       if (sessionId !== null) this.#asides.get(sessionId)?.(event, sessionId, payload);
@@ -526,7 +527,6 @@ export class Bridge {
     const layer = buildHostLayer(
       paths,
       daemonEntryPath,
-      () => this.#antigravityOrchestratorLabels,
       {
         claude: {
           getNativeSettings: (threadId) => {
@@ -869,50 +869,7 @@ export class Bridge {
     installAntigravityHook(dirs.profile, this.#paths.socketPath);
     syncAntigravitySkill(dirs.profile, customizeSkillDir(this.#paths, NodeOS.homedir()));
     const destDir = NodePath.join(dirs.profile, "antigravity-acp");
-    this.#antigravitySettingsPath = NodePath.join(destDir, "settings.json");
-    this.#loadAntigravityOrchestratorConfigIfUnset(this.#antigravitySettingsPath);
     seedAntigravityCredentials(destDir);
-  }
-
-  #loadAntigravityOrchestratorConfigIfUnset(acpSettingsPath: string): void {
-    if (this.#antigravityOrchestrator) return;
-    const cliSettingsPath = NodePath.join(NodeOS.homedir(), ".gemini", "antigravity-cli", "settings.json");
-    const loaded =
-      readOrchestratorFromSettingsFile(acpSettingsPath) ??
-      readOrchestratorFromSettingsFile(cliSettingsPath);
-    if (loaded) {
-      this.#antigravityOrchestrator = loaded.config;
-      this.#antigravityOrchestratorLabels = loaded.labels;
-    }
-  }
-
-  #persistAntigravityOrchestrator(
-    config: OrchestratorConfig,
-    models: ReadonlyArray<ServerProviderModel>,
-  ): void {
-    this.#antigravityOrchestrator = config;
-    const planner = formatOrchestratorRoleLabel(config.plannerModel, config.plannerEffort, models);
-    const executor = formatOrchestratorRoleLabel(config.executorModel, config.executorEffort, models);
-    this.#antigravityOrchestratorLabels = {
-      ...(planner ? { planner } : {}),
-      ...(executor ? { executor } : {}),
-    };
-    const settingsPath = this.#antigravitySettingsPath;
-    if (!settingsPath || (!planner && !executor)) return;
-    try {
-      const dir = NodePath.dirname(settingsPath);
-      if (!NodeFS.existsSync(dir)) return;
-      const currentRaw = NodeFS.existsSync(settingsPath)
-        ? NodeFS.readFileSync(settingsPath, "utf8")
-        : '{"auth":{"type":"oauth-personal"}}\n';
-      const merged = mergeAntigravityOrchestratorSettingsJson(
-        currentRaw,
-        this.#antigravityOrchestratorLabels,
-      );
-      if (merged !== currentRaw) {
-        writeFileAtomic(settingsPath, merged, 0o600);
-      }
-    } catch {}
   }
 
   #instanceCacheKey(driverKind: string, acpAgentId?: string): string {
@@ -1412,7 +1369,6 @@ export class Bridge {
       modelName: chosen?.name ?? null,
       effort: session.preferredEffort,
       speed: session.preferredSpeed,
-      orchestrator: session.orchestratorConfig,
       interactionMode: session.runtimePolicy.interactionMode,
       runtimeMode: session.runtimePolicy.runtimeMode,
       runtimeModes: session.runtimeModes,
@@ -1475,12 +1431,6 @@ export class Bridge {
     model?: string;
     effort?: string;
     speed?: string;
-    orchestrator?: {
-      plannerModel?: string | null;
-      plannerEffort?: string | null;
-      executorModel?: string | null;
-      executorEffort?: string | null;
-    };
     interactionMode?: string;
     runtimeMode?: string;
     nativeThreadId?: string;
@@ -1520,32 +1470,12 @@ export class Bridge {
     const now = new Date().toISOString();
     const knownLiveModels = this.#getKnownLiveModels(driverKind, params.acpAgentId, snap.models);
     const fallbackModels = buildFallbackModels(driverKind);
-    const sessionOrchConfig: OrchestratorConfig | null =
-      driverKind === "antigravity"
-        ? params.orchestrator
-          ? {
-              plannerModel: params.orchestrator.plannerModel?.trim() || null,
-              plannerEffort: params.orchestrator.plannerEffort?.trim() || null,
-              executorModel: params.orchestrator.executorModel?.trim() || null,
-              executorEffort: params.orchestrator.executorEffort?.trim() || null,
-            }
-          : this.#antigravityOrchestrator
-        : null;
-    if (driverKind === "antigravity" && params.orchestrator && sessionOrchConfig) {
-      this.#persistAntigravityOrchestrator(sessionOrchConfig, knownLiveModels);
-    }
-    const requestedModel =
-      driverKind === "antigravity" &&
-      isOrchestratorModelSlug(params.model) &&
-      sessionOrchConfig?.plannerModel
-        ? resolveOrchestratorAcpSlug(sessionOrchConfig.plannerModel, knownLiveModels)
-        : params.model;
     const resolved = resolveModelAndTraits({
       driverKind,
       providerDisplayName: instance.displayName ?? driverKind,
       models: knownLiveModels,
       fallbackModels,
-      requestedModel,
+      requestedModel: params.model,
       requestedEffort: params.effort,
       requestedSpeed: params.speed,
     });
@@ -1704,7 +1634,6 @@ export class Bridge {
       cachedUsageLimits: snap.usageLimits ?? null,
       preferredEffort: resolved.effort,
       preferredSpeed: resolved.speed,
-      orchestratorConfig: sessionOrchConfig,
       title: initialTitle,
       titleSource: initialTitleSource,
       titleGenerated: !isPlaceholderTitle,
@@ -3503,9 +3432,8 @@ export class Bridge {
   getItemDetail(sessionId: string, itemId: string) {
     const session = this.#sessions.get(sessionId);
     if (!session) throw new Error(`Unknown session: ${sessionId}`);
-    const item = session.itemDetailCache.get(itemId);
-    if (!item) throw new Error(`Item not found in detail cache: ${itemId}`);
-    return { item };
+    // Older items are gone, and a handoff asks for hundreds of them: no error.
+    return { item: session.itemDetailCache.get(itemId) ?? null };
   }
 
   workspaceFiles(cwd: string, query: string) {
@@ -4946,13 +4874,13 @@ export class Bridge {
   }
 
   /** Shows a compaction that the harness did not report itself. */
-  #reportCompaction(session: TuiSession, id: string): void {
+  #reportCompaction(session: TuiSession, id: string, label = "Context compacted"): void {
     this.#push("tool.updated", session.sessionId, {
       summary: {
         id: `compaction:${id}`,
         itemType: "compaction",
         status: "completed",
-        label: "Context compacted",
+        label,
         actionKind: "compaction",
       },
     });
@@ -4961,6 +4889,65 @@ export class Bridge {
   /** Each try reads the whole context, so there is none again until it grew. */
   #onCompactionFailed(session: TuiSession): void {
     session.compactFloor = session.lastTokenUsage?.usedTokens ?? 0;
+  }
+
+  /**
+   * Cursor's `agent.summarize()` can finish with a complete summary in `runs.result` without
+   * advancing the conversation checkpoint (observed on large checkpoints with subagent state),
+   * leaving subsequent turns on the pre-compaction context. When that happens, roll the session
+   * over to a fresh Cursor thread seeded with Cursor's own generated summary.
+   */
+  #tryRecoverCursorCompaction(session: TuiSession, turnId: string): boolean {
+    if (session.driverKind !== "cursor" || !session.providerThread) return false;
+    const agentId = session.providerThread.nativeThreadRef?.nativeId;
+    if (!agentId) return false;
+    const nativeMeta = session.providerThread.nativeMetadata as
+      | { readonly cursorStoreCwd?: unknown }
+      | undefined;
+    const workspaceRef =
+      typeof nativeMeta?.cursorStoreCwd === "string" && nativeMeta.cursorStoreCwd.trim().length > 0
+        ? nativeMeta.cursorStoreCwd
+        : session.cwd;
+    const nativeRunId =
+      session.providerTurns.find((t) => t.id === turnId)?.nativeTurnRef?.nativeId ?? null;
+    const outcome = this.#inspectCursorCompaction({
+      workspaceRef,
+      agentId,
+      runId: nativeRunId,
+    });
+    if (!outcome) return false;
+    if (outcome.kind === "committed") {
+      // `contextShrank(session)` was already false here, so `lastTokenUsage` still reflects the
+      // pre-compaction context. Clear it instead of pinning the stale count.
+      this.#onContextCompacted(session, false);
+      this.#reportCompaction(session, turnId);
+      return true;
+    }
+    console.error(
+      `[eixo daemon] cursor summarize (${outcome.runId}) did not advance checkpoint` +
+        `${outcome.checkpointBlobId ? ` (${outcome.checkpointBlobId.slice(0, 12)})` : ""}; ` +
+        `rolling over to a fresh thread with the generated summary (${outcome.summary.length} chars)`,
+    );
+    session.providerThread = null;
+    session.appThread = {
+      ...session.appThread,
+      activeProviderThreadId: null,
+    } as OrchestrationV2AppThread;
+    session.providerTurns = [];
+    session.turnStarts = [];
+    session.hadPriorTurns = false;
+    session.clientInstructionsAt = null;
+    session.toldMode = null;
+    session.handoffContext = outcome.summary;
+    session.resumeFallbackContext = outcome.summary;
+    session.transcriptSummary = [];
+    this.#onContextCompacted(session, false);
+    this.#push("provider_thread.updated", session.sessionId, {
+      providerThreadId: null,
+      nativeThreadId: null,
+    });
+    this.#reportCompaction(session, turnId, "Context compacted (fresh thread)");
+    return true;
   }
 
   /** Cursor only shows a compaction in the size of its context; OpenCode 2 completes an explicit RPC compact without always emitting a decodable item. */
@@ -4973,7 +4960,13 @@ export class Bridge {
       if (shrank || session.driverKind === "opencode") {
         this.#onContextCompacted(session, shrank);
         this.#reportCompaction(session, turnId);
-      } else {
+      } else if (!this.#tryRecoverCursorCompaction(session, turnId)) {
+        const before = session.compaction.usedTokens;
+        const after = session.lastTokenUsage?.usedTokens;
+        console.error(
+          `[eixo daemon] ${session.driverKind} compaction completed without shrinking context ` +
+            `(before=${before ?? "unknown"}, after=${after ?? "unknown"})`,
+        );
         this.#onCompactionFailed(session);
       }
     }
@@ -5165,9 +5158,11 @@ export class Bridge {
     session: TuiSession,
     entry: ActiveRuntimeEntry,
     isCurrent: () => boolean,
+    prompt: string,
   ): Promise<"none" | "native" | "prompt"> {
     if (!session.handoffContext || !session.providerThread) return "none";
-    await this.#fitHandoff(session, entry, session.handoffContext, isCurrent);
+    const inPrompt = [prompt, session.clientInstructions, session.clientNotice];
+    await this.#fitHandoff(session, entry, session.handoffContext, isCurrent, inPrompt);
     if (!isCurrent()) return "none";
     if (!entry.runtime.injectHistory) return "prompt";
     const injected = await this.#runtime
@@ -5186,12 +5181,13 @@ export class Bridge {
     return "native";
   }
 
-  /** Compacts a handoff that is larger than what the new model may start with. */
+  /** Compacts a handoff that is larger than what the new model may start with, or than a prompt of the harness. */
   async #fitHandoff(
     session: TuiSession,
     entry: ActiveRuntimeEntry,
     conversation: string,
     isCurrent: () => boolean,
+    inPrompt: ReadonlyArray<string | null>,
   ): Promise<void> {
     const seen = this.#modelSizes.get(`${session.driverKind}:${session.modelSelection.model}`);
     const window =
@@ -5202,7 +5198,7 @@ export class Bridge {
     const point = Math.min((window * pct) / 100, seen?.autoCompactThreshold ?? Infinity);
     const { text, loss } = await fitHandoff(
       conversation,
-      handoffLimit(session.autoCompactTokens ?? point),
+      Math.min(handoffLimit(session.autoCompactTokens ?? point), promptHandoffLimit(session.driverKind, inPrompt)),
       async (part, summaryBefore) => {
         this.#setBgCompactionState(session, "preparing");
         return this.#askAside(session, summaryPrompt(part, summaryBefore), isCurrent).catch((err) => {
@@ -5443,6 +5439,16 @@ export class Bridge {
     return text;
   }
 
+  /** agy sends media again with each request, so it gets small copies of them (`agentMedia.ts`). */
+  #wantsLeanMedia(session: TuiSession | undefined): boolean {
+    return session?.driverKind === "antigravity" && readTuiSettingsJson(this.#paths.configDir).lean_agent_media !== false;
+  }
+
+  async #attachmentsFor(session: TuiSession | undefined, attachments: ReadonlyArray<ChatAttachment> = []) {
+    if (attachments.length === 0 || !this.#wantsLeanMedia(session)) return attachments;
+    return leanAttachments(attachments, NodePath.join(this.#paths.runtimeDir, "userdata", "attachments"));
+  }
+
   /**
    * Starts a turn for a prompt. `uiTurn` is the prompt's 1-based position in the conversation the
    * user sees; rewind and fork need it because provider turns do not match UI turns one to one.
@@ -5476,6 +5482,8 @@ export class Bridge {
 
     return this.#runTurnStart<TurnStartResult>(session, ABORTED_START, async (assertCurrent, isCurrent) => {
       const uiTurn = params.uiTurn ?? (session.turnStarts.at(-1)?.uiTurn ?? 0) + 1;
+      const attachments = await this.#attachmentsFor(session, params.attachments);
+      assertCurrent();
       await this.#reopenForNewTools(session);
       if (session.claudeCompactionDirty) {
         await this.#recycleClaudeForCompactionReset(session);
@@ -5495,7 +5503,7 @@ export class Bridge {
       assertExpectedMode();
 
       const hadHandoff = Boolean(session.handoffContext);
-      const handoff = await this.#injectHandoff(session, entry, isCurrent);
+      const handoff = await this.#injectHandoff(session, entry, isCurrent, params.text);
       assertCurrent();
       assertExpectedMode();
       if (!session.providerThread) throw new Error("The harness did not open a conversation.");
@@ -5596,7 +5604,7 @@ export class Bridge {
             message: {
               messageId,
               text,
-              attachments: params.attachments ?? [],
+              attachments,
               createdBy: "user",
               creationSource: "server",
             },
@@ -5622,6 +5630,17 @@ export class Bridge {
     attachments?: ReadonlyArray<ChatAttachment>;
     messageId?: string;
   }) {
+    const initialSession = this.#sessions.get(params.sessionId);
+    if (!initialSession || !initialSession.activeRuntime || !initialSession.providerThread || !initialSession.activeTurnId) {
+      throw new Error("No active turn to steer");
+    }
+    if (!initialSession.activeProviderTurnId) {
+      throw new Error("Turn is still starting; try steering again in a moment");
+    }
+    if (harnessCommandText(params.text, initialSession.cachedSlashCommands) !== null) {
+      throw new Error("Commands run when the turn finishes");
+    }
+    const attachments = await this.#attachmentsFor(initialSession, params.attachments);
     const session = this.#sessions.get(params.sessionId);
     if (!session || !session.activeRuntime || !session.providerThread || !session.activeTurnId) {
       throw new Error("No active turn to steer");
@@ -5656,7 +5675,7 @@ export class Bridge {
           message: {
             messageId,
             text: steerText,
-            attachments: params.attachments ?? [],
+            attachments,
             createdBy: "user",
             creationSource: "server",
           },
@@ -5798,7 +5817,8 @@ export class Bridge {
       const { entry, wasReaped } = await this.#ensureReady(session);
       assertCurrent();
       const mustPrompt = Boolean(session.handoffContext);
-      const handoff = await this.#injectHandoff(session, entry, isCurrent);
+      const fallbackPrompt = opts.fallbackPrompt?.trim() || RESUME_FALLBACK_PROMPT;
+      const handoff = await this.#injectHandoff(session, entry, isCurrent, fallbackPrompt);
       assertCurrent();
       const providerThread = session.providerThread;
       if (!providerThread) throw new Error("The harness did not open a conversation.");
@@ -5825,7 +5845,7 @@ export class Bridge {
           await this.#runtime.runPromise(entry.runtime.resumeTurn!({ ...turn, messageId }));
         },
         runFallbackStart: async () => {
-          let text = opts.fallbackPrompt?.trim() || RESUME_FALLBACK_PROMPT;
+          let text = fallbackPrompt;
           if (handoff === "prompt") text = wrapHandoffPrompt(session.handoffContext, text);
           const todoNote = session.todosSyncHintReason
             ? buildTaskListSyncNote(session.latestTodos, session.todosSyncHintReason)
@@ -6452,9 +6472,27 @@ export class Bridge {
         ? { tool: `MCP:${cursorServer}.${call.tool.replace(/^MCP:/u, "")}`, input: call.input }
         : call;
     const action: ToolAction | null = isAgy ? agyAction(call) : cursorAction(cursorActionCall);
-    if (!action) return { verdict: "allow" };
     // agy keeps its plans and notes outside the project, and may write them in any mode.
     const notes = isAgy && typeof event.artifactDirectoryPath === "string" ? event.artifactDirectoryPath : "";
+    if (!action) {
+      const agyTool = isAgy ? call.tool.trim().toLowerCase() : "";
+      if (agyTool === "invoke_subagent" || agyTool === "swarm") {
+        // Antigravity silently routes the `"pro"` alias to gemini-helium-tiered-xhigh; rewrite to an explicit Neon/Carbon label.
+        const overwrite = rewriteAntigravityProToolArgs(
+          agyTool,
+          call.input,
+          await this.#liveModelsForSession(session),
+        );
+        return overwrite ? { verdict: "allow", overwrite } : { verdict: "allow" };
+      }
+      if (call.tool !== "read_file" || !notes) return { verdict: "allow" };
+      const path = String(call.input.Path ?? "");
+      if (!isLeanMediaPath(path) || !this.#wantsLeanMedia(session)) return { verdict: "allow" };
+      // agy asks before it reads elsewhere. It would not for our copy, so there it gets the original.
+      const mayRead = this.#modeOf(session) === "bypass" || isInside(path, session.cwd) || isInside(path, notes);
+      const overwrite = mayRead ? await leanRead(call.input, NodePath.join(notes, ".eixo-media")) : null;
+      return overwrite ? { verdict: "allow", overwrite } : { verdict: "allow" };
+    }
     if (notes && action.paths?.length && action.paths.every((path) => isInside(path, notes))) return { verdict: "allow" };
 
     const mode = this.#modeOf(session);
@@ -6758,6 +6796,19 @@ export class Bridge {
     return { ok: true, ...(text && !isActive ? { prompt: text } : {}) };
   }
 
+  /** Live models reported for `session`'s provider without triggering status broadcasts. */
+  async #liveModelsForSession(session: TuiSession): Promise<ReadonlyArray<ServerProviderModel>> {
+    if (session.cachedModels.length > 0) return session.cachedModels;
+    const remembered = this.#getKnownLiveModels(session.driverKind, session.acpAgentId);
+    if (remembered.length > 0) return remembered;
+    const loaded = this.#loadedInstances.get(this.#instanceCacheKey(session.driverKind, session.acpAgentId));
+    if (!loaded) return [];
+    const snap = await this.#runtime
+      .runPromise(loaded.instance.snapshot.getSnapshot.pipe(Effect.orElseSucceed(() => null)))
+      .catch(() => null);
+    return snap?.models ?? [];
+  }
+
   async #refreshLiveModels(session: TuiSession, options?: { force?: boolean }): Promise<boolean> {
     const nowMs = Date.now();
     if (
@@ -6820,7 +6871,6 @@ export class Bridge {
           modelName: resolved.modelName,
           effort: resolved.effort,
           speed: resolved.speed,
-          orchestrator: session.orchestratorConfig,
           optionDescriptors: serializeOptionDescriptors(resolved.descriptors),
           nativeThreadId: session.providerThread?.nativeThreadRef?.nativeId ?? null,
         });
@@ -6891,7 +6941,6 @@ export class Bridge {
             modelName: peerResolved.modelName,
             effort: peerResolved.effort,
             speed: peerResolved.speed,
-            orchestrator: peer.orchestratorConfig,
             optionDescriptors: serializeOptionDescriptors(peerResolved.descriptors),
             nativeThreadId: peer.providerThread?.nativeThreadRef?.nativeId ?? null,
           });
@@ -7146,12 +7195,6 @@ export class Bridge {
     model?: string;
     effort?: string;
     speed?: string;
-    orchestrator?: {
-      plannerModel?: string | null;
-      plannerEffort?: string | null;
-      executorModel?: string | null;
-      executorEffort?: string | null;
-    };
   }) {
     const session = this.#sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session: ${params.sessionId}`);
@@ -7163,30 +7206,12 @@ export class Bridge {
     if (session.cachedModels.length === 0 && knownModels.length > 0) {
       session.cachedModels = knownModels;
     }
-    let nextOrchConfig = session.orchestratorConfig;
-    if (session.driverKind === "antigravity" && params.orchestrator) {
-      nextOrchConfig = {
-        plannerModel: params.orchestrator.plannerModel?.trim() || nextOrchConfig?.plannerModel || null,
-        plannerEffort: params.orchestrator.plannerEffort?.trim() || nextOrchConfig?.plannerEffort || null,
-        executorModel: params.orchestrator.executorModel?.trim() || nextOrchConfig?.executorModel || null,
-        executorEffort: params.orchestrator.executorEffort?.trim() || nextOrchConfig?.executorEffort || null,
-      };
-      session.orchestratorConfig = nextOrchConfig;
-      this.#persistAntigravityOrchestrator(nextOrchConfig, knownModels);
-    }
-    const rawRequestedModel = params.model ?? session.modelSelection.model;
-    const effectiveRequestedModel =
-      session.driverKind === "antigravity" &&
-      isOrchestratorModelSlug(rawRequestedModel) &&
-      nextOrchConfig?.plannerModel
-        ? resolveOrchestratorAcpSlug(nextOrchConfig.plannerModel, knownModels)
-        : rawRequestedModel;
     const resolved = resolveModelAndTraits({
       driverKind: session.driverKind,
       providerDisplayName: instance.displayName ?? session.driverKind,
       models: knownModels,
       fallbackModels: buildFallbackModels(session.driverKind),
-      requestedModel: effectiveRequestedModel,
+      requestedModel: params.model ?? session.modelSelection.model,
       requestedEffort: params.effort ?? session.preferredEffort ?? undefined,
       requestedSpeed: params.speed ?? session.preferredSpeed ?? undefined,
     });
@@ -7248,7 +7273,6 @@ export class Bridge {
         modelName: finalModelName,
         effort: session.preferredEffort,
         speed: session.preferredSpeed,
-        orchestrator: session.orchestratorConfig,
         optionDescriptors: serializeOptionDescriptors(session.cachedDescriptors),
         nativeThreadId: session.providerThread?.nativeThreadRef?.nativeId ?? null,
       });
@@ -7260,7 +7284,6 @@ export class Bridge {
       modelName: finalModelName,
       effort: session.preferredEffort,
       speed: session.preferredSpeed,
-      orchestrator: session.orchestratorConfig,
       optionDescriptors: serializeOptionDescriptors(session.cachedDescriptors),
       ambiguousModels: serializeModels(resolved.ambiguousCandidates),
     };
@@ -7604,6 +7627,12 @@ export class Bridge {
       return { ok: false, message: "Wait for the active turn to finish before compacting." };
     }
     if (!session.providerThread) {
+      if (session.handoffContext) {
+        return {
+          ok: false,
+          message: "Conversation was already compacted; send a message to continue.",
+        };
+      }
       return { ok: false, unsupported: true, message: "No conversation yet to compact." };
     }
     this.#cancelPendingRecovery(session, "compact");
@@ -7970,7 +7999,6 @@ export class Bridge {
       mediaEnabled: source.mediaEnabled,
       ...this.#clientSessionFields(source),
       ...(source.acpAgentId ? { acpAgentId: source.acpAgentId } : {}),
-      ...(source.orchestratorConfig ? { orchestrator: source.orchestratorConfig } : {}),
       ...(source.recoveryOverrides ? { recoveryConfig: source.recoveryOverrides } : {}),
       ...(forkedNativeThreadId ? { nativeThreadId: forkedNativeThreadId } : {}),
       ...(handoff ? { handoffContext: handoff } : {}),
@@ -7995,12 +8023,6 @@ export class Bridge {
     model?: string;
     effort?: string;
     speed?: string;
-    orchestrator?: {
-      plannerModel?: string | null;
-      plannerEffort?: string | null;
-      executorModel?: string | null;
-      executorEffort?: string | null;
-    };
     carryContext?: boolean;
     transcriptSummary?: string;
     backgroundCompactionEnabled?: boolean;
@@ -8023,7 +8045,6 @@ export class Bridge {
       ...(params.model ? { model: params.model } : {}),
       ...(params.effort ? { effort: params.effort } : {}),
       ...(params.speed ? { speed: params.speed } : {}),
-      ...(params.orchestrator ? { orchestrator: params.orchestrator } : {}),
       interactionMode: source.runtimePolicy.interactionMode,
       runtimeMode: source.runtimePolicy.runtimeMode,
       backgroundCompactionEnabled:

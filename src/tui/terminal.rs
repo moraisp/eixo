@@ -4,6 +4,127 @@ use std::sync::Arc;
 
 use super::*;
 
+#[cfg(unix)]
+fn has_da1_response(buf: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 3 < buf.len() {
+        if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == b'?' {
+            let mut j = i + 3;
+            while j < buf.len() && (buf[j].is_ascii_digit() || buf[j] == b';') {
+                j += 1;
+            }
+            if j > i + 3 && j < buf.len() && buf[j] == b'c' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Queries the terminal's live foreground (OSC 10), background (OSC 11), and
+/// ANSI 1..6 colors while stdin has no active reader. Terminates as soon as
+/// DA1 (`\x1b[?...c`) returns or `timeout` elapses.
+/// When `skip_if_pending_input` is true (e.g. on `FocusGained`), bails out if
+/// unread bytes are already queued on `/dev/tty` so focus clicks or type-ahead
+/// keystrokes are not swallowed.
+#[cfg(unix)]
+pub(super) fn probe_terminal_colors(
+    timeout: Duration,
+    skip_if_pending_input: bool,
+) -> Option<crate::ui::theme::TerminalColors> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let fd = tty.as_raw_fd();
+    if skip_if_pending_input {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            return None;
+        }
+    }
+    let query = concat!(
+        "\x1b]10;?\x1b\\",
+        "\x1b]11;?\x1b\\",
+        "\x1b]4;1;?\x1b\\",
+        "\x1b]4;2;?\x1b\\",
+        "\x1b]4;3;?\x1b\\",
+        "\x1b]4;4;?\x1b\\",
+        "\x1b]4;5;?\x1b\\",
+        "\x1b]4;6;?\x1b\\",
+        "\x1b[c"
+    );
+    tty.write_all(query.as_bytes()).ok()?;
+    tty.flush().ok()?;
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 256];
+
+    while Instant::now() < deadline && buf.len() < 4096 {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        if rem_ms <= 0 {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 || (pfd.revents & libc::POLLIN) == 0 {
+            break;
+        }
+        match tty.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if has_da1_response(&buf) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let parsed = crate::ui::theme::parse_terminal_color_responses(&buf);
+    parsed.bg.is_some().then_some(parsed)
+}
+
+#[cfg(not(unix))]
+pub(super) fn probe_terminal_colors(
+    _timeout: Duration,
+    _skip_if_pending_input: bool,
+) -> Option<crate::ui::theme::TerminalColors> {
+    None
+}
+
+pub(super) fn should_probe_terminal_colors(theme_setting: &str) -> bool {
+    let env_set = std::env::var_os("EIXO_THEME")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    !env_set && matches!(theme_setting.trim(), "" | "auto")
+}
+
 pub(super) fn enable_mouse_tracking(out: &mut impl Write) {
     // ?1000h normal clicks, ?1002h button-event drags, ?1006h SGR coordinates.
     // Omits ?1003h (hover flood) and obsolete ?1015h.
@@ -78,5 +199,20 @@ impl Drop for TerminalGuard {
         {
             restore_terminal(self.kitty_kbd_pushed, self.kitty_enabled);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::has_da1_response;
+
+    #[test]
+    fn has_da1_response_recognizes_complete_sequences_only() {
+        assert!(has_da1_response(b"\x1b[?62;22c"));
+        assert!(has_da1_response(b"\x1b]11;rgb:00/00/00\x1b\\\x1b[?1;2c"));
+        assert!(!has_da1_response(b"\x1b[?62;22"));
+        assert!(!has_da1_response(b"\x1b[?c"));
+        assert!(!has_da1_response(b"\x1b[?62;22m"));
+        assert!(!has_da1_response(b"plain text"));
     }
 }

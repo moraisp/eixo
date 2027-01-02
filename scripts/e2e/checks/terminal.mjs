@@ -72,7 +72,7 @@ export function terminalChecks(s) {
     async () => {
       if (!NodeFS.existsSync(TUI_BIN)) throw new Error("target/release/eixo is not built");
       const root = NodePath.join(s.root, "..", `${harness}-tui`);
-      const work = NodePath.join(root, "work");
+      const work = NodePath.join(root, "..", `${harness}-tui-work`);
       for (const dir of [work, NodePath.join(root, "config")]) NodeFS.mkdirSync(dir, { recursive: true });
       // Without the quick return, Esc right after a prompt only stops the turn.
       const settings = { title_generation_mode: "heuristic", quick_return_secs: 0 };

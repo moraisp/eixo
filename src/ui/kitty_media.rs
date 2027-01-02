@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
+use crate::ui::mermaid::{MermaidDiagram, MermaidSpan};
 use crate::ui::timeline::{VisibleMediaKind, VisibleMediaSlot};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -42,6 +43,10 @@ pub struct SywSlotMeta {
     #[serde(default)]
     pub text_lines: Vec<String>,
     #[serde(default)]
+    pub styled_lines: Vec<Vec<MermaidSpan>>,
+    #[serde(default)]
+    pub diagram_kind: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
@@ -63,8 +68,55 @@ fn default_rows() -> u16 {
     16
 }
 
+#[cfg(unix)]
+fn configure_audio_child_pgroup(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // Own process group so pausing, seeking, or closing stops both the player and any
+    // ffmpeg / hc pipeline spawned by a remote-audio hook.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_audio_child_pgroup(_cmd: &mut Command) {}
+
 fn stop_child_proc(child: &mut Option<Child>) {
     if let Some(mut c) = child.take() {
+        #[cfg(unix)]
+        {
+            let pgid = c.id() as libc::pid_t;
+            if pgid > 0 {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+                let deadline = Instant::now() + std::time::Duration::from_millis(120);
+                let mut reaped = false;
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(_)) => {
+                            reaped = true;
+                            break;
+                        }
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        _ => break,
+                    }
+                }
+                if !reaped || unsafe { libc::kill(-pgid, 0) } == 0 {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                if reaped {
+                    return;
+                }
+            }
+        }
         let _ = c.kill();
         let _ = c.wait();
     }
@@ -145,12 +197,51 @@ fn run_command_with_timeout(
     })
 }
 
+fn herdr_audio_hook_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    if !std::env::var("HC_TERMINAL_ID")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    let path = crate::bridge::client::default_config_dir()
+        .join("hooks")
+        .join("herdr-hook.py");
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(path)
+}
+
 fn spawn_audio_player(source: &str, start_secs: f32) -> Option<Child> {
     let abs = fs::canonicalize(source).ok()?;
     let abs_str = abs.to_string_lossy();
     let file_uri = format!("file:{abs_str}");
     let ss = format!("{:.2}", start_secs.max(0.0));
-    if let Ok(c) = Command::new("ffplay")
+    if let Some(hook) = herdr_audio_hook_path() {
+        let mut cmd = Command::new(&hook);
+        cmd.args(["play", abs_str.as_ref(), &ss])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_audio_child_pgroup(&mut cmd);
+        if let Ok(c) = cmd.spawn() {
+            return Some(c);
+        }
+    }
+    let mut ffplay = Command::new("ffplay");
+    ffplay
         .args([
             "-nodisp",
             "-vn",
@@ -166,21 +257,21 @@ fn spawn_audio_player(source: &str, start_secs: f32) -> Option<Child> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    configure_audio_child_pgroup(&mut ffplay);
+    if let Ok(c) = ffplay.spawn() {
         return Some(c);
     }
     if start_secs < 0.5 {
         for bin in ["pw-play", "paplay", "aplay"] {
-            if let Ok(c) = Command::new(bin)
-                .arg("--")
+            let mut cmd = Command::new(bin);
+            cmd.arg("--")
                 .arg(&abs)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+                .stderr(Stdio::null());
+            configure_audio_child_pgroup(&mut cmd);
+            if let Ok(c) = cmd.spawn() {
                 return Some(c);
             }
         }
@@ -292,7 +383,7 @@ pub enum DirectMediaStatus {
 
 #[derive(Debug, Clone)]
 pub enum MermaidRenderStatus {
-    Ready(Vec<String>),
+    Ready(MermaidDiagram),
     Loading,
     Unsupported,
 }
@@ -1255,9 +1346,9 @@ impl KittyMediaManager {
                 k.hash(&mut sh);
                 match st {
                     MermaidRenderStatus::Loading => 1u8.hash(&mut sh),
-                    MermaidRenderStatus::Ready(lines) => {
+                    MermaidRenderStatus::Ready(diagram) => {
                         2u8.hash(&mut sh);
-                        lines.len().hash(&mut sh);
+                        diagram.line_count().hash(&mut sh);
                     }
                     MermaidRenderStatus::Unsupported => 3u8.hash(&mut sh),
                 }
@@ -1267,6 +1358,27 @@ impl KittyMediaManager {
         }
 
         h.finish()
+    }
+
+    /// Hash of Mermaid render job states only, for caching Markdown document modals.
+    pub fn mermaid_state_hash(&self) -> u64 {
+        let mut acc = 0u64;
+        if let Ok(jobs) = self.mermaid_jobs.lock() {
+            for (&k, st) in jobs.iter() {
+                let mut sh = DefaultHasher::new();
+                k.hash(&mut sh);
+                match st {
+                    MermaidRenderStatus::Loading => 1u8.hash(&mut sh),
+                    MermaidRenderStatus::Ready(diagram) => {
+                        2u8.hash(&mut sh);
+                        diagram.line_count().hash(&mut sh);
+                    }
+                    MermaidRenderStatus::Unsupported => 3u8.hash(&mut sh),
+                }
+                acc = acc.wrapping_add(sh.finish());
+            }
+        }
+        acc
     }
 
     pub fn tick_videos(&mut self) -> bool {
@@ -1691,7 +1803,7 @@ impl KittyMediaManager {
             let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 render_mermaid_via_node(&src_owned)
             })) {
-                Ok(Some(lines)) if !lines.is_empty() => MermaidRenderStatus::Ready(lines),
+                Ok(Some(diagram)) if !diagram.is_empty() => MermaidRenderStatus::Ready(diagram),
                 _ => MermaidRenderStatus::Unsupported,
             };
             bg_workers.fetch_sub(1, Ordering::AcqRel);
@@ -1887,7 +1999,10 @@ impl KittyMediaManager {
             })
         };
         for (&id, video) in &mut self.videos {
-            if video.playing && (self.enabled || video.full_res) && !is_shown(id) {
+            if video.playing
+                && (self.enabled || video.full_res || id >= 0x8000_0000)
+                && !is_shown(id)
+            {
                 video.playing = false;
                 video.stop_audio();
             }
@@ -2258,21 +2373,38 @@ fn slot_frame_hash(s: &str) -> u32 {
     h
 }
 
-fn render_mermaid_via_node(source: &str) -> Option<Vec<String>> {
-    let entry =
-        crate::bridge::client::bridge_dir()?.join("node_modules/lovely-mermaid/dist/index.js");
+fn render_mermaid_via_node(source: &str) -> Option<MermaidDiagram> {
+    let bridge_dir = crate::bridge::client::bridge_dir()?;
+    let entry = bridge_dir.join("node_modules/lovely-mermaid/dist/index.js");
     let entry_str = entry.to_string_lossy().to_string();
     let script = r#"
 import { pathToFileURL } from "node:url";
 const [entry, srcB64] = process.argv.slice(1);
-const src = Buffer.from(srcB64, "base64").toString("utf8");
+const rawSrc = Buffer.from(srcB64, "base64").toString("utf8");
+const src = rawSrc.replace(/"([^"\n]*)"/g, (m) => m.replace(/(^|[^\\])((?:\\\\)*)\\n/g, "$1$2<br/>"));
 const mod = await import(pathToFileURL(entry).href);
 const art = mod.render(src);
 if (!art || !Array.isArray(art.plain) || art.plain.length === 0) process.exit(2);
-process.stdout.write(JSON.stringify(art.plain));
+const styled = Array.isArray(art.styled)
+  ? art.styled.map((row) =>
+      row.map((span) => {
+        const cls = typeof mod.resolveClassStyle === "function" ? mod.resolveClassStyle(span.classes, art.classDefs) : null;
+        const out = { text: span.text, role: span.role };
+        if (cls?.stroke) out.stroke = cls.stroke;
+        if (cls?.color) out.color = cls.color;
+        if (cls?.fill) out.fill = cls.fill;
+        if (cls?.bold) out.bold = true;
+        return out;
+      }),
+    )
+  : [];
+const kind = typeof mod.diagramKind === "function" ? (mod.diagramKind(src) ?? undefined) : undefined;
+process.stdout.write(JSON.stringify({ plain: art.plain, styled, kind }));
 "#;
-    let mut cmd = Command::new("node");
-    cmd.args([
+    let node_bin = crate::bridge::client::resolve_node_in_dir(Some(&bridge_dir))
+        .unwrap_or_else(|_| PathBuf::from("node"));
+    let mut cmd = Command::new(&node_bin);
+    cmd.current_dir(&bridge_dir).args([
         "--input-type=module",
         "-e",
         script,
@@ -2283,7 +2415,7 @@ process.stdout.write(JSON.stringify(art.plain));
     if !out.status.success() {
         return None;
     }
-    serde_json::from_slice::<Vec<String>>(&out.stdout).ok()
+    serde_json::from_slice::<MermaidDiagram>(&out.stdout).ok()
 }
 
 fn parse_ffprobe_rate(raw: &str) -> Option<f32> {
@@ -2500,6 +2632,8 @@ fn prepare_direct_media_blocking(path: &str, kind: &str, max_fps: u8) -> Result<
                 page_idx: None,
                 page_count: None,
                 text_lines: Vec::new(),
+                styled_lines: Vec::new(),
+                diagram_kind: None,
                 title: Some(title),
                 source: Some(path.to_string()),
                 before: None,
@@ -2548,6 +2682,8 @@ fn prepare_direct_media_blocking(path: &str, kind: &str, max_fps: u8) -> Result<
                 page_idx: None,
                 page_count: None,
                 text_lines: Vec::new(),
+                styled_lines: Vec::new(),
+                diagram_kind: None,
                 title: Some(title),
                 source: Some(path.to_string()),
                 before: None,
@@ -2629,6 +2765,8 @@ fn prepare_direct_media_blocking(path: &str, kind: &str, max_fps: u8) -> Result<
                 page_idx: Some(0),
                 page_count: Some(page_count),
                 text_lines: Vec::new(),
+                styled_lines: Vec::new(),
+                diagram_kind: None,
                 title: Some(title),
                 source: Some(path.to_string()),
                 before: None,
@@ -2720,6 +2858,8 @@ fn prepare_direct_media_blocking(path: &str, kind: &str, max_fps: u8) -> Result<
                 page_idx: None,
                 page_count: None,
                 text_lines: Vec::new(),
+                styled_lines: Vec::new(),
+                diagram_kind: None,
                 title: Some(title),
                 source: Some(path.to_string()),
                 before: None,
@@ -2839,6 +2979,13 @@ mod tests {
             r#"{"slot_id":6,"kind":"mermaid","cols":40,"rows":5,"text_lines":["┌───┐","│ A │","└───┘"]}"#,
         ).unwrap();
         assert_eq!(mmd.text_lines.len(), 3);
+        assert!(mmd.styled_lines.is_empty());
+
+        let mmd_styled: SywSlotMeta = serde_json::from_str(
+            r#"{"slot_id":7,"kind":"mermaid","cols":40,"rows":5,"diagram_kind":"flowchart","text_lines":["┌───┐","│ A │","└───┘"],"styled_lines":[[{"text":"┌───┐","role":"border"}],[{"text":"│","role":"border"},{"text":" A ","role":"text"},{"text":"│","role":"border"}],[{"text":"└───┘","role":"border"}]]}"#,
+        ).unwrap();
+        assert_eq!(mmd_styled.diagram_kind.as_deref(), Some("flowchart"));
+        assert_eq!(mmd_styled.styled_lines.len(), 3);
 
         let mut mgr = KittyMediaManager::new(true);
         mgr.syw_cache.insert(4, pdf);
@@ -3364,5 +3511,55 @@ mod tests {
         wait_for_job(&mut mgr);
         assert!(status(&mut mgr).contains("unsupported"));
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mermaid_node_render_preserves_styled_spans_and_colors_subgraphs_distinctly() {
+        let Some(diagram) = render_mermaid_via_node(
+            "flowchart TD\n\
+             subgraph API[\"REST API\"]\n\
+               A[\"GET /v1\"]\n\
+               B[\"POST /v1\"]\n\
+             end\n\
+             subgraph Eval[\"1. Evaluation\"]\n\
+               C{\"isBatteryOnly?\"}\n\
+               subgraph SubA[\"Battery Path\"]\n\
+                 D[\"Backup Only\"]\n\
+               end\n\
+               subgraph SubB[\"Standard Path\"]\n\
+                 E[\"Active DB\"]\n\
+               end\n\
+               C -->|Yes| D\n\
+               C -->|No| E\n\
+             end\n\
+             A --> C\n\
+             B --> C\n",
+        ) else {
+            // Skip gracefully if node or lovely-mermaid is unavailable in the test environment.
+            return;
+        };
+        assert_eq!(diagram.kind.as_deref(), Some("flowchart"));
+        assert!(!diagram.styled.is_empty());
+
+        let theme = crate::ui::theme::Theme::terminal_ansi();
+        let rows = crate::ui::mermaid::style_mermaid_lines(&diagram, &theme);
+        let find_fg = |needle: &str| {
+            rows.iter()
+                .flat_map(|r| r.iter())
+                .find(|s| s.content.contains(needle))
+                .and_then(|s| s.style.fg)
+        };
+        let api_fg = find_fg("REST API");
+        let eval_fg = find_fg("1. Evaluation");
+        let sub_a_fg = find_fg("Battery Path");
+        let sub_b_fg = find_fg("Standard Path");
+        assert!(api_fg.is_some());
+        assert!(eval_fg.is_some());
+        assert_ne!(api_fg, eval_fg);
+        assert_ne!(eval_fg, sub_a_fg);
+        assert_ne!(sub_a_fg, sub_b_fg);
+        assert_eq!(find_fg("GET /v1"), Some(theme.fg_bright));
+        assert_eq!(find_fg("Yes"), Some(theme.yellow));
+        assert_eq!(find_fg("▼"), Some(theme.orange));
     }
 }

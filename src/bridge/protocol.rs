@@ -63,19 +63,6 @@ pub struct DaemonInfo {
     pub loaded_drivers: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrchestratorConfig {
-    #[serde(default)]
-    pub planner_model: Option<String>,
-    #[serde(default)]
-    pub planner_effort: Option<String>,
-    #[serde(default)]
-    pub executor_model: Option<String>,
-    #[serde(default)]
-    pub executor_effort: Option<String>,
-}
-
 /// A tool that this process offers to the agent of a session, and answers itself.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,8 +114,6 @@ pub struct SessionCreateParams {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orchestrator: Option<OrchestratorConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interaction_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,8 +217,6 @@ pub struct SessionInfo {
     pub effort: Option<String>,
     #[serde(default)]
     pub speed: Option<String>,
-    #[serde(default)]
-    pub orchestrator: Option<OrchestratorConfig>,
     pub interaction_mode: String,
     pub runtime_mode: String,
     /// The runtime modes that the harness has here. Empty means all.

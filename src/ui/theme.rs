@@ -2,12 +2,155 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 
 use crate::bridge::client::default_config_dir;
 use crate::state::settings::Settings;
+
+/// Live terminal colors reported via OSC 10 (foreground), OSC 11 (background),
+/// and OSC 4 (ANSI palette indices 0..8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalColors {
+    pub bg: Option<(u8, u8, u8)>,
+    pub fg: Option<(u8, u8, u8)>,
+    pub ansi: [Option<(u8, u8, u8)>; 8],
+}
+
+static DETECTED_TERMINAL_COLORS: Mutex<Option<TerminalColors>> = Mutex::new(None);
+
+/// Stores the latest terminal colors probed via OSC 10/11/4 so `Theme::load`
+/// can detect when the terminal's actual palette disagrees with Omarchy's file.
+pub fn set_detected_terminal_colors(colors: Option<TerminalColors>) {
+    if let Ok(mut guard) = DETECTED_TERMINAL_COLORS.lock() {
+        *guard = colors;
+    }
+}
+
+pub fn detected_terminal_colors() -> Option<TerminalColors> {
+    DETECTED_TERMINAL_COLORS.lock().ok().and_then(|g| g.clone())
+}
+
+fn parse_x11_hex_component(s: &str) -> Option<u8> {
+    if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(s, 16).ok()?;
+    let max = (1u32 << (s.len() * 4)) - 1;
+    Some(((val * 255 + max / 2) / max) as u8)
+}
+
+fn parse_osc_rgb_spec(spec: &str) -> Option<(u8, u8, u8)> {
+    let spec = spec.trim();
+    if let Some(rest) = spec.strip_prefix("rgb:") {
+        let mut parts = rest.split('/');
+        let r = parse_x11_hex_component(parts.next()?)?;
+        let g = parse_x11_hex_component(parts.next()?)?;
+        let b = parse_x11_hex_component(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some((r, g, b));
+    }
+    if let Some(Color::Rgb(r, g, b)) = parse_hex_color(spec) {
+        return Some((r, g, b));
+    }
+    None
+}
+
+/// Parses OSC 10, OSC 11, and OSC 4;N color replies from raw terminal bytes.
+pub fn parse_terminal_color_responses(buf: &[u8]) -> TerminalColors {
+    let mut out = TerminalColors::default();
+    let mut i = 0usize;
+    while i + 2 < buf.len() {
+        if buf[i] == 0x1b && buf[i + 1] == b']' {
+            let start = i + 2;
+            let mut end = start;
+            let mut next = start;
+            while end < buf.len() {
+                if buf[end] == 0x07 {
+                    next = end + 1;
+                    break;
+                }
+                if buf[end] == 0x1b && end + 1 < buf.len() && buf[end + 1] == b'\\' {
+                    next = end + 2;
+                    break;
+                }
+                end += 1;
+            }
+            if next > start {
+                if let Ok(payload) = std::str::from_utf8(&buf[start..end]) {
+                    if let Some(spec) = payload.strip_prefix("10;") {
+                        if let Some(rgb) = parse_osc_rgb_spec(spec) {
+                            out.fg = Some(rgb);
+                        }
+                    } else if let Some(spec) = payload.strip_prefix("11;") {
+                        if let Some(rgb) = parse_osc_rgb_spec(spec) {
+                            out.bg = Some(rgb);
+                        }
+                    } else if let Some(rest) = payload.strip_prefix("4;") {
+                        if let Some((idx_s, spec)) = rest.split_once(';') {
+                            if let (Ok(idx), Some(rgb)) =
+                                (idx_s.parse::<usize>(), parse_osc_rgb_spec(spec))
+                            {
+                                if idx < out.ansi.len() {
+                                    out.ansi[idx] = Some(rgb);
+                                }
+                            }
+                        }
+                    }
+                }
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn blend_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { ((x as f32) * (1.0 - t) + (y as f32) * t).round() as u8 };
+    Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn rgb_tuple(c: Color) -> Option<(u8, u8, u8)> {
+    match c {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        _ => None,
+    }
+}
+
+fn terminal_matches_background(omarchy_bg: (u8, u8, u8), term_bg: (u8, u8, u8)) -> bool {
+    let omarchy_light = rgb_luminance(omarchy_bg.0, omarchy_bg.1, omarchy_bg.2) >= 145.0;
+    let term_light = rgb_luminance(term_bg.0, term_bg.1, term_bg.2) >= 145.0;
+    if omarchy_light != term_light {
+        return false;
+    }
+    let dr = omarchy_bg.0.abs_diff(term_bg.0);
+    let dg = omarchy_bg.1.abs_diff(term_bg.1);
+    let db = omarchy_bg.2.abs_diff(term_bg.2);
+    dr.max(dg).max(db) <= 32
+}
+
+fn extract_omarchy_background(raw: &str) -> Option<(u8, u8, u8)> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("background") {
+            return parse_hex_color(parse_toml_value(v)).and_then(rgb_tuple);
+        }
+    }
+    None
+}
 
 /// The colors that everything is drawn with, and what each is for.
 pub const THEME_ROLES: &[(&str, &str)] = &[
@@ -544,23 +687,63 @@ impl Theme {
         let fg = get_c("foreground").unwrap_or(Color::Reset);
         let fg_bright = get_c("bright_foreground").unwrap_or(fg);
         let fg_soft = get_c("light_foreground").unwrap_or(fg);
-        let muted = get_c("dark_foreground")
-            .or_else(|| get_c("muted"))
-            .unwrap_or(Color::DarkGray);
+        let raw_dark_fg = get_c("dark_foreground");
+        let raw_muted = get_c("muted");
+        let mut muted = raw_dark_fg.or(raw_muted).unwrap_or(Color::DarkGray);
         let surface = get_c("dark_background")
             .or_else(|| get_c("darker_background"))
             .unwrap_or(background);
-        let surface_alt = get_c("lighter_background")
-            .or_else(|| get_c("selection"))
-            .unwrap_or(surface);
-        let selection_bg = get_c("selection")
-            .or_else(|| get_c("lighter_background"))
+        let raw_lighter_bg = get_c("lighter_background");
+        let raw_selection = get_c("selection");
+        let mut surface_alt = raw_lighter_bg.or(raw_selection).unwrap_or(surface);
+        let selection_bg = raw_selection
+            .or(raw_lighter_bg)
             .or_else(|| get_c("accent"))
             .unwrap_or(Color::Blue);
         let accent = get_c("accent")
             .or_else(|| get_c("blue"))
             .unwrap_or(Color::Blue);
-        let border = get_c("muted").unwrap_or(muted);
+        let mut border = raw_muted.unwrap_or(muted);
+
+        // Light-theme contrast guards: prevent unreadable pale muted/border colors
+        // (e.g. `white`'s #c0c0c0 dark_foreground or `rose-pine`'s #cecacd border)
+        // and ensure modal selection rows separate cleanly from `surface`.
+        if mode_is_light {
+            if let (Some(bg_rgb), Some(fg_rgb)) = (rgb_tuple(background), rgb_tuple(fg)) {
+                let bg_lum = rgb_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                let lum_gap = |c: Color| -> f32 {
+                    rgb_tuple(c)
+                        .map(|(r, g, b)| (bg_lum - rgb_luminance(r, g, b)).abs())
+                        .unwrap_or(100.0)
+                };
+                // Pick the darker/higher-contrast candidate between `dark_foreground` and `muted`.
+                if let Some(m_cand) = raw_muted {
+                    if lum_gap(m_cand) > lum_gap(muted) + 12.0 {
+                        muted = m_cand;
+                    }
+                }
+                if lum_gap(muted) < 82.0 {
+                    muted = blend_rgb(fg_rgb, bg_rgb, 0.48);
+                }
+                if lum_gap(border) < 52.0 {
+                    border = blend_rgb(fg_rgb, bg_rgb, 0.65);
+                }
+                if let (Some(surf_rgb), Some(sel_rgb)) =
+                    (rgb_tuple(surface), raw_selection.and_then(rgb_tuple))
+                {
+                    let surf_lum = rgb_luminance(surf_rgb.0, surf_rgb.1, surf_rgb.2);
+                    let alt_gap = rgb_tuple(surface_alt)
+                        .map(|(r, g, b)| (surf_lum - rgb_luminance(r, g, b)).abs())
+                        .unwrap_or(0.0);
+                    let sel_gap = (surf_lum - rgb_luminance(sel_rgb.0, sel_rgb.1, sel_rgb.2)).abs();
+                    if sel_gap > alt_gap + 6.0
+                        && lum_gap(Color::Rgb(sel_rgb.0, sel_rgb.1, sel_rgb.2)) <= 70.0
+                    {
+                        surface_alt = Color::Rgb(sel_rgb.0, sel_rgb.1, sel_rgb.2);
+                    }
+                }
+            }
+        }
         let red = get_c("red")
             .or_else(|| get_c("bright_red"))
             .unwrap_or(Color::Red);
@@ -624,6 +807,90 @@ impl Theme {
         Some(theme)
     }
 
+    /// Builds a theme directly from the terminal's live OSC 10/11/4 colors so
+    /// surfaces, muted text, borders, and accents always match the real terminal.
+    pub fn from_terminal_colors(tc: &TerminalColors) -> Option<Self> {
+        let bg_rgb = tc.bg?;
+        let bg_lum = rgb_luminance(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+        let is_light = bg_lum >= 145.0;
+        let fg_rgb = tc.fg.unwrap_or(if is_light {
+            (32, 34, 42)
+        } else {
+            (220, 224, 232)
+        });
+
+        let surface = blend_rgb(bg_rgb, fg_rgb, if is_light { 0.055 } else { 0.06 });
+        let surface_alt = blend_rgb(bg_rgb, fg_rgb, if is_light { 0.115 } else { 0.13 });
+        let selection_bg = blend_rgb(bg_rgb, fg_rgb, if is_light { 0.135 } else { 0.16 });
+        let fg_soft = blend_rgb(fg_rgb, bg_rgb, 0.22);
+        let muted = blend_rgb(fg_rgb, bg_rgb, 0.44);
+        let border = blend_rgb(fg_rgb, bg_rgb, 0.62);
+        let empty_bar = blend_rgb(bg_rgb, fg_rgb, 0.22);
+
+        let ansi_or = |idx: usize, fallback: Color| -> Color {
+            tc.ansi
+                .get(idx)
+                .and_then(|c| *c)
+                .map(|(r, g, b)| Color::Rgb(r, g, b))
+                .unwrap_or(fallback)
+        };
+        let red = ansi_or(1, Color::Red);
+        let green = ansi_or(2, Color::Green);
+        let yellow = ansi_or(3, Color::Yellow);
+        let blue = ansi_or(4, Color::Blue);
+        let magenta = ansi_or(5, Color::Magenta);
+        let cyan = ansi_or(6, Color::Cyan);
+        let accent = blue;
+        let orange = match (rgb_tuple(red), rgb_tuple(yellow)) {
+            (Some(r), Some(y)) => {
+                let mixed = blend_rgb(r, y, 0.5);
+                match rgb_tuple(mixed) {
+                    Some((mr, mg, mb)) if (rgb_luminance(mr, mg, mb) - bg_lum).abs() < 55.0 => {
+                        accent
+                    }
+                    _ => mixed,
+                }
+            }
+            _ => yellow,
+        };
+
+        let mut theme = Self {
+            name: if is_light {
+                "terminal-light".into()
+            } else {
+                "terminal-dark".into()
+            },
+            generation: format!(
+                "{:02x}{:02x}{:02x}-{:02x}{:02x}{:02x}",
+                bg_rgb.0, bg_rgb.1, bg_rgb.2, fg_rgb.0, fg_rgb.1, fg_rgb.2
+            ),
+            is_light,
+            is_ansi: false,
+            bg: Color::Reset,
+            surface,
+            surface_alt,
+            selection_bg,
+            selection_fg: Color::Reset,
+            fg: Color::Reset,
+            fg_bright: Color::Reset,
+            fg_soft,
+            muted,
+            border,
+            accent,
+            accent_fg: Color::Reset,
+            red,
+            yellow,
+            orange,
+            green,
+            cyan,
+            blue,
+            magenta,
+            empty_bar,
+        };
+        theme.accent_fg = theme.contrast_fg(theme.accent);
+        Some(theme)
+    }
+
     pub fn load() -> Self {
         Self::load_inner(None)
     }
@@ -651,19 +918,33 @@ impl Theme {
                 }
             }
         }
+        let probed = detected_terminal_colors();
         if let Some(cur) = omarchy_state_current_dir() {
             let colors_path = cur.join("theme/colors.toml");
             if let Ok(raw) = std::fs::read_to_string(&colors_path) {
-                let name = std::fs::read_to_string(cur.join("theme.name"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "omarchy".into());
-                let generation = std::fs::read_to_string(cur.join("theme.generation"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default();
-                if let Some(t) = Self::parse_omarchy_colors_toml(&raw, name, generation) {
+                let matches_term = match (
+                    probed.as_ref().and_then(|p| p.bg),
+                    extract_omarchy_background(&raw),
+                ) {
+                    (Some(term_bg), Some(omarchy_bg)) => {
+                        terminal_matches_background(omarchy_bg, term_bg)
+                    }
+                    _ => true,
+                };
+                if matches_term {
+                    let name = std::fs::read_to_string(cur.join("theme.name"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "omarchy".into());
+                    let generation = std::fs::read_to_string(cur.join("theme.generation"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    if let Some(t) = Self::parse_omarchy_colors_toml(&raw, name, generation) {
+                        return t;
+                    }
+                } else if let Some(t) = probed.as_ref().and_then(Self::from_terminal_colors) {
                     return t;
                 }
             } else if let Some(prev) = prev {
@@ -671,6 +952,9 @@ impl Theme {
                     return prev.clone();
                 }
             }
+        }
+        if let Some(t) = probed.as_ref().and_then(Self::from_terminal_colors) {
+            return t;
         }
         Self::terminal_ansi()
     }
@@ -850,5 +1134,85 @@ yellow = "#221e24"
         assert!(style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(theme.style(""), Ok(Style::default()));
         assert!(theme.style("oranje").unwrap_err().contains("oranje"));
+    }
+
+    #[test]
+    fn parses_osc_terminal_color_responses_and_detects_theme_mismatch() {
+        let raw = concat!(
+            "\x1b]10;rgb:5757/5252/7979\x1b\\",
+            "\x1b]11;rgb:fafa/f4f4/eded\x07",
+            "\x1b]4;1;rgb:b4b4/6363/7a7a\x1b\\",
+            "\x1b]4;4;rgb:5656/9494/9f9f\x1b\\",
+            "\x1b[?62;22c"
+        );
+        let parsed = parse_terminal_color_responses(raw.as_bytes());
+        assert_eq!(parsed.fg, Some((0x57, 0x52, 0x79)));
+        assert_eq!(parsed.bg, Some((0xfa, 0xf4, 0xed)));
+        assert_eq!(parsed.ansi[1], Some((0xb4, 0x63, 0x7a)));
+        assert_eq!(parsed.ansi[4], Some((0x56, 0x94, 0x9f)));
+
+        // Kanagawa dark (#1f1f28) disagrees with Rose Pine light (#faf4ed).
+        assert!(!terminal_matches_background(
+            (0x1f, 0x1f, 0x28),
+            parsed.bg.unwrap()
+        ));
+        assert!(terminal_matches_background(
+            (0xfa, 0xf4, 0xed),
+            parsed.bg.unwrap()
+        ));
+
+        let derived = Theme::from_terminal_colors(&parsed).unwrap();
+        assert!(derived.is_light);
+        assert_eq!(derived.bg, Color::Reset);
+        assert_eq!(derived.fg, Color::Reset);
+        assert_eq!(derived.red, Color::Rgb(0xb4, 0x63, 0x7a));
+        assert_eq!(derived.blue, Color::Rgb(0x56, 0x94, 0x9f));
+        // Surfaces on a light terminal must be light (never dark navy).
+        if let Color::Rgb(r, g, b) = derived.surface_alt {
+            assert!(rgb_luminance(r, g, b) > 180.0);
+        } else {
+            panic!("expected Rgb surface_alt");
+        }
+    }
+
+    #[test]
+    fn light_theme_contrast_guards_keep_white_and_rose_pine_legible() {
+        let white = r##"
+mode = "light"
+accent = "#6e6e6e"
+selection = "#c0c0c0"
+muted = "#808080"
+background = "#ffffff"
+dark_background = "#f5f5f5"
+lighter_background = "#c0c0c0"
+foreground = "#000000"
+dark_foreground = "#c0c0c0"
+"##;
+        let wt = Theme::parse_omarchy_colors_toml(white, "white".into(), "g".into()).unwrap();
+        // Muted should pick #808080 (or darker) rather than pale #c0c0c0 on #ffffff.
+        if let Color::Rgb(r, g, b) = wt.muted {
+            assert!(255.0 - rgb_luminance(r, g, b) >= 82.0);
+        } else {
+            panic!("expected Rgb muted");
+        }
+
+        let rose = r##"
+mode = "light"
+accent = "#56949f"
+selection = "#dfdad9"
+muted = "#cecacd"
+background = "#faf4ed"
+dark_background = "#ede7e1"
+lighter_background = "#f2e9e1"
+foreground = "#575279"
+dark_foreground = "#9893a5"
+"##;
+        let rt = Theme::parse_omarchy_colors_toml(rose, "rose-pine".into(), "g".into()).unwrap();
+        let bg_lum = rgb_luminance(0xfa, 0xf4, 0xed);
+        if let Color::Rgb(r, g, b) = rt.border {
+            assert!(bg_lum - rgb_luminance(r, g, b) >= 50.0);
+        } else {
+            panic!("expected Rgb border");
+        }
     }
 }

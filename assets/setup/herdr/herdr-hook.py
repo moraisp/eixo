@@ -15,11 +15,17 @@ Subcommands:
       it over the tab. Kills & removes it on ended.
 
   open
-      Opens images, videos, before/after compares, PDFs, HTML, Markdown, code,
-      and files in Herdr's `eixo_viewer` modal (local via `herdr-app do mod.open`
-      or local/SSH via `hc label <tid> eixo.open=...`) and waits for an ACK
-      (`eixo.ack=<seq>`). Exits 1 when unavailable or unsupported so eixo
+      Opens images, videos, audio, before/after compares, PDFs, HTML, Markdown,
+      code, and files in Herdr's `eixo_viewer` modal (local via `herdr-app do
+      mod.open` or local/SSH via `hc label <tid> eixo.open=...`) and waits for
+      an ACK (`eixo.ack=<seq>`). Exits 1 when unavailable or unsupported so eixo
       automatically falls back to its built-in TUI modal.
+
+  play <path> [start_secs]
+      Plays an audio file (or a video's audio track) on the focused Herdr client:
+      locally when the local `herdr-app` is focused on this terminal with a real
+      audio sink, or streamed over `hc exec --on <peer> -i` when a connected
+      remote Herdr client is focused on it.
 
   watch-subagent <log_file> <title> <driver>
       Readonly live ANSI renderer for structured subagent logs.
@@ -393,6 +399,31 @@ def find_bin(name):
             return cand
     return name
 
+def display_is_awake():
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr = shutil.which("hyprctl")
+        if hypr:
+            try:
+                p = subprocess.run([hypr, "monitors", "-j"], capture_output=True, text=True, timeout=0.6, check=False)
+                if p.returncode == 0 and p.stdout.strip():
+                    ms = json.loads(p.stdout)
+                    if isinstance(ms, list) and ms:
+                        if not any(
+                            isinstance(m, dict) and m.get("dpmsStatus", True) and not m.get("disabled", False)
+                            for m in ms
+                        ):
+                            return False
+            except Exception:
+                pass
+        pgrep = shutil.which("pgrep")
+        if pgrep:
+            try:
+                if subprocess.run([pgrep, "-x", "hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.4, check=False).returncode == 0:
+                    return False
+            except Exception:
+                pass
+    return True
+
 def run_json(cmd, timeout=1.5):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
@@ -404,6 +435,10 @@ def run_json(cmd, timeout=1.5):
         return 0, json.loads(p.stdout)
     except Exception:
         return 1, None
+
+if not display_is_awake():
+    print(json.dumps({"focused": False, "opened": False, "asleep": True}))
+    sys.exit(0)
 
 hc_bin = find_bin("hc")
 app_bin = find_bin("herdr-app")
@@ -469,6 +504,509 @@ except Exception:
     ok = False
 print(json.dumps({"focused": True, "opened": ok}))
 """
+
+
+_REMOTE_FOCUS_SNIPPET = r"""
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+core_id, tid = sys.argv[1], sys.argv[2]
+
+def find_bin(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    cands = [
+        f"/usr/bin/{name}",
+        f"/usr/local/bin/{name}",
+        f"/usr/sbin/{name}",
+        f"/opt/homebrew/bin/{name}",
+        str(Path.home() / ".local" / "bin" / name),
+    ]
+    if name == "herdr-app":
+        cands.append("/Applications/Herdr.app/Contents/MacOS/herdr-app")
+    for cand in cands:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return name
+
+def display_is_awake():
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr = shutil.which("hyprctl")
+        if hypr:
+            try:
+                p = subprocess.run([hypr, "monitors", "-j"], capture_output=True, text=True, timeout=0.6, check=False)
+                if p.returncode == 0 and p.stdout.strip():
+                    ms = json.loads(p.stdout)
+                    if isinstance(ms, list) and ms:
+                        if not any(
+                            isinstance(m, dict) and m.get("dpmsStatus", True) and not m.get("disabled", False)
+                            for m in ms
+                        ):
+                            return False
+            except Exception:
+                pass
+        pgrep = shutil.which("pgrep")
+        if pgrep:
+            try:
+                if subprocess.run([pgrep, "-x", "hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.4, check=False).returncode == 0:
+                    return False
+            except Exception:
+                pass
+    return True
+
+def run_json(cmd, timeout=1.5):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except Exception:
+        return 1, None
+    if p.returncode != 0 or not p.stdout.strip():
+        return p.returncode, None
+    try:
+        return 0, json.loads(p.stdout)
+    except Exception:
+        return 1, None
+
+if not display_is_awake():
+    print(json.dumps({"focused": False, "asleep": True}))
+    sys.exit(0)
+
+hc_bin = find_bin("hc")
+app_bin = find_bin("herdr-app")
+rc, st = run_json([app_bin, "status"], timeout=1.5)
+if rc != 0 or not isinstance(st, dict):
+    print(json.dumps({"focused": False}))
+    sys.exit(0)
+
+self_names = []
+if core_id:
+    mrc, mdata = run_json([hc_bin, "machine", "ls", "--json"], timeout=1.5)
+    if mrc == 0 and isinstance(mdata, dict):
+        for m in mdata.get("machines") or []:
+            if isinstance(m, dict) and m.get("id") == core_id and isinstance(m.get("name"), str):
+                self_names.append(m["name"])
+
+def matches_target(addr):
+    if not isinstance(addr, str) or not addr:
+        return False
+    if self_names:
+        return any(addr == f"{n}/{tid}" for n in self_names)
+    return addr.endswith(f"/{tid}")
+
+focused_match = matches_target(st.get("agent"))
+if not focused_match:
+    fp = st.get("focused_pane")
+    if isinstance(fp, str) and fp:
+        lrc, ldata = run_json([app_bin, "ls"], timeout=1.5)
+        if lrc == 0 and isinstance(ldata, dict):
+            for sp in ldata.get("spaces") or []:
+                for tb in sp.get("tabs") or []:
+                    for tm in tb.get("terminals") or []:
+                        if tm.get("pane") == fp and matches_target(tm.get("terminal")):
+                            focused_match = True
+                            break
+
+print(json.dumps({"focused": bool(focused_match)}))
+"""
+
+
+def local_display_is_awake() -> bool:
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr = shutil.which("hyprctl")
+        if hypr:
+            try:
+                proc = subprocess.run(
+                    [hypr, "monitors", "-j"],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.6,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    ms = json.loads(proc.stdout)
+                    if isinstance(ms, list) and ms:
+                        if not any(
+                            isinstance(m, dict)
+                            and m.get("dpmsStatus", True)
+                            and not m.get("disabled", False)
+                            for m in ms
+                        ):
+                            return False
+            except Exception:
+                pass
+        pgrep = shutil.which("pgrep")
+        if pgrep:
+            try:
+                if (
+                    subprocess.run(
+                        [pgrep, "-x", "hyprlock"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=0.4,
+                        check=False,
+                    ).returncode
+                    == 0
+                ):
+                    return False
+            except Exception:
+                pass
+    return True
+
+
+def is_remote_machine_focused(machine: str, core_id: str, tid: str, timeout: float = 1.5) -> bool:
+    code, data, _ = run_json(
+        [
+            HC,
+            "exec",
+            "--on",
+            machine,
+            "--timeout",
+            "2",
+            "--",
+            "python3",
+            "-c",
+            _REMOTE_FOCUS_SNIPPET,
+            core_id,
+            tid,
+        ],
+        timeout=timeout,
+    )
+    return bool(code == 0 and isinstance(data, dict) and data.get("focused"))
+
+
+def find_focused_remote_machine(machines: list[str], core_id: str, tid: str) -> str | None:
+    if not machines:
+        return None
+    if len(machines) == 1:
+        return machines[0] if is_remote_machine_focused(machines[0], core_id, tid) else None
+    pool = ThreadPoolExecutor(max_workers=min(4, len(machines)))
+    try:
+        future_map = {
+            pool.submit(is_remote_machine_focused, machine, core_id, tid): machine
+            for machine in machines
+        }
+        try:
+            for fut in as_completed(future_map, timeout=1.6):
+                try:
+                    if fut.result():
+                        return future_map[fut]
+                except Exception:
+                    pass
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def local_has_real_audio_sink() -> bool:
+    if sys.platform == "darwin":
+        return True
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return True
+    try:
+        proc = subprocess.run(
+            [pactl, "info"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if proc.returncode != 0:
+        return True
+    for line in proc.stdout.splitlines():
+        if line.startswith("Default Sink:"):
+            sink = line.partition(":")[2].strip()
+            if not sink or sink == "auto_null" or sink == "@DEFAULT_SINK@" or sink.endswith(".null"):
+                return False
+            return True
+    return True
+
+
+def play_local_audio(abs_path: str, start_secs: float) -> int:
+    start = max(0.0, start_secs)
+    file_uri = f"file:{abs_path}"
+    ss = f"{start:.2f}"
+    ffplay = shutil.which("ffplay")
+    if ffplay:
+        os.execv(
+            ffplay,
+            [
+                ffplay,
+                "-nodisp",
+                "-vn",
+                "-autoexit",
+                "-loglevel",
+                "quiet",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-ss",
+                ss,
+                "-i",
+                file_uri,
+            ],
+        )
+    mpv = shutil.which("mpv")
+    if mpv:
+        os.execv(
+            mpv,
+            [mpv, "--no-video", "--really-quiet", f"--start={ss}", "--", abs_path],
+        )
+    if start < 0.5:
+        for name in ("pw-play", "paplay", "aplay"):
+            cand = shutil.which(name)
+            if cand:
+                os.execv(cand, [cand, "--", abs_path])
+        afplay = shutil.which("afplay")
+        if afplay:
+            os.execv(afplay, [afplay, abs_path])
+    return 127
+
+
+_REMOTE_AUDIO_CHUNK_BYTES = 3_000_000  # ~4 MB base64, safely under hc exec's 8 MiB stdin cap
+
+_REMOTE_AUDIO_CHECK_SNIPPET = r"""
+import json, os, sys
+from pathlib import Path
+
+key, expected_size = sys.argv[1], int(sys.argv[2])
+cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+cache_dir = cache_base / "eixo" / "remote-audio"
+target = cache_dir / key
+ok = (
+    cache_dir.is_dir()
+    and not cache_dir.is_symlink()
+    and cache_dir.lstat().st_uid == os.getuid()
+    and target.is_file()
+    and not target.is_symlink()
+    and target.lstat().st_uid == os.getuid()
+    and target.stat().st_size == expected_size
+)
+print(json.dumps({"cached": ok, "path": str(target)}))
+"""
+
+_REMOTE_AUDIO_WRITE_SNIPPET = r"""
+import base64, os, sys
+from pathlib import Path
+
+key, upload_id, offset, final = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1"
+cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+cache_dir = cache_base / "eixo" / "remote-audio"
+cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+if cache_dir.is_symlink() or cache_dir.lstat().st_uid != os.getuid():
+    raise RuntimeError("unsafe remote audio cache dir")
+os.chmod(cache_dir, 0o700)
+target = cache_dir / key
+part = cache_dir / f".{key}.{upload_id}.part"
+raw = sys.stdin.read().strip()
+data = base64.b64decode(raw) if raw else b""
+flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if offset == 0 else os.O_APPEND)
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+fd = os.open(part, flags, 0o600)
+try:
+    os.write(fd, data)
+finally:
+    os.close(fd)
+os.chmod(part, 0o600)
+if final:
+    os.replace(part, target)
+    os.chmod(target, 0o600)
+    files = sorted(
+        (p for p in cache_dir.iterdir() if p.is_file() and not p.name.startswith(".")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in files[20:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+"""
+
+
+def ensure_remote_audio_cached(machine: str, abs_path: str) -> str | None:
+    st = os.stat(abs_path)
+    ext = Path(abs_path).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+        ext = ".audio"
+    key = hashlib.sha1(f"{abs_path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:20] + ext
+    code, data, err = run_json(
+        [
+            HC,
+            "exec",
+            "--on",
+            machine,
+            "--timeout",
+            "10",
+            "--",
+            "python3",
+            "-c",
+            _REMOTE_AUDIO_CHECK_SNIPPET,
+            key,
+            str(st.st_size),
+        ],
+        timeout=12.0,
+    )
+    if code != 0 or not isinstance(data, dict) or not isinstance(data.get("path"), str):
+        log_debug(f"play remote cache check failed machine={machine} rc={code} err={err!r}")
+        return None
+    remote_path = data["path"]
+    if data.get("cached"):
+        return remote_path
+
+    total = st.st_size
+    upload_id = f"{os.getpid()}-{int(time.time() * 1000)}"
+    with open(abs_path, "rb") as fh:
+        offset = 0
+        while True:
+            chunk = fh.read(_REMOTE_AUDIO_CHUNK_BYTES)
+            next_offset = offset + len(chunk)
+            is_final = next_offset >= total or not chunk
+            payload = base64.b64encode(chunk).decode("ascii")
+            try:
+                proc = subprocess.run(
+                    [
+                        HC,
+                        "exec",
+                        "--on",
+                        machine,
+                        "-i",
+                        "--timeout",
+                        "30",
+                        "--",
+                        "python3",
+                        "-c",
+                        _REMOTE_AUDIO_WRITE_SNIPPET,
+                        key,
+                        upload_id,
+                        str(offset),
+                        "1" if is_final else "0",
+                    ],
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=35.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                log_debug(f"play remote upload error machine={machine}: {exc}")
+                return None
+            if proc.returncode != 0:
+                log_debug(
+                    f"play remote upload failed machine={machine} rc={proc.returncode} err={proc.stderr.strip()!r}"
+                )
+                return None
+            offset = next_offset
+            if is_final:
+                break
+    return remote_path
+
+
+def play_remote_audio(machine: str, abs_path: str, start_secs: float) -> int:
+    remote_path = ensure_remote_audio_cached(machine, abs_path)
+    if not remote_path:
+        log_debug(f"play remote upload failed, falling back to local machine={machine}")
+        return play_local_audio(abs_path, start_secs)
+    start = max(0.0, start_secs)
+    ss = f"{start:.2f}"
+    remote_player = (
+        'ss="$1"; path="$2"; '
+        'if command -v ffplay >/dev/null 2>&1; then '
+        'exec ffplay -nodisp -vn -autoexit -loglevel error -protocol_whitelist file,pipe -ss "$ss" -i "file:$path"; '
+        'elif command -v mpv >/dev/null 2>&1; then '
+        'exec mpv --no-video --really-quiet --start="$ss" -- "$path"; '
+        'elif command -v pw-play >/dev/null 2>&1; then '
+        'exec pw-play -- "$path"; '
+        'elif command -v paplay >/dev/null 2>&1; then '
+        'exec paplay -- "$path"; '
+        'elif command -v afplay >/dev/null 2>&1; then '
+        'exec afplay "$path"; '
+        'elif command -v aplay >/dev/null 2>&1; then '
+        'exec aplay -q -- "$path"; '
+        'else exit 127; fi'
+    )
+    hc_cmd = [
+        HC,
+        "exec",
+        "--on",
+        machine,
+        "--timeout",
+        "600",
+        "--",
+        "sh",
+        "-c",
+        remote_player,
+        "_",
+        ss,
+        remote_path,
+    ]
+    log_debug(f"play remote machine={machine} start={ss} path={abs_path!r} cached={remote_path!r}")
+    rem = subprocess.Popen(
+        hc_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    def _stop(_sig: int, _frame: Any) -> None:
+        try:
+            rem.terminate()
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGHUP, _stop)
+    rem_err = b""
+    try:
+        _, rem_err = rem.communicate()
+        rc = rem.returncode
+    finally:
+        if rem.poll() is None:
+            try:
+                rem.terminate()
+                rem.wait(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    rem.kill()
+                    rem.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    if rc not in (0, -signal.SIGTERM, -signal.SIGINT, -signal.SIGHUP):
+        err_line = rem_err.decode("utf-8", errors="replace").strip().splitlines()[:1]
+        log_debug(f"play remote exited rc={rc} err={err_line!r}")
+    return rc
+
+
+def handle_play(path: str, start_raw: str = "0") -> int:
+    resolved = Path(os.path.expanduser(path)).resolve()
+    if not resolved.is_file():
+        print(f"herdr-hook: audio file not found: {resolved}", file=sys.stderr)
+        return 1
+    try:
+        start_secs = max(0.0, float(start_raw))
+    except ValueError:
+        start_secs = 0.0
+    abs_path = str(resolved)
+    tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if tid:
+        status = herdr_app_status()
+        local_focused = local_display_is_awake() and is_local_terminal_focused(status, tid)
+        if local_focused and local_has_real_audio_sink():
+            log_debug(f"play local (focused) tid={tid} path={abs_path!r}")
+            return play_local_audio(abs_path, start_secs)
+        remote_machines = connected_remote_machines()
+        if remote_machines:
+            core_id = local_core_id()
+            peer = find_focused_remote_machine(remote_machines, core_id, tid)
+            if peer:
+                return play_remote_audio(peer, abs_path, start_secs)
+    log_debug(f"play local (fallback) tid={tid} path={abs_path!r}")
+    return play_local_audio(abs_path, start_secs)
 
 
 def trigger_remote_viewer_open(machine: str, core_id: str, tid: str, timeout: float = 0.7) -> bool:
@@ -1302,7 +1840,7 @@ def handle_open() -> int:
     after = os.environ.get("EIXO_OPEN_AFTER", "").strip()
     compare_mode = os.environ.get("EIXO_OPEN_COMPARE_MODE", "").strip().lower()
 
-    supported_file_kinds = {"image", "video", "pdf", "html", "markdown", "text", "binary"}
+    supported_file_kinds = {"image", "video", "audio", "pdf", "html", "markdown", "text", "binary"}
     has_compare = bool(before and after and os.path.isfile(before) and os.path.isfile(after))
     if has_compare:
         req_kind = "compare"
@@ -1331,7 +1869,8 @@ def handle_open() -> int:
     log_debug(f"open dispatch tid={tid} seq={seq} kind={req_kind} path={path!r}")
 
     status_before = herdr_app_status()
-    local_focused = is_local_terminal_focused(status_before, tid)
+    local_awake = local_display_is_awake()
+    local_focused = local_awake and is_local_terminal_focused(status_before, tid)
     had_local_overlay = bool(
         status_before
         and isinstance(status_before.get("overlays"), list)
@@ -1407,7 +1946,7 @@ def handle_open() -> int:
                         if retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03):
                             retry_herdr_do(["mod.open", "--name", VIEWER_MOD], retries=1, delay=0.03)
 
-        if not checked_local_fallback and elapsed >= 0.35 and not had_local_overlay:
+        if not checked_local_fallback and elapsed >= 0.35 and not had_local_overlay and local_awake:
             checked_local_fallback = True
             st = herdr_app_status()
             if (
@@ -1423,12 +1962,9 @@ def handle_open() -> int:
             break
         time.sleep(0.03)
 
-    if remote_opened:
-        log_debug(f"open confirmed via remote overlay seq={seq} in {(time.monotonic() - t0) * 1000:.0f}ms")
-        return 0
-
-    # No active Herdr client handled the request (e.g. mobile or plain SSH):
-    # clear stale open label so it doesn't fire unexpectedly later, then fall back to eixo modal.
+    # No active Herdr client ACKed the request (e.g. mobile, plain SSH, or a sleeping peer
+    # whose stale overlay never rendered): clear the open label so it doesn't fire later,
+    # then exit 1 so eixo opens its built-in TUI modal.
     try:
         subprocess.run(
             [HC, "label", tid, f"{OPEN_LABEL}="],
@@ -1439,7 +1975,9 @@ def handle_open() -> int:
         )
     except (OSError, subprocess.SubprocessError):
         pass
-    log_debug(f"open timeout seq={seq} after {(time.monotonic() - t0) * 1000:.0f}ms (fallback to TUI modal)")
+    log_debug(
+        f"open timeout seq={seq} remote_opened={remote_opened} after {(time.monotonic() - t0) * 1000:.0f}ms (fallback to TUI modal)"
+    )
     return 1
 
 
@@ -1450,6 +1988,11 @@ def main(argv: list[str]) -> int:
     sub = argv[1]
     if sub == "open":
         return handle_open()
+    if sub == "play":
+        if len(argv) < 3:
+            print("usage: herdr-hook.py play <path> [start_secs]", file=sys.stderr)
+            return 2
+        return handle_play(argv[2], argv[3] if len(argv) > 3 else "0")
     if sub == "subagent":
         if len(argv) < 3:
             print("usage: herdr-hook.py subagent <started|open|ended>", file=sys.stderr)

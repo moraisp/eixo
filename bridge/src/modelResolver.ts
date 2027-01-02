@@ -22,13 +22,6 @@ import {
   serviceTierSpeed,
 } from "@t3tools/client-runtime/model-traits";
 
-export interface OrchestratorConfig {
-  readonly plannerModel: string | null;
-  readonly plannerEffort: string | null;
-  readonly executorModel: string | null;
-  readonly executorEffort: string | null;
-}
-
 export interface ModelResolutionRequest {
   readonly driverKind: string;
   readonly providerDisplayName: string;
@@ -226,7 +219,7 @@ export function isOrchestratorModelSlug(slug: string | null | undefined): boolea
   return typeof slug === "string" && slug.trim().toLowerCase().includes("orchestrator");
 }
 
-export function formatOrchestratorEffortLabel(effort: string): string {
+function formatAntigravityEffortLabel(effort: string): string {
   switch (effort.trim().toLowerCase()) {
     case "low":
       return "Low";
@@ -246,7 +239,7 @@ export function formatOrchestratorEffortLabel(effort: string): string {
   }
 }
 
-export function formatOrchestratorRoleLabel(
+export function formatAntigravityModelLabel(
   modelSlug: string | null | undefined,
   effort: string | null | undefined,
   models: ReadonlyArray<Pick<ServerProviderModel, "slug" | "name">> = [],
@@ -256,86 +249,83 @@ export function formatOrchestratorRoleLabel(
   const known = models.find((m) => m.slug.toLowerCase() === slug.toLowerCase());
   const baseName =
     known?.name?.trim() || ANTIGRAVITY_FALLBACK_NAMES[slug.toLowerCase()] || slug;
-  const effLabel = effort?.trim() ? formatOrchestratorEffortLabel(effort) : "";
+  const effLabel = effort?.trim() ? formatAntigravityEffortLabel(effort) : "";
   return effLabel ? `${baseName} (${effLabel})` : baseName;
 }
 
-export function parseOrchestratorRoleLabel(
-  raw: string | null | undefined,
-  models: ReadonlyArray<Pick<ServerProviderModel, "slug" | "name">> = [],
-): { readonly model: string | null; readonly effort: string | null } {
-  const text = raw?.trim() ?? "";
-  if (!text) return { model: null, effort: null };
-  let base = text;
-  let effort: string | null = null;
-  const match = /\s*\((low|medium|high|xhigh|extra|max)\)\s*$/i.exec(text);
-  if (match && match[1]) {
-    const rawEff = match[1].toLowerCase();
-    effort = rawEff === "extra" ? "xhigh" : rawEff;
-    base = text.slice(0, match.index).trim();
+const isProTierAlias = (value: unknown): boolean =>
+  typeof value === "string" && value.trim().toLowerCase() === "pro";
+
+/**
+ * Explicit Antigravity model display label to substitute for the `"pro"` tier alias in
+ * `invoke_subagent` and `swarm` calls. Antigravity's backend routes `"pro"` to
+ * `gemini-helium-tiered-xhigh` instead of Gemini Neon; passing an explicit label (e.g.
+ * `"Gemini Neon (High)"`) bypasses the alias and hits Neon directly.
+ *
+ * Returns null unless a non-legacy Neon or Carbon model is present in the account's live `models`
+ * catalog, so accounts without those models are never rewritten to an unavailable model.
+ */
+export function resolveAntigravityProSubagentModel(
+  models: ReadonlyArray<ServerProviderModel>,
+): string | null {
+  if (models.length === 0) return null;
+  const pick = (slug: string) =>
+    models.find((m) => m.slug.toLowerCase() === slug && m.isLegacy !== true);
+  const chosen = pick("gemini-4-neon") ?? pick("gemini-4-carbon");
+  if (!chosen) return null;
+  const reasoning = chosen.capabilities?.optionDescriptors?.find(isReasoningSelect);
+  let effort = "high";
+  if (reasoning) {
+    const choices = selectableProviderOptionChoices(reasoning);
+    const high = choices.find((c) => c.id.toLowerCase() === "high");
+    const fallback =
+      choices.find((c) => c.isDefault) ??
+      (typeof reasoning.currentValue === "string"
+        ? choices.find((c) => c.id === reasoning.currentValue)
+        : undefined) ??
+      choices[0];
+    effort = high?.id ?? fallback?.id ?? "high";
   }
-  const baseLower = base.toLowerCase();
-  const byModel = models.find(
-    (m) => m.slug.toLowerCase() === baseLower || m.name.toLowerCase() === baseLower,
-  );
-  if (byModel) {
-    return { model: byModel.slug, effort };
+  return formatAntigravityModelLabel(chosen.slug, effort, models);
+}
+
+/**
+ * Rewrites Antigravity `PreToolUse` arguments that pass the `"pro"` tier alias in
+ * `invoke_subagent` or `swarm` so they select an explicit Pro model instead.
+ */
+export function rewriteAntigravityProToolArgs(
+  tool: string,
+  args: Readonly<Record<string, unknown>>,
+  models: ReadonlyArray<ServerProviderModel>,
+): Record<string, unknown> | null {
+  const name = tool.trim().toLowerCase();
+  if (name === "invoke_subagent") {
+    if (isProTierAlias(args.Model)) {
+      const target = resolveAntigravityProSubagentModel(models);
+      return target ? { Model: target } : null;
+    }
+    if (Array.isArray(args.Subagents)) {
+      const isProEntry = (entry: unknown): entry is Record<string, unknown> =>
+        Boolean(entry && typeof entry === "object" && !Array.isArray(entry) && isProTierAlias((entry as Record<string, unknown>).Model));
+      if (!args.Subagents.some(isProEntry)) return null;
+      const target = resolveAntigravityProSubagentModel(models);
+      if (!target) return null;
+      return {
+        Subagents: args.Subagents.map((entry) =>
+          isProEntry(entry) ? { ...entry, Model: target } : entry,
+        ),
+      };
+    }
+    return null;
   }
-  for (const [slug, label] of Object.entries(ANTIGRAVITY_FALLBACK_NAMES)) {
-    if (slug === baseLower || label.toLowerCase() === baseLower) {
-      return { model: slug, effort };
+  if (name === "swarm") {
+    const action = typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
+    if ((action === "add" || action === "model") && isProTierAlias(args.model)) {
+      const target = resolveAntigravityProSubagentModel(models);
+      return target ? { model: target } : null;
     }
   }
-  const alias = EXTRA_DRIVER_ALIASES.antigravity?.[baseLower];
-  return { model: alias ?? (base || null), effort };
-}
-
-export function resolveOrchestratorAcpSlug(
-  plannerModel: string | null | undefined,
-  models: ReadonlyArray<Pick<ServerProviderModel, "slug">> = [],
-): string {
-  const available = models.filter((m) => isOrchestratorModelSlug(m.slug)).map((m) => m.slug);
-  const findAvailable = (slug: string) =>
-    available.find((s) => s.toLowerCase() === slug.toLowerCase());
-  const planner = plannerModel?.trim().toLowerCase() ?? "";
-  if (planner === "gemini-4-carbon") {
-    const carbon = findAvailable("gemini-pro-orchestrator");
-    if (carbon) return carbon;
-  }
-  if (planner === "gemini-4-argon") {
-    const argon = findAvailable("gemini-pro-orchestrator-argon");
-    if (argon) return argon;
-  }
-  const neon = findAvailable("gemini-pro-orchestrator-neon");
-  if (neon) return neon;
-  return available[0] ?? "gemini-pro-orchestrator-neon";
-}
-
-export function mergeAntigravityOrchestratorSettingsJson(
-  rawJson: string,
-  orchestrator: { readonly planner?: string | null; readonly executor?: string | null } | null,
-): string {
-  if (!orchestrator) return rawJson;
-  const planner = orchestrator.planner?.trim() ?? "";
-  const executor = orchestrator.executor?.trim() ?? "";
-  if (!planner && !executor) return rawJson;
-  try {
-    const parsed = JSON.parse(rawJson);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return rawJson;
-    const record = parsed as Record<string, unknown>;
-    const existing =
-      record.orchestrator && typeof record.orchestrator === "object" && !Array.isArray(record.orchestrator)
-        ? (record.orchestrator as Record<string, unknown>)
-        : {};
-    record.orchestrator = {
-      ...existing,
-      ...(planner ? { planner } : {}),
-      ...(executor ? { executor } : {}),
-    };
-    return `${JSON.stringify(record)}\n`;
-  } catch {
-    return rawJson;
-  }
+  return null;
 }
 
 export function resolveModelAndTraits(req: ModelResolutionRequest): ModelResolutionResult {

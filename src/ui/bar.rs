@@ -1253,7 +1253,6 @@ mod tests {
                 model: "gpt-6-luna".into(),
                 effort: Some("high".into()),
                 speed: None,
-                orchestrator: None,
             },
         );
         let from_saved = row(&app, 160);

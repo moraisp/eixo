@@ -23,6 +23,10 @@
 
 - The daemon checks the requested mode again after taking a snapshot. An interrupted or rejected capture leaves earlier snapshots and pending instructions intact.
 - While a rewind is in progress, the daemon blocks new turns, resumes and further rewinds. Replaying a turn now gets a unique execution ID, even after repeated rollbacks.
+- Switching a long conversation to Antigravity no longer loses its latest turns and your prompt. Antigravity cuts prompts at 192 KB, so eixo now compacts the conversation to fit and says so.
+- When Cursor finishes summarizing without advancing its checkpoint, eixo rolls over to a fresh thread seeded with Cursor’s own summary instead of keeping the pre-compaction context.
+- Antigravity subagent and swarm calls requesting the `"pro"` tier route directly to Gemini Neon (or Carbon) when available on the account, and the model picker simplifies Antigravity selection by removing the separate orchestrator sub-model fields.
+- Esc quick-return now arms only on fresh user prompts, not continuations, `/continue`, wake turns or reconnects.
 - Antigravity’s standalone network error message now triggers recovery. Quoting the same text in a reply leaves the turn complete.
 - `auto_resume_max_retries` accepts 0–120 and still defaults to 3. Lowering the limit cancels pending retries over budget. Use `/settings auto_resume_max_retries off` to stop transient retries. Waiting for a known usage reset has a separate setting.
 
@@ -34,6 +38,10 @@
 
 ### Panes and previews
 
+- Antigravity answers faster in conversations with large images, audio or video. It sends them again with every request, so eixo now gives it small copies at the detail its models can use, and only the section it asked for. Your files stay as they are. Turn it off with `/settings lean_agent_media off`. [Measurements](docs/performance.md#media-in-antigravity).
+- Mermaid diagrams in the timeline, Markdown modal and Herdr viewer render with theme-aware multi-color styling.
+- Audio and video modals can stream over Tailscale (or localhost) with a QR code via **w** (`[w Listen]` / `[w Watch]`). Herdr adds audio playback, waveform scrubbing and display-awake checks before routing previews to a remote peer.
+- Auto theme mode probes live terminal colors and improves light-theme contrast. Mouse selections copy automatically by default (`/settings auto_copy_on_selection`).
 - `eixo --setup=herdr` adds a launcher entry alongside your existing programs. Click an agent to open or park its side pane. `/team view` and `/team ask` respect open panes.
 - Herdr can open media on the connected machine viewing the terminal. The viewer refreshes without flashing old images, reports native open failures and gives downloads a fresh timestamp.
 - Failed pane launches and session resets clear stale hooks. A failed attempt to reopen an existing pane preserves the original.
@@ -41,6 +49,7 @@
 
 ### Testing and installation
 
+- Daemon startup now discovers Node.js 26+ across `EIXO_NODE`, `PATH`, Homebrew and version managers (`mise`, `nvm`, `fnm`, `asdf`, `volta`, `nodenv`, `n`, `proto`), avoiding project-local older shims.
 - CI builds and tests the app on Linux and macOS. It checks clean installs and verifies that upgrades preserve settings, custom themes and unrelated binaries. CI calls no models.
 - The live test runner supports Pi and OpenCode with `--model`. It retries only rate limits, keeps the requested model and effort, and records each attempt. `--retries 0` disables retries.
 

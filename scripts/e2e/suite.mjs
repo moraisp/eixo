@@ -140,8 +140,9 @@ export function createSuite({ harness, cfg, daemon, meter, meterOf, perMinute, o
     if (wanted.length === 0) return;
     const index = lanes.length + 1;
     lanes.push(async () => {
-      // A name that says nothing, or a model takes it for an answer.
-      const dir = NodePath.join(root, "work", `${runPrefix}w${index}`);
+      // Keep lane workspaces outside `root` (`EIXO_DATA_DIR`) so eixo's protected-data-dir guard
+      // does not treat test files as eixo's own state.
+      const dir = NodePath.join(root, "..", `${harness}-work`, `${runPrefix}w${index}`);
       NodeFS.mkdirSync(dir, { recursive: true });
       const t0 = Date.now();
       let error = "its lane never got to it";

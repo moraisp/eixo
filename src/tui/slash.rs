@@ -700,7 +700,9 @@ pub(super) fn try_handle_local_slash(
         }
         "/effort" => {
             if app.is_orchestrator() {
-                app.set_toast("Orchestrator effort is configured per role in Model Picker (Alt+M)");
+                app.set_toast(
+                    "Orchestrator presets have fixed effort (use /team for custom roles)",
+                );
             } else if arg.is_empty() {
                 cycle_effort(app, client, tx);
             } else {

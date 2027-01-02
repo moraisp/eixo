@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import mimetypes
@@ -10,24 +11,33 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 APP_HOME = Path(os.environ.get("HERDR_APP_HOME") or (Path.home() / ".config" / "herdr-app"))
 DATA_REL = Path("data/eixo_viewer")
 DATA_DIR = APP_HOME / DATA_REL
+AUDIO_STATE_FILE = DATA_DIR / ".audio-player.json"
+AUDIO_PLAYER_NAMES = {"ffplay", "mpv", "pw-play", "paplay", "afplay", "aplay"}
 NATIVE_GPUI_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 IMAGE_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff",
     ".svg", ".ico", ".avif", ".heic", ".psd",
 }
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".mpeg", ".mpg", ".gif"}
+AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus"}
 PDF_EXTS = {".pdf"}
 HTML_EXTS = {".html", ".htm"}
 MARKDOWN_EXTS = {".md", ".markdown", ".mdx"}
+MERMAID_EXTS = {".mmd", ".mermaid"}
 CHUNK_BYTES = 4_000_000  # ~5.33 MB base64, safely under hc exec's 8 MiB stdout cap
 MAX_VIDEO_FRAMES = 720
 MAX_VIDEO_FPS = 60.0
@@ -406,6 +416,219 @@ def _prepare_video_frames(orig_local: Path) -> dict:
     }
 
 
+def _probe_audio(src: Path) -> dict:
+    info = {
+        "duration": 0.0,
+        "codec": src.suffix.lower().lstrip(".") or "audio",
+        "sample_rate": 0,
+        "channels": 0,
+        "bit_rate": 0,
+    }
+    try:
+        out = _run(
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+            "-print_format", "json", "-show_streams", "-show_format", f"file:{src.resolve()}",
+            timeout=10,
+        ).stdout
+        data = json.loads(out)
+        streams = data.get("streams") or []
+        astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        fmt = data.get("format") or {}
+        dur = float(fmt.get("duration") or (astream or {}).get("duration") or 0)
+        if dur > 0:
+            info["duration"] = round(dur, 2)
+        if astream:
+            if astream.get("codec_name"):
+                info["codec"] = str(astream["codec_name"])
+            if astream.get("sample_rate"):
+                info["sample_rate"] = int(float(astream["sample_rate"]))
+            if astream.get("channels"):
+                info["channels"] = int(astream["channels"])
+        br = fmt.get("bit_rate") or (astream or {}).get("bit_rate")
+        if br:
+            info["bit_rate"] = int(float(br))
+    except Exception:
+        pass
+    return info
+
+
+def _render_audio_waveform(src: Path) -> Path | None:
+    st = src.stat()
+    key = hashlib.sha1(f"aud1|{src.name}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:20]
+    out_png = DATA_DIR / f"aud-{key}.png"
+    if out_png.is_file() and out_png.stat().st_size > 0:
+        return out_png
+    tmp_png = out_png.with_suffix(f".{os.getpid()}.tmp.png")
+    try:
+        filt = (
+            "color=c=#0f172a:s=1200x260[bg];"
+            "[0:a]showwavespic=s=1160x228:colors=#38bdf8|#a855f7:split_channels=1[fg];"
+            "[bg][fg]overlay=20:16"
+        )
+        _run(
+            "ffmpeg", "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+            "-i", f"file:{src.resolve()}", "-filter_complex", filt,
+            "-frames:v", "1", "-update", "1", str(tmp_png),
+            timeout=20,
+        )
+        if tmp_png.is_file() and tmp_png.stat().st_size > 0:
+            os.replace(tmp_png, out_png)
+            return out_png
+    except Exception:
+        pass
+    finally:
+        tmp_png.unlink(missing_ok=True)
+    return None
+
+
+def _prepare_audio(orig_local: Path) -> dict:
+    info = _probe_audio(orig_local)
+    wave = _render_audio_waveform(orig_local)
+    w, h = _probe_dims(wave) if wave else (0, 0)
+    out = {
+        "audio_local": str(orig_local),
+        "duration": info["duration"],
+        "codec": info["codec"],
+        "sample_rate": info["sample_rate"],
+        "channels": info["channels"],
+        "bit_rate": info["bit_rate"],
+    }
+    if wave and w > 0 and h > 0:
+        out.update({
+            "rel": str(DATA_REL / wave.name),
+            "abs": str(wave),
+            "width": w,
+            "height": h,
+        })
+    else:
+        out.update({"rel": "", "abs": str(orig_local), "width": 0, "height": 0})
+    return out
+
+
+def _pid_matches_audio_player(pid: int, expected_name: str = "") -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                rest = raw[rparen + 2:].split()
+                if rest and rest[0] == "Z":
+                    return False
+        except OSError:
+            return False
+    proc_comm = Path(f"/proc/{pid}/comm")
+    if proc_comm.is_file():
+        try:
+            comm = proc_comm.read_text(encoding="utf-8", errors="replace").strip()
+            if expected_name and comm == expected_name:
+                return True
+            if comm in AUDIO_PLAYER_NAMES:
+                return True
+            # Wrapper scripts (e.g. in tests) may run under python/sh: check argv[0]/argv[1] basenames.
+            raw_args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+            basenames = {
+                Path(arg.decode("utf-8", errors="replace")).name
+                for arg in raw_args[:2]
+                if arg
+            }
+            if expected_name and expected_name in basenames:
+                return True
+            return bool(basenames & AUDIO_PLAYER_NAMES)
+        except OSError:
+            return False
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True, text=True, timeout=2, check=False,
+        ).stdout.strip()
+        if not out:
+            return False
+        base = Path(out).name
+        if expected_name and base == expected_name:
+            return True
+        return base in AUDIO_PLAYER_NAMES
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def _audio_state_lock():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = DATA_DIR / ".audio-player.lock"
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_audio_state() -> dict | None:
+    try:
+        if not AUDIO_STATE_FILE.is_file():
+            return None
+        data = json.loads(AUDIO_STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_audio_state(state: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = AUDIO_STATE_FILE.with_name(f"{AUDIO_STATE_FILE.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (json.dumps(state) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, AUDIO_STATE_FILE)
+
+
+def _stop_tracked_audio_player_unlocked(only_pid: int | None = None) -> bool:
+    st = _read_audio_state()
+    if not st:
+        return False
+    pid = int(st.get("pid") or 0)
+    player = str(st.get("player") or "")
+    if only_pid is not None and pid != only_pid:
+        return False
+    stopped = False
+    if pid > 0 and _pid_matches_audio_player(pid, player):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+            stopped = True
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+            except OSError:
+                pass
+    try:
+        AUDIO_STATE_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return stopped
+
+
+def _stop_tracked_audio_player(only_pid: int | None = None) -> bool:
+    with _audio_state_lock():
+        return _stop_tracked_audio_player_unlocked(only_pid=only_pid)
+
+
 def _probe_pdf_pages(pdf_local: Path) -> int:
     try:
         out = _run("pdfinfo", str(pdf_local), timeout=10).stdout
@@ -560,7 +783,11 @@ def _read_text_preview(path: Path) -> tuple:
 def _sweep_cache(keep: int = 40, keep_videos: int = 3, keep_pdfs: int = 6) -> None:
     try:
         # By when a file came here. Its mtime is that of the original.
-        files = sorted((p for p in DATA_DIR.glob("*") if p.is_file()), key=lambda p: p.stat().st_ctime, reverse=True)
+        files = sorted(
+            (p for p in DATA_DIR.glob("*") if p.is_file() and not p.name.startswith(".")),
+            key=lambda p: p.stat().st_ctime,
+            reverse=True,
+        )
         for old in files[keep:]:
             old.unlink(missing_ok=True)
         vids = sorted((p for p in DATA_DIR.glob("vid-*") if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -625,6 +852,8 @@ def cmd_prepare(args) -> None:
 
     if kind == "video" or (not kind and suf in VIDEO_EXTS) or (kind == "image" and suf == ".gif"):
         out.update({"doc_kind": "video", **_prepare_video_frames(local)})
+    elif kind == "audio" or (not kind and suf in AUDIO_EXTS):
+        out.update({"doc_kind": "audio", **_prepare_audio(local)})
     elif kind == "pdf" or suf in PDF_EXTS:
         out.update({"doc_kind": "pdf", **_render_pdf_page(local, args.page or 1)})
     elif kind == "html" or suf in HTML_EXTS:
@@ -636,7 +865,23 @@ def cmd_prepare(args) -> None:
         if out["has_preview"]:
             out.update({"rel": str(DATA_REL / snap.name), "abs": str(snap), "width": w, "height": h})
     elif kind == "markdown" or suf in MARKDOWN_EXTS:
-        out["doc_kind"] = "markdown" if add_text("markdown") else "binary"
+        if add_text("markdown"):
+            out["doc_kind"] = "markdown"
+            segs = _build_markdown_segments(out.get("text") or "")
+            if segs:
+                out["md_segments"] = segs
+        else:
+            out["doc_kind"] = "binary"
+    elif kind == "mermaid" or suf in MERMAID_EXTS:
+        if add_text("mermaid"):
+            art_list = _render_mermaid_batch([out.get("text") or ""])
+            if art_list and art_list[0] is not None:
+                out["doc_kind"] = "markdown"
+                out["md_segments"] = [{"type": "mermaid", "kind": art_list[0].get("kind"), "rows": art_list[0]["rows"]}]
+            else:
+                out["doc_kind"] = "code"
+        else:
+            out["doc_kind"] = "binary"
     elif kind == "image" or suf in IMAGE_EXTS:
         disp = _display_asset(local)
         w, h = _probe_dims(disp)
@@ -647,6 +892,370 @@ def cmd_prepare(args) -> None:
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         out.update({"doc_kind": "binary", "mime": mime})
     print(json.dumps(out))
+
+
+_MERMAID_BATCH_JS = r"""
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [entry] = process.argv.slice(1);
+const sources = JSON.parse(fs.readFileSync(0, "utf8"));
+const mod = await import(pathToFileURL(entry).href);
+
+const HORIZ = new Set(["─","═","┬","┴","┼","╤","╧","╪","╌","┄","━","┯","┷","┳","┻"]);
+const VERT = new Set(["│","║","├","┤","┼","╟","╢","╫","┆","┊","┃","┠","┨","┣","┫"]);
+const ARROW = new Set(["▼","▲","▶","◀","►","◄","◆","◇","●","×","o"]);
+const SHAPE = {
+  "┌": { tr: "┐", bl: "└", br: "┘", kind: "rect" },
+  "╭": { tr: "╮", bl: "╰", br: "╯", kind: "round" },
+  "╔": { tr: "╗", bl: "╚", br: "╝", kind: "diamond" },
+};
+const GROUP_TONES = ["magenta", "green", "blue", "orange", "yellow", "cyan"];
+const SERIES_TONES = ["blue", "green", "magenta", "orange", "cyan", "yellow"];
+
+function graphemes(s) {
+  return [...s];
+}
+
+function renderOne(rawSrc) {
+  try {
+    const src = rawSrc.replace(/"([^"\n]*)"/g, (m) => m.replace(/(^|[^\\])((?:\\\\)*)\\n/g, "$1$2<br/>"));
+    const art = mod.render(src);
+    if (!art || !Array.isArray(art.styled) || art.styled.length === 0) return null;
+    const kind = typeof mod.diagramKind === "function" ? (mod.diagramKind(src) ?? null) : null;
+
+    const grid = art.styled.map((row) => {
+      const cells = [];
+      for (const span of row) {
+        const cls = typeof mod.resolveClassStyle === "function" ? mod.resolveClassStyle(span.classes, art.classDefs) : null;
+        for (const ch of graphemes(span.text)) {
+          cells.push({
+            ch,
+            role: span.role,
+            stroke: cls?.stroke,
+            color: cls?.color,
+            fill: cls?.fill,
+            bold: Boolean(cls?.bold),
+          });
+        }
+      }
+      return cells;
+    });
+
+    const boxes = [];
+    for (let y0 = 0; y0 < grid.length; y0++) {
+      const row = grid[y0];
+      for (let x0 = 0; x0 < row.length; x0++) {
+        const c = row[x0];
+        if (c.role !== "border" || !SHAPE[c.ch]) continue;
+        const sh = SHAPE[c.ch];
+        let x1 = -1;
+        let topText = false;
+        let topHoriz = false;
+        for (let x = x0 + 1; x < row.length; x++) {
+          const rc = row[x];
+          if (rc.role === "border") {
+            if (rc.ch === sh.tr) { x1 = x; break; }
+            if (HORIZ.has(rc.ch)) { topHoriz = true; continue; }
+            break;
+          }
+          if (rc.role === "text") { topText = true; continue; }
+          break;
+        }
+        if (x1 <= x0 + 1 || (!topHoriz && !topText)) continue;
+        let y1 = -1;
+        let botText = false;
+        for (let y = y0 + 1; y < grid.length; y++) {
+          const lc = grid[y]?.[x0];
+          const rc = grid[y]?.[x1];
+          if (!lc || !rc) break;
+          if (lc.role === "border" && rc.role === "border" && lc.ch === sh.bl && rc.ch === sh.br) {
+            let ok = true;
+            let bh = false;
+            for (let x = x0 + 1; x < x1; x++) {
+              const bc = grid[y]?.[x];
+              if (!bc) { ok = false; break; }
+              if (bc.role === "border" && HORIZ.has(bc.ch)) bh = true;
+              else if (bc.role === "text") botText = true;
+              else { ok = false; break; }
+            }
+            if (ok && (bh || botText)) y1 = y;
+            break;
+          }
+          if (lc.role !== "border" || rc.role !== "border" || !VERT.has(lc.ch) || !VERT.has(rc.ch)) break;
+        }
+        if (y1 <= y0 + 1) continue;
+        boxes.push({
+          x0, y0, x1, y1,
+          shape: sh.kind,
+          hasTitle: topText || botText,
+          isGroup: topText || botText,
+          parent: -1,
+          depth: 0,
+        });
+      }
+    }
+
+    for (let i = 0; i < boxes.length; i++) {
+      let best = -1;
+      let bestArea = Infinity;
+      let depth = 0;
+      for (let j = 0; j < boxes.length; j++) {
+        if (i === j) continue;
+        if (boxes[j].x0 < boxes[i].x0 && boxes[j].y0 < boxes[i].y0 &&
+            boxes[j].x1 > boxes[i].x1 && boxes[j].y1 > boxes[i].y1) {
+          depth++;
+          const area = (boxes[j].x1 - boxes[j].x0) * (boxes[j].y1 - boxes[j].y0);
+          if (area < bestArea) { bestArea = area; best = j; }
+        }
+      }
+      boxes[i].depth = depth;
+      if (best >= 0) {
+        boxes[i].parent = best;
+        boxes[best].isGroup = true;
+      }
+    }
+
+    const boxTone = new Array(boxes.length).fill("blue");
+    if (kind === "sequence") {
+      const minY = boxes.reduce((m, b) => Math.min(m, b.y0), Infinity);
+      const parts = boxes.map((b, i) => [b, i]).filter(([b]) => b.y0 === minY && !b.isGroup);
+      parts.sort((a, b) => a[0].x0 - b[0].x0);
+      parts.forEach(([, i], idx) => { boxTone[i] = SERIES_TONES[idx % SERIES_TONES.length]; });
+      boxes.forEach((b, i) => { if (b.y0 !== minY) boxTone[i] = b.isGroup ? "magenta" : "yellow"; });
+    } else {
+      const groups = boxes.map((b, i) => [b, i]).filter(([b]) => b.isGroup);
+      groups.sort((a, b) => a[0].depth - b[0].depth || a[0].y0 - b[0].y0 || a[0].x0 - b[0].x0);
+      let slot = 0;
+      for (const [b, i] of groups) {
+        const pt = b.parent >= 0 ? boxTone[b.parent] : null;
+        let chosen = GROUP_TONES[slot++ % GROUP_TONES.length];
+        if (chosen === pt) chosen = GROUP_TONES[slot++ % GROUP_TONES.length];
+        boxTone[i] = chosen;
+      }
+      boxes.forEach((b, i) => {
+        if (b.isGroup) return;
+        const pt = b.parent >= 0 ? boxTone[b.parent] : null;
+        if (b.shape === "diamond") boxTone[i] = pt === "yellow" ? "orange" : "yellow";
+        else if (b.shape === "round") boxTone[i] = pt === "magenta" ? "cyan" : "magenta";
+        else boxTone[i] = pt === "blue" ? "cyan" : "blue";
+      });
+    }
+
+    const onPerim = (b, x, y) =>
+      ((y === b.y0 || y === b.y1) && x >= b.x0 && x <= b.x1) ||
+      ((x === b.x0 || x === b.x1) && y >= b.y0 && y <= b.y1);
+    const inside = (b, x, y) => x > b.x0 && x < b.x1 && y > b.y0 && y < b.y1;
+
+    let pieIdx = 0;
+    const rows = grid.map((row, y) => {
+      const isPieSlice = kind === "pie" && row.some((c) => c.role === "edge");
+      const curPie = isPieSlice ? pieIdx++ : -1;
+      let vis = row.length;
+      while (vis > 0) {
+        const c = row[vis - 1];
+        if (c.role !== "none" || c.fill || c.ch !== " ") break;
+        vis--;
+      }
+      const spans = [];
+      let prevKey = null;
+      for (let x = 0; x < vis; x++) {
+        const c = row[x];
+        let tone = "fg";
+        let bold = false;
+        let italic = false;
+        if (kind === "pie") {
+          if (c.role === "title") { tone = "accent"; bold = true; }
+          else if (c.role === "edge") tone = SERIES_TONES[curPie % SERIES_TONES.length];
+          else if (c.role === "border") tone = "muted";
+          else if (c.role === "edgeLabel") tone = "yellow";
+          else if (c.role === "none") tone = "none";
+        } else if (kind === "gitgraph") {
+          if (c.role === "edge") { tone = SERIES_TONES[Math.floor(x / 2) % SERIES_TONES.length]; bold = c.ch === "●"; }
+          else if (c.role === "edgeLabel") tone = "yellow";
+          else if (c.role === "none") tone = "none";
+        } else if (c.role === "border") {
+          let bi = -1, bd = -1;
+          for (let i = 0; i < boxes.length; i++) {
+            if (onPerim(boxes[i], x, y) && boxes[i].depth >= bd) { bi = i; bd = boxes[i].depth; }
+          }
+          tone = bi >= 0 ? boxTone[bi] : "border";
+        } else if (c.role === "text") {
+          let titleIdx = -1;
+          for (let i = 0; i < boxes.length; i++) {
+            const b = boxes[i];
+            if (b.isGroup && b.hasTitle && (y === b.y0 || y === b.y1) && x > b.x0 && x < b.x1) {
+              titleIdx = i; break;
+            }
+          }
+          if (titleIdx >= 0) { tone = boxTone[titleIdx]; bold = true; }
+          else tone = "fg";
+        } else if (c.role === "edge") {
+          tone = ARROW.has(c.ch) ? "orange" : "cyan";
+        } else if (c.role === "edgeLabel") {
+          tone = "yellow"; italic = true;
+        } else if (c.role === "title") {
+          tone = "accent"; bold = true;
+        } else {
+          tone = "none";
+        }
+
+        const fg = c.role === "border" ? (c.stroke ?? c.color ?? null) : (c.role === "edge" ? null : (c.color ?? null));
+        const bg = c.fill ?? null;
+        if (c.bold) bold = true;
+        const key = `${tone}|${bold ? 1 : 0}|${italic ? 1 : 0}|${fg ?? ""}|${bg ?? ""}`;
+        if (key === prevKey && spans.length > 0) {
+          spans[spans.length - 1].text += c.ch;
+        } else {
+          const sp = { text: c.ch, tone };
+          if (bold) sp.bold = true;
+          if (italic) sp.italic = true;
+          if (fg) sp.fg = fg;
+          if (bg) sp.bg = bg;
+          spans.push(sp);
+          prevKey = key;
+        }
+      }
+      return spans;
+    });
+    return { kind, plain: art.plain, rows };
+  } catch {
+    return null;
+  }
+}
+
+process.stdout.write(JSON.stringify(sources.map(renderOne)));
+"""
+
+
+def _find_lovely_mermaid() -> Path | None:
+    candidates: list[Path] = []
+    for env_key, sub in (
+        ("EIXO_DATA_DIR", "bridge/node_modules/lovely-mermaid/dist/index.js"),
+        ("XDG_DATA_HOME", "eixo/bridge/node_modules/lovely-mermaid/dist/index.js"),
+    ):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            candidates.append(Path(base) / sub)
+    candidates.append(Path.home() / ".local/share/eixo/bridge/node_modules/lovely-mermaid/dist/index.js")
+    eixo_bin = shutil.which("eixo")
+    if eixo_bin:
+        resolved = Path(eixo_bin).resolve()
+        for parent in resolved.parents:
+            cand = parent / "bridge/node_modules/lovely-mermaid/dist/index.js"
+            candidates.append(cand)
+            if len(candidates) > 12:
+                break
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _render_mermaid_batch(sources: list[str]) -> list[dict | None]:
+    if not sources:
+        return []
+    entry = _find_lovely_mermaid()
+    node = shutil.which("node")
+    if not entry or not node:
+        return [None] * len(sources)
+    try:
+        res = subprocess.run(
+            [node, "--input-type=module", "-e", _MERMAID_BATCH_JS, str(entry)],
+            input=json.dumps(sources),
+            check=True,
+            timeout=15,
+            capture_output=True,
+            text=True,
+        )
+        parsed = json.loads(res.stdout)
+        if isinstance(parsed, list) and len(parsed) == len(sources):
+            return parsed
+    except Exception:
+        pass
+    return [None] * len(sources)
+
+
+def _build_markdown_segments(md_text: str) -> list[dict] | None:
+    """Split markdown into text and rendered Mermaid diagram segments when ```mermaid fences exist."""
+    lines = md_text.splitlines(keepends=True)
+    raw_segments: list[dict] = []
+    md_buf: list[str] = []
+    mermaid_sources: list[str] = []
+
+    i = 0
+    in_other_fence: tuple[str, int] | None = None
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if in_other_fence is not None:
+            ch, flen = in_other_fence
+            md_buf.append(line)
+            if indent <= 3 and stripped.startswith(ch * flen) and stripped.strip().strip(ch) == "":
+                in_other_fence = None
+            i += 1
+            continue
+
+        if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+            ch = stripped[0]
+            flen = 0
+            while flen < len(stripped) and stripped[flen] == ch:
+                flen += 1
+            info = stripped[flen:].strip().split(None, 1)
+            lang = info[0].lower() if info else ""
+            if lang == "mermaid":
+                j = i + 1
+                body: list[str] = []
+                closed = False
+                while j < len(lines):
+                    cl = lines[j]
+                    cs = cl.lstrip(" ")
+                    ci = len(cl) - len(cs)
+                    if ci <= 3 and cs.startswith(ch * flen) and cs.strip().strip(ch) == "":
+                        closed = True
+                        break
+                    body.append(cl)
+                    j += 1
+                if closed and "".join(body).strip():
+                    if md_buf:
+                        raw_segments.append({"type": "markdown", "text": "".join(md_buf)})
+                        md_buf = []
+                    idx = len(mermaid_sources)
+                    mermaid_sources.append("".join(body))
+                    raw_segments.append({"type": "mermaid", "idx": idx, "raw": "".join(lines[i : j + 1])})
+                    i = j + 1
+                    continue
+            else:
+                in_other_fence = (ch, flen)
+        md_buf.append(line)
+        i += 1
+
+    if not mermaid_sources:
+        return None
+    if md_buf:
+        raw_segments.append({"type": "markdown", "text": "".join(md_buf)})
+
+    rendered = _render_mermaid_batch(mermaid_sources)
+    if not any(r is not None for r in rendered):
+        return None
+
+    # Merge any failed mermaid fences back into adjacent markdown so syntax-highlighted source still shows.
+    merged: list[dict] = []
+    for seg in raw_segments:
+        if seg["type"] == "mermaid":
+            art = rendered[seg["idx"]]
+            if art is not None:
+                merged.append({"type": "mermaid", "kind": art.get("kind"), "rows": art["rows"]})
+                continue
+            text = seg["raw"]
+        else:
+            text = seg["text"]
+        if merged and merged[-1]["type"] == "markdown":
+            merged[-1]["text"] += text
+        else:
+            merged.append({"type": "markdown", "text": text})
+    return merged
 
 
 def cmd_pdf_page(args) -> None:
@@ -666,6 +1275,89 @@ def cmd_video_status(args) -> None:
     raw_ready = _count_vid_frames(vd)
     ready = max(1, raw_ready if done else max(1, raw_ready - 2))
     print(json.dumps({"ok": True, "ready_frames": ready, "done": done}))
+
+
+def cmd_audio_play(args) -> None:
+    src = _ensure_local_src(args.src, getattr(args, "path", ""), getattr(args, "machine", ""))
+    abs_str = str(src.resolve())
+    start = max(0.0, float(args.start or 0.0))
+    speed = max(0.5, min(2.0, float(args.speed or 1.0)))
+    ss = f"{start:.2f}"
+
+    cmd: list[str] | None = None
+    player_name = ""
+    ffplay = shutil.which("ffplay")
+    mpv = shutil.which("mpv")
+    fallback_player = next(
+        (name for name in ("pw-play", "paplay", "aplay", "afplay") if shutil.which(name)),
+        None,
+    )
+    if ffplay:
+        cmd = [
+            ffplay, "-nodisp", "-vn", "-autoexit", "-loglevel", "quiet",
+            "-protocol_whitelist", "file,pipe",
+            "-ss", ss,
+        ]
+        if abs(speed - 1.0) > 0.01:
+            cmd.extend(["-af", f"atempo={speed:.2f}"])
+        cmd.extend(["-i", f"file:{abs_str}"])
+        player_name = "ffplay"
+    elif mpv:
+        cmd = [mpv, "--no-video", "--really-quiet", f"--start={ss}", f"--speed={speed:.2f}", "--", abs_str]
+        player_name = "mpv"
+    elif start < 0.5 and fallback_player:
+        cand = shutil.which(fallback_player)
+        if cand:
+            cmd = [cand, abs_str] if fallback_player == "afplay" else [cand, "--", abs_str]
+            player_name = fallback_player
+
+    if not cmd:
+        if fallback_player and start >= 0.5:
+            raise RuntimeError(f"Seeking requires ffplay or mpv ({fallback_player} only plays from start)")
+        raise RuntimeError("No audio player found (install ffplay or mpv)")
+
+    with _audio_state_lock():
+        _stop_tracked_audio_player_unlocked()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        _write_audio_state({
+            "pid": proc.pid,
+            "player": player_name,
+            "src": abs_str,
+            "start": start,
+            "speed": speed,
+        })
+    print(json.dumps({"ok": True, "pid": proc.pid, "player": player_name}))
+
+
+def cmd_audio_stop(args) -> None:
+    only_pid = int(args.pid) if args.pid else None
+    stopped = _stop_tracked_audio_player(only_pid=only_pid)
+    print(json.dumps({"ok": True, "stopped": stopped}))
+
+
+def cmd_audio_status(args) -> None:
+    st = _read_audio_state()
+    if not st:
+        print(json.dumps({"ok": True, "alive": False, "pid": 0}))
+        return
+    pid = int(st.get("pid") or 0)
+    player = str(st.get("player") or "")
+    if args.pid and pid != int(args.pid):
+        print(json.dumps({"ok": True, "alive": False, "pid": pid}))
+        return
+    alive = _pid_matches_audio_player(pid, player)
+    if not alive:
+        try:
+            AUDIO_STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+    print(json.dumps({"ok": True, "alive": alive, "pid": pid}))
 
 
 def _ensure_local_src(src_str: str, remote_path: str = "", machine: str = "") -> Path:
@@ -749,6 +1441,22 @@ def main() -> None:
     vs = sub.add_parser("video-status")
     vs.add_argument("--dir", required=True)
     vs.set_defaults(fn=cmd_video_status)
+
+    ap_play = sub.add_parser("audio-play")
+    ap_play.add_argument("--src", required=True)
+    ap_play.add_argument("--start", type=float, default=0.0)
+    ap_play.add_argument("--speed", type=float, default=1.0)
+    ap_play.add_argument("--path", default="")
+    ap_play.add_argument("--machine", default="")
+    ap_play.set_defaults(fn=cmd_audio_play)
+
+    ap_stop = sub.add_parser("audio-stop")
+    ap_stop.add_argument("--pid", type=int, default=0)
+    ap_stop.set_defaults(fn=cmd_audio_stop)
+
+    ap_status = sub.add_parser("audio-status")
+    ap_status.add_argument("--pid", type=int, default=0)
+    ap_status.set_defaults(fn=cmd_audio_status)
 
     d = sub.add_parser("download")
     d.add_argument("--src", required=True)

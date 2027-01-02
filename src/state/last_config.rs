@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::client::default_data_dir;
-use crate::bridge::protocol::OrchestratorConfig;
 use crate::state::app::is_placeholder_model;
 use crate::state::files::{read_if_exists, write_atomic};
 
@@ -26,8 +25,6 @@ pub struct LastConfig {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orchestrator: Option<OrchestratorConfig>,
     #[serde(default)]
     pub team_on: bool,
 }
@@ -95,33 +92,9 @@ impl LastConfig {
                 Some(trimmed.to_string())
             }
         });
-        self.orchestrator = self.orchestrator.and_then(|mut o| {
-            o.planner_model = o
-                .planner_model
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            o.planner_effort = o
-                .planner_effort
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            o.executor_model = o
-                .executor_model
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            o.executor_effort = o
-                .executor_effort
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            (o.planner_model.is_some()
-                || o.planner_effort.is_some()
-                || o.executor_model.is_some()
-                || o.executor_effort.is_some())
-            .then_some(o)
-        });
         if self.model.is_none() {
             self.effort = None;
             self.speed = None;
-            self.orchestrator = None;
         }
         Some(self)
     }
@@ -169,7 +142,6 @@ mod tests {
             model: Some(" gpt-6-luna ".into()),
             effort: Some(" high ".into()),
             speed: Some("fast".into()),
-            orchestrator: None,
             team_on: true,
         };
         cfg.save_to(&path).unwrap();
@@ -188,7 +160,6 @@ mod tests {
             model: Some("default".into()),
             effort: Some("low".into()),
             speed: Some("normal".into()),
-            orchestrator: None,
             team_on: false,
         };
         placeholder.save_to(&path).unwrap();
@@ -205,12 +176,24 @@ mod tests {
             model: Some("goose-pro".into()),
             effort: None,
             speed: None,
-            orchestrator: None,
             team_on: false,
         };
         acp.save_to(&path).unwrap();
         let loaded = LastConfig::load_from(&path).expect("loaded acp");
         assert_eq!(loaded.acp_agent_id.as_deref(), Some("goose"));
+
+        // Legacy JSON containing an `orchestrator` object still loads cleanly.
+        fs::write(
+            &path,
+            br#"{"driver":"antigravity","model":"gemini-pro-orchestrator-neon","orchestrator":{"plannerModel":"gemini-4-neon","executorModel":"gemini-4-neon"}}"#,
+        )
+        .unwrap();
+        let legacy = LastConfig::load_from(&path).expect("loaded legacy");
+        assert_eq!(legacy.driver, "antigravity");
+        assert_eq!(
+            legacy.model.as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
 
         // Corrupt JSON and empty driver return None / error.
         fs::write(&path, b"{not json").unwrap();

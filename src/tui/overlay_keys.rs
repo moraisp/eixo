@@ -416,24 +416,8 @@ pub(super) fn handle_overlay_key(
                         sync_picker_effort_for_selected(app);
                     }
                 }
-                KeyCode::Right => match selected_picker_row(app) {
-                    Some(ModelPickerRow::Orchestrator { .. }) => {
-                        cycle_picker_orchestrator_model(app, true, true);
-                    }
-                    Some(ModelPickerRow::OrchestratorExecutor { .. }) => {
-                        cycle_picker_orchestrator_model(app, false, true);
-                    }
-                    _ => cycle_picker_effort(app, true),
-                },
-                KeyCode::Left => match selected_picker_row(app) {
-                    Some(ModelPickerRow::Orchestrator { .. }) => {
-                        cycle_picker_orchestrator_model(app, true, false);
-                    }
-                    Some(ModelPickerRow::OrchestratorExecutor { .. }) => {
-                        cycle_picker_orchestrator_model(app, false, false);
-                    }
-                    _ => cycle_picker_effort(app, false),
-                },
+                KeyCode::Right => cycle_picker_effort(app, true),
+                KeyCode::Left => cycle_picker_effort(app, false),
                 KeyCode::Char('d') | KeyCode::Char('D')
                     if ev.modifiers.contains(KeyModifiers::ALT) =>
                 {
@@ -1083,6 +1067,9 @@ pub(super) fn handle_overlay_key(
             }
             KeyCode::Char('s') => {
                 doc_modal_copy_scp_action(app, proto);
+            }
+            KeyCode::Char('w') => {
+                doc_modal_share_media_action(app, proto);
             }
             KeyCode::Char('v') => {
                 if matches!(&app.doc_mode, DocViewerMode::Media { kind, .. } if kind == "html") {

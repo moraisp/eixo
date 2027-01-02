@@ -4,9 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::bridge::protocol::{
-    ModelInfo, OptionDescriptor, OrchestratorConfig, SessionExtras, SlashCommandInfo,
-};
+use crate::bridge::protocol::{ModelInfo, OptionDescriptor, SessionExtras, SlashCommandInfo};
 use crate::state::permission::PermissionMode;
 use crate::state::plugins::PluginBoard;
 use crate::state::settings::{HarnessDefaultModel, Settings, TeamExecutor};
@@ -1845,7 +1843,6 @@ pub struct AppState {
     pub model_name: Option<String>,
     pub effort: Option<String>,
     pub speed: Option<String>,
-    pub orchestrator: OrchestratorConfig,
     pub interaction_mode: String,
     pub runtime_mode: String,
     /// Bypass for every session of the daemon. Only Plan is stronger.
@@ -1937,6 +1934,7 @@ pub struct AppState {
     pub status_drawer_total_lines: u16,
     pub status_drawer_viewport_height: u16,
     pub turn_started_at: Option<std::time::Instant>,
+    pub quick_return_turn: Option<(String, std::time::Instant)>,
     pub last_turn_duration: Option<std::time::Duration>,
     pub pending_quick_return: Option<PendingQuickReturn>,
     /// When a key last changed the draft.
@@ -2018,7 +2016,6 @@ pub struct AppState {
     pub harness_carry_context: bool,
     pub picker_effort: Option<String>,
     pub picker_speed: Option<String>,
-    pub picker_orchestrator: OrchestratorConfig,
     pub picker: PickerDraft,
     /// Models of harnesses other than that of the session, or why they could not be listed.
     pub harness_models: HashMap<String, Result<Vec<ModelInfo>, String>>,
@@ -2084,10 +2081,6 @@ impl<'a> ModelCatalog<'a> {
             .or_else(|| self.models.iter().find(|m| !is_placeholder_model(&m.slug)))
     }
 
-    pub fn has_orchestrator_models(&self) -> bool {
-        self.driver == "antigravity" && self.models.iter().any(|m| is_orchestrator_slug(&m.slug))
-    }
-
     pub fn model_display_name(&self, slug: &str) -> String {
         if let Some(m) = self
             .models
@@ -2104,206 +2097,13 @@ impl<'a> ModelCatalog<'a> {
             "gemini-4-argon" => "Gemini Argon".into(),
             "gemini-helium" => "Gemini Helium".into(),
             "gemini-4-hydrogen" => "Gemini Hydrogen".into(),
+            "gemini-pro-orchestrator-neon" => "Orchestrator (Neon)".into(),
+            "gemini-pro-orchestrator" => "Orchestrator (Carbon)".into(),
+            "gemini-pro-orchestrator-argon" => "Orchestrator (Argon)".into(),
             "claude-opus-5-5" => "Claude Opus 5.5".into(),
             "claude-sonnet-5-5" => "Claude Sonnet 5.5".into(),
             _ => slug.to_string(),
         }
-    }
-
-    pub fn short_role_model_name(&self, slug: &str) -> String {
-        let full = self.model_display_name(slug);
-        full.strip_prefix("Gemini ")
-            .or_else(|| full.strip_prefix("Claude "))
-            .unwrap_or(&full)
-            .to_string()
-    }
-
-    pub fn orchestrator_planner_candidates(&self) -> Vec<(String, String)> {
-        const ORDER: &[&str] = &[
-            "gemini-4-neon",
-            "gemini-4-carbon",
-            "gemini-4-argon",
-            "claude-opus-5-5",
-        ];
-        let mut out: Vec<(String, String)> = Vec::new();
-        for &slug in ORDER {
-            if let Some(m) = self
-                .models
-                .iter()
-                .find(|m| m.slug.eq_ignore_ascii_case(slug))
-            {
-                let name = if m.name.trim().is_empty() {
-                    self.model_display_name(&m.slug)
-                } else {
-                    m.name.clone()
-                };
-                out.push((m.slug.clone(), name));
-            }
-        }
-        if out.is_empty() {
-            if self
-                .models
-                .iter()
-                .any(|m| m.slug.eq_ignore_ascii_case("gemini-pro-orchestrator-neon"))
-            {
-                out.push(("gemini-4-neon".into(), "Gemini Neon".into()));
-            }
-            if self
-                .models
-                .iter()
-                .any(|m| m.slug.eq_ignore_ascii_case("gemini-pro-orchestrator"))
-            {
-                out.push(("gemini-4-carbon".into(), "Gemini Carbon".into()));
-            }
-        }
-        if out.is_empty() {
-            out.push(("gemini-4-neon".into(), "Gemini Neon".into()));
-        }
-        out
-    }
-
-    pub fn orchestrator_executor_candidates(&self) -> Vec<(String, String)> {
-        const ORDER: &[&str] = &[
-            "gemini-helium",
-            "gemini-4-hydrogen",
-            "gemini-4-neon",
-            "claude-sonnet-5-5",
-        ];
-        let mut out: Vec<(String, String)> = Vec::new();
-        for &slug in ORDER {
-            if let Some(m) = self
-                .models
-                .iter()
-                .find(|m| m.slug.eq_ignore_ascii_case(slug))
-            {
-                let name = if m.name.trim().is_empty() {
-                    self.model_display_name(&m.slug)
-                } else {
-                    m.name.clone()
-                };
-                out.push((m.slug.clone(), name));
-            }
-        }
-        if out.is_empty() {
-            for m in self.models {
-                if !is_orchestrator_slug(&m.slug) {
-                    let name = if m.name.trim().is_empty() {
-                        m.slug.clone()
-                    } else {
-                        m.name.clone()
-                    };
-                    out.push((m.slug.clone(), name));
-                }
-            }
-        }
-        if out.is_empty() {
-            out.push(("gemini-helium".into(), "Gemini Helium".into()));
-            out.push(("gemini-4-hydrogen".into(), "Gemini Hydrogen".into()));
-        }
-        out
-    }
-
-    pub fn resolved_orchestrator_config(
-        &self,
-        cfg: &OrchestratorConfig,
-    ) -> (String, Option<String>, String, Option<String>) {
-        let planners = self.orchestrator_planner_candidates();
-        let executors = self.orchestrator_executor_candidates();
-        let default_planner = if self
-            .active_model
-            .eq_ignore_ascii_case("gemini-pro-orchestrator")
-        {
-            planners
-                .iter()
-                .find(|(s, _)| s.eq_ignore_ascii_case("gemini-4-carbon"))
-                .or_else(|| planners.first())
-        } else {
-            planners.first()
-        }
-        .map(|(s, _)| s.clone())
-        .unwrap_or_else(|| "gemini-4-neon".into());
-        let planner_slug = cfg
-            .planner_model
-            .as_deref()
-            .and_then(|wanted| {
-                planners
-                    .iter()
-                    .find(|(s, _)| s.eq_ignore_ascii_case(wanted))
-                    .map(|(s, _)| s.clone())
-            })
-            .unwrap_or(default_planner);
-        let planner_levels = self.effort_levels_for(Some(&planner_slug));
-        let planner_effort = if planner_levels.is_empty() {
-            None
-        } else {
-            cfg.planner_effort
-                .as_deref()
-                .and_then(|e| {
-                    planner_levels
-                        .iter()
-                        .find(|l| l.eq_ignore_ascii_case(e))
-                        .cloned()
-                })
-                .or_else(|| self.default_effort_for(Some(&planner_slug)))
-        };
-
-        let default_executor = executors
-            .first()
-            .map(|(s, _)| s.clone())
-            .unwrap_or_else(|| "gemini-helium".into());
-        let executor_slug = cfg
-            .executor_model
-            .as_deref()
-            .and_then(|wanted| {
-                executors
-                    .iter()
-                    .find(|(s, _)| s.eq_ignore_ascii_case(wanted))
-                    .map(|(s, _)| s.clone())
-            })
-            .unwrap_or(default_executor);
-        let executor_levels = self.effort_levels_for(Some(&executor_slug));
-        let executor_effort = if executor_levels.is_empty() {
-            None
-        } else {
-            cfg.executor_effort
-                .as_deref()
-                .and_then(|e| {
-                    executor_levels
-                        .iter()
-                        .find(|l| l.eq_ignore_ascii_case(e))
-                        .cloned()
-                })
-                .or_else(|| self.default_effort_for(Some(&executor_slug)))
-        };
-
-        (planner_slug, planner_effort, executor_slug, executor_effort)
-    }
-
-    pub fn resolve_orchestrator_slug(&self, planner_slug: &str) -> String {
-        let find_orch = |target: &str| {
-            self.models
-                .iter()
-                .find(|m| m.slug.eq_ignore_ascii_case(target))
-                .map(|m| m.slug.clone())
-        };
-        if planner_slug.eq_ignore_ascii_case("gemini-4-carbon") {
-            if let Some(s) = find_orch("gemini-pro-orchestrator") {
-                return s;
-            }
-        }
-        if planner_slug.eq_ignore_ascii_case("gemini-4-argon") {
-            if let Some(s) = find_orch("gemini-pro-orchestrator-argon") {
-                return s;
-            }
-        }
-        if let Some(s) = find_orch("gemini-pro-orchestrator-neon") {
-            return s;
-        }
-        self.models
-            .iter()
-            .find(|m| is_orchestrator_slug(&m.slug))
-            .map(|m| m.slug.clone())
-            .unwrap_or_else(|| "gemini-pro-orchestrator-neon".into())
     }
 
     /// The tiers the bridge can select for this model, in cycling order.
@@ -2634,7 +2434,6 @@ impl AppState {
             model_name: None,
             effort: None,
             speed: None,
-            orchestrator: OrchestratorConfig::default(),
             interaction_mode: "default".into(),
             runtime_mode: "approval-required".into(),
             bypass_all: false,
@@ -2709,6 +2508,7 @@ impl AppState {
             status_drawer_total_lines: 0,
             status_drawer_viewport_height: 0,
             turn_started_at: None,
+            quick_return_turn: None,
             last_turn_duration: None,
             pending_quick_return: None,
             last_typed_at: None,
@@ -2778,7 +2578,6 @@ impl AppState {
             harness_carry_context: true,
             picker_effort: None,
             picker_speed: None,
-            picker_orchestrator: OrchestratorConfig::default(),
             picker: PickerDraft::default(),
             harness_models: HashMap::new(),
             harness_models_loading: HashSet::new(),
@@ -3358,9 +3157,13 @@ impl AppState {
         window_secs > 0
             && self.is_running
             && !self.session_id.is_empty()
-            && !self.turns.is_empty()
-            && self.turn_started_at.is_some_and(|started| {
-                started.elapsed() < std::time::Duration::from_secs(window_secs)
+            && self.turns.last().is_some_and(|last| {
+                self.quick_return_turn
+                    .as_ref()
+                    .is_some_and(|(id, sent_at)| {
+                        id == &last.id
+                            && sent_at.elapsed() < std::time::Duration::from_secs(window_secs)
+                    })
             })
     }
 
@@ -3845,17 +3648,6 @@ impl AppState {
         self.catalog().model_display_name(slug)
     }
 
-    pub fn short_role_model_name(&self, slug: &str) -> String {
-        self.catalog().short_role_model_name(slug)
-    }
-
-    pub fn resolved_orchestrator_config(
-        &self,
-        cfg: &OrchestratorConfig,
-    ) -> (String, Option<String>, String, Option<String>) {
-        self.catalog().resolved_orchestrator_config(cfg)
-    }
-
     /// The harness chosen in the picker, or that of the session.
     pub fn picker_driver(&self) -> &str {
         self.picker.driver.as_deref().unwrap_or(&self.driver)
@@ -3906,14 +3698,6 @@ impl AppState {
     /// The concrete display name of the model in use (never `"[Default]"` or `"default"`).
     /// Returns an empty string when no concrete model is known yet.
     pub fn effective_model_name(&self) -> String {
-        if self.is_orchestrator() {
-            let (planner, _, executor, _) = self.resolved_orchestrator_config(&self.orchestrator);
-            return format!(
-                "Orchestrator ({}/{})",
-                self.short_role_model_name(&planner),
-                self.short_role_model_name(&executor)
-            );
-        }
         if let Some(name) = self
             .model_name
             .as_deref()
@@ -3949,7 +3733,6 @@ impl AppState {
                 .speed
                 .clone()
                 .or_else(|| saved.and_then(|d| d.speed.clone())),
-            orchestrator: Some(self.orchestrator.clone()),
         }
     }
 

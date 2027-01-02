@@ -100,6 +100,11 @@ Inline previews use the Kitty graphics protocol in terminals such as Kitty, Ghos
 Install `ffmpeg` for video and audio, `pdftoppm` for PDFs and Chromium or Chrome for HTML.
 `magick` and `rsvg-convert` add support for other image formats and SVG.
 
+Antigravity sends every image, sound and video in a conversation again with each request, so large files slow down every
+answer. With `magick` and `ffmpeg`, eixo gives it small copies at the detail its models can use, and only the part of a
+sound or video that it asked for. Your files stay as they are. `/settings lean_agent_media off` turns this off. Files that
+are already in a conversation stay large until you run `/compact`.
+
 ## Customization
 
 Try asking your agent to “add a clock to my bar and use a light theme.” The bundled

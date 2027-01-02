@@ -28,6 +28,7 @@ use crate::ui::markdown::{
     prefix_rich_line, render_diff_line_in, render_markdown_for_timeline_rich,
     render_markdown_with_theme_rich, render_plain_with_links, wrap_rich_line, RichLine, SywMarker,
 };
+use crate::ui::mermaid::{style_mermaid_lines, MermaidDiagram};
 use crate::ui::overlays::{HitRegion, UiHit};
 use crate::ui::text::{
     apply_col_highlights_to_spans, char_columns, command_row, find_query_col_ranges, one_line,
@@ -573,28 +574,32 @@ fn detect_direct_media_kind(path: &str) -> Option<&'static str> {
 fn push_mermaid_box(
     lines: &mut Vec<Line<'static>>,
     title: Option<&str>,
-    art_lines: &[String],
+    diagram: &MermaidDiagram,
     width: u16,
     theme: &Theme,
 ) {
-    let header = match title {
-        Some(t) if !t.trim().is_empty() => format!("  ┌─ mermaid · {} ", sanitize_terminal_text(t)),
-        _ => "  ┌─ mermaid ".to_string(),
-    };
-    push_wrapped(
-        lines,
-        Line::from(Span::styled(header, Style::default().fg(theme.muted))),
-        width,
-    );
-    for art in art_lines {
-        push_wrapped(
-            lines,
-            Line::from(vec![
-                Span::styled("  │ ", Style::default().fg(theme.border)),
-                Span::styled(sanitize_terminal_text(art), Style::default().fg(theme.cyan)),
-            ]),
-            width,
-        );
+    let mut header_spans = vec![Span::styled(
+        "  ┌─ mermaid",
+        Style::default().fg(theme.muted),
+    )];
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        header_spans.push(Span::styled(" · ", Style::default().fg(theme.border)));
+        header_spans.push(Span::styled(
+            format!("{} ", sanitize_terminal_text(t)),
+            Style::default()
+                .fg(theme.fg_bright)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        header_spans.push(Span::styled(" ", Style::default().fg(theme.muted)));
+    }
+    push_wrapped(lines, Line::from(header_spans), width);
+
+    for styled_row in style_mermaid_lines(diagram, theme) {
+        let mut row_spans = Vec::with_capacity(styled_row.len() + 1);
+        row_spans.push(Span::styled("  │ ", Style::default().fg(theme.border)));
+        row_spans.extend(styled_row);
+        push_wrapped(lines, Line::from(row_spans), width);
     }
     push_wrapped(
         lines,
@@ -809,8 +814,13 @@ fn push_syw_block(
 ) {
     let meta = kitty.cached_syw(slot_id);
     if let Some(ref m) = meta {
-        if m.kind == "mermaid" && !m.text_lines.is_empty() {
-            push_mermaid_box(lines, m.title.as_deref(), &m.text_lines, max_width, theme);
+        if m.kind == "mermaid" && (!m.styled_lines.is_empty() || !m.text_lines.is_empty()) {
+            let diagram = MermaidDiagram {
+                plain: m.text_lines.clone(),
+                styled: m.styled_lines.clone(),
+                kind: m.diagram_kind.clone(),
+            };
+            push_mermaid_box(lines, m.title.as_deref(), &diagram, max_width, theme);
             return;
         }
     }
@@ -2126,8 +2136,8 @@ fn render_assistant_message_block(
             }
         } else if let Some(mermaid_src) = parse_mermaid_marker(&plain) {
             match kitty.render_mermaid_lines(&mermaid_src) {
-                MermaidRenderStatus::Ready(art_lines) => {
-                    push_mermaid_box(lines, None, &art_lines, width, t);
+                MermaidRenderStatus::Ready(diagram) => {
+                    push_mermaid_box(lines, None, &diagram, width, t);
                 }
                 MermaidRenderStatus::Loading => {
                     push_wrapped(
